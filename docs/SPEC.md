@@ -261,3 +261,24 @@ Capsule saves: `$XDG_DATA_HOME/quickswitch/saves/<game>/<slot>/` (see ARCHITECTU
 | **C2 Capsule services** (8 wk) | Capsule compositor + Xwayland, WSI forwarding + presenter, audio bridge, virtual gamepads, network ns, `qs-capsuled` reconnect | Input/audio/display work after restore |
 | **C3 Proton** (8 wk) | DXVK/VKD3D-Proton in capsule, wineserver inside capsule, Steam launch wrapper | 10 Proton titles restore correctly |
 | **C4 Product** (6 wk) | Slots UI, manifests + compat checks, quota, compression, save-on-suspend, perf CI for P-20…P-24 | v2 release gate: 25 titles ≥ 80% restore success |
+
+### To do: QS Launcher (console mode)
+
+Planned, not designed in detail yet. QS Launcher is a full-screen, controller-first shell on Windows
+and Linux, similar to Steam Big Picture, with Quick Resume built in.
+
+- **Boot into it.** On Windows it starts full screen at sign-in. On Linux it runs as its own
+  gamescope session, picked at the login screen or started automatically.
+- **Library.** Installed games from Steam, Epic, GOG, Heroic, Lutris and manual entries, with cover
+  art. Steam games launch through `steam://` with Steam kept in the background.
+- **Guide button.** The Xbox/Guide button opens a side panel over the game with Home, Close game,
+  Quick Resume games and Settings. Home freezes the current game and returns to the library.
+- **Quick Resume row.** Frozen games appear at the top of the library; picking one resumes it and
+  freezes the game in front.
+- **Known hard parts.** Capturing the Guide button on Windows (Game Bar and Steam Input take it),
+  overlays over exclusive-fullscreen games on Windows, and a UI toolkit with gamepad focus
+  navigation (egui is weak there).
+- **Rough order.** Full-screen library and launching on Windows, then the Guide button and side
+  panel, then the Linux session, then power-off resume.
+
+Before building it, rewrite this spec and the architecture around it.
