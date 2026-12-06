@@ -38,11 +38,31 @@ pub struct Settings {
     pub hide_frozen_windows: bool,
     /// Start QuickSwitch in the tray when you sign in.
     pub start_with_windows: bool,
+    /// Global shortcut that resumes the most recently frozen game, e.g. `Alt+F6`.
+    pub resume_hotkey: String,
+    /// Mute a game's sound while it is frozen.
+    pub mute_frozen: bool,
+    /// Show Windows notifications when a game is frozen or resumed.
+    pub notifications: bool,
+    /// Freeze the game you are playing when the PC goes to sleep, and resume it on wake.
+    pub freeze_on_sleep: bool,
+    /// Move frozen games out of RAM when memory runs low, and offer to close one when it runs out.
+    pub manage_memory: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { hotkey: "Alt+F5".into(), evict_on_freeze: true, hide_frozen_windows: true, start_with_windows: true }
+        Self {
+            hotkey: "Alt+F5".into(),
+            evict_on_freeze: true,
+            hide_frozen_windows: true,
+            start_with_windows: true,
+            resume_hotkey: "Alt+F6".into(),
+            mute_frozen: true,
+            notifications: true,
+            freeze_on_sleep: true,
+            manage_memory: true,
+        }
     }
 }
 
@@ -79,6 +99,15 @@ pub struct SessionRecord {
     pub evicted: bool,
     /// Memory that was moved out of RAM at freeze time.
     pub bytes_evicted: u64,
+    /// Never closed by the memory manager.
+    #[serde(default)]
+    pub pinned: bool,
+    /// The game's sound was muted at freeze time; unmute on resume.
+    #[serde(default)]
+    pub muted: bool,
+    /// Frozen because the PC went to sleep; resumed automatically on wake.
+    #[serde(default)]
+    pub sleep_frozen: bool,
 }
 
 pub struct SessionStore {
@@ -110,6 +139,16 @@ mod tests {
         assert_eq!(s.hotkey, "Ctrl+F9");
         assert!(s.evict_on_freeze);
         assert!(s.hide_frozen_windows);
+        assert_eq!(s.resume_hotkey, "Alt+F6");
+        assert!(s.mute_frozen && s.freeze_on_sleep && s.manage_memory);
+    }
+
+    #[test]
+    fn old_session_files_still_load() {
+        let old = r#"[{"id":1,"title":"G","exe":"g.exe","root":{"pid":5,"start_time":6},"members":[],
+            "windows":[],"frozen_at_ms":7,"evicted":false,"bytes_evicted":0}]"#;
+        let recs: Vec<SessionRecord> = serde_json::from_str(old).unwrap();
+        assert!(!recs[0].pinned && !recs[0].muted && !recs[0].sleep_frozen);
     }
 
     #[test]
@@ -127,6 +166,9 @@ mod tests {
             frozen_at_ms: Some(7),
             evicted: true,
             bytes_evicted: 8,
+            pinned: true,
+            muted: false,
+            sleep_frozen: false,
         };
         store.save(std::slice::from_ref(&rec)).unwrap();
         assert_eq!(store.load(), vec![rec]);

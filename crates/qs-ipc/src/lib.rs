@@ -18,6 +18,20 @@ pub enum Request {
     Register { pid: u32, exe: PathBuf },
     /// Bring the QuickSwitch window to the front (a second copy of the app was started).
     Show,
+    /// Close a frozen game for good (the user accepted a `make_room` offer). Answer: `Ok` or `Error`.
+    Quit { id: u64 },
+    /// Act as if the PC were going to sleep (`suspend: true`) or waking up. For tests.
+    Power { suspend: bool },
+}
+
+/// A frozen game QuickSwitch suggests closing because memory is nearly full.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomOffer {
+    pub id: u64,
+    pub title: String,
+    /// Memory the game holds (in RAM and on disk).
+    pub bytes: u64,
+    pub frozen_at_ms: u64,
 }
 
 /// App → client.
@@ -30,7 +44,12 @@ pub enum Reply {
         pid: u32,
     },
     /// Nothing to resume: the stub should start the game itself, then send `Register`.
-    Spawn,
+    /// With `make_room`, memory is nearly full: the stub asks the user whether to close that
+    /// frozen game first (`Quit`).
+    Spawn {
+        #[serde(default)]
+        make_room: Option<RoomOffer>,
+    },
     Ok,
     /// The game was frozen: the stub should exit so launchers (Steam) see the game as stopped.
     Detach,

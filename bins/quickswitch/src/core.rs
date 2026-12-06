@@ -1,18 +1,55 @@
-//! Session logic: freeze the foreground game, resume it, and answer the launcher stub.
+//! Session logic: freeze games, resume them, manage memory, and answer the launcher stub.
 //!
 //! All state lives in one `Core` behind a mutex. Operations are short (well under a second) and
 //! run on worker threads; the window only ever `try_lock`s it, so the UI never stalls.
 
-use qs_ipc::{Conn, Reply};
-use qs_platform::{FreezeJournal, Group, ProcInfo, ProcKey, ProcessBackend, human_bytes};
-use qs_platform_windows::WindowsBackend;
+use crate::{cover, notify, shots, tray};
+use qs_ipc::{Conn, Reply, RoomOffer};
+use qs_platform::{FreezeJournal, Group, MemStats, ProcInfo, ProcKey, ProcessBackend, deny, human_bytes};
 use qs_platform_windows::desktop::{self, Job, WindowId};
+use qs_platform_windows::system::{self, MemoryStatus, Shot};
+use qs_platform_windows::{WindowsBackend, audio};
 use qs_store::{Journal, SessionRecord, SessionStore, Settings};
+use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const HIDE_TIMEOUT: Duration = Duration::from_millis(500);
+const GIB: u64 = 1 << 30;
+/// "Not now" on the memory warning keeps it quiet for this long.
+const SNOOZE_MS: u64 = 10 * 60_000;
+/// Physical memory use at which frozen games still in RAM are moved to disk.
+const RAM_HIGH_PCT: u32 = 85;
+
+/// Fullscreen apps that are not games: never frozen when the PC sleeps or powers off.
+const NOT_GAMES: &[&str] = &[
+    "lockapp",
+    "logonui",
+    "applicationframehost",
+    "quickswitch",
+    "chrome",
+    "msedge",
+    "firefox",
+    "brave",
+    "opera",
+    "vivaldi",
+    "arc",
+    "vlc",
+    "mpv",
+    "mpc-hc64",
+    "potplayermini64",
+    "wmplayer",
+    "video.ui",
+    "microsoft.media.player",
+    "powerpnt",
+    "teams",
+    "ms-teams",
+    "zoom",
+    "obs64",
+    "discord",
+];
 
 pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
@@ -22,6 +59,17 @@ pub fn now_ms() -> u64 {
 pub fn exe_id(p: &Path) -> String {
     let s = p.to_string_lossy().replace('/', "\\").to_lowercase();
     s.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(s)
+}
+
+/// Why a game is being frozen; decides hiding, eviction and screenshots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    /// The player pressed the freeze shortcut.
+    Hotkey,
+    /// The PC is going to sleep; the game is resumed in place on wake.
+    Sleep,
+    /// The player chose "Power off and keep my games": freeze, then hibernate.
+    PowerOff,
 }
 
 pub struct Session {
@@ -47,6 +95,18 @@ pub struct SessionView {
     pub frozen_at_ms: Option<u64>,
     pub evicted: bool,
     pub bytes_evicted: u64,
+    pub pinned: bool,
+    /// Memory the game holds in total, and how much of it is in RAM right now.
+    pub mem: Option<MemStats>,
+}
+
+/// The last fullscreen game seen in front, so sleep and power-off can freeze games QuickSwitch
+/// didn't start.
+#[derive(Clone, Debug)]
+struct SeenGame {
+    key: ProcKey,
+    window: WindowId,
+    title: String,
 }
 
 pub struct Core {
@@ -58,6 +118,14 @@ pub struct Core {
     next_id: u64,
     /// Last thing that happened, shown at the bottom of the window.
     pub status: String,
+    /// Full-size last frames, for the resume cover. Loaded from disk on demand.
+    shots: HashMap<u64, Arc<Shot>>,
+    mem: HashMap<u64, MemStats>,
+    pub memory: MemoryStatus,
+    seen_game: Option<SeenGame>,
+    /// A frozen game the memory manager suggests closing; the window shows it as a banner.
+    pub room_offer: Option<RoomOffer>,
+    snooze_until_ms: u64,
 }
 
 type Res<T> = Result<T, String>;
@@ -76,6 +144,12 @@ impl Core {
             sessions: Vec::new(),
             next_id: 1,
             status: String::new(),
+            shots: HashMap::new(),
+            mem: HashMap::new(),
+            memory: system::memory_status(),
+            seen_game: None,
+            room_offer: None,
+            snooze_until_ms: 0,
         };
         core.reconcile();
         Ok(core)
@@ -103,7 +177,14 @@ impl Core {
                 }
             }
         }
+        // A running game left muted by a crash gets its sound back.
+        for sess in self.sessions.iter_mut().filter(|s| !s.frozen() && s.rec.muted) {
+            let pids: Vec<u32> = sess.rec.members.iter().map(|m| m.pid).collect();
+            let _ = audio::set_muted(&pids, false);
+            sess.rec.muted = false;
+        }
         let _ = self.journal.compact_if_idle();
+        shots::clean(&self.sessions.iter().map(|s| s.rec.id).collect::<Vec<_>>());
         self.save();
     }
 
@@ -118,11 +199,18 @@ impl Core {
         self.status = msg;
     }
 
+    fn notify(&self, title: impl Into<String>, body: impl Into<String>) {
+        if self.settings.notifications {
+            notify::send(title, body);
+        }
+    }
+
     fn save(&mut self) {
         let recs: Vec<SessionRecord> = self.sessions.iter().map(|s| s.rec.clone()).collect();
         if let Err(e) = self.store.save(&recs) {
             self.note(format!("Couldn't save session list: {e}"));
         }
+        tray::set_frozen(self.sessions.iter().filter(|s| s.frozen()).count());
     }
 
     pub fn views(&self) -> Vec<SessionView> {
@@ -135,6 +223,8 @@ impl Core {
                 frozen_at_ms: s.rec.frozen_at_ms,
                 evicted: s.rec.evicted,
                 bytes_evicted: s.rec.bytes_evicted,
+                pinned: s.rec.pinned,
+                mem: self.mem.get(&s.rec.id).copied(),
             })
             .collect()
     }
@@ -157,8 +247,13 @@ impl Core {
         Group { root: rec.root, members, cgroup: None }
     }
 
-    /// Freezes the game that owns the foreground window. Errors are user-facing sentences.
+    /// Freezes the game that owns the foreground window (the freeze shortcut).
     pub fn freeze_foreground(&mut self, pid: u32, window: WindowId, title: String) -> Res<String> {
+        self.freeze(pid, window, title, Why::Hotkey)
+    }
+
+    /// Freezes the game that `pid` belongs to. Errors are user-facing sentences.
+    fn freeze(&mut self, pid: u32, window: WindowId, title: String, why: Why) -> Res<String> {
         let existing = self.session_for(pid);
         if let Some(i) = existing
             && self.sessions[i].frozen()
@@ -184,12 +279,19 @@ impl Core {
         })?;
         let pids: Vec<u32> = group.members.iter().map(|m| m.key.pid).collect();
 
-        let windows =
-            if self.settings.hide_frozen_windows { desktop::hide_windows(&pids, HIDE_TIMEOUT) } else { vec![] };
+        // The last frame, taken while the game is still on screen in front.
+        let in_front = window != 0 && desktop::foreground().is_some_and(|f| f.1 == window);
+        let shot = if in_front && why != Why::Sleep { system::capture_window(window) } else { None };
+        let muted = self.settings.mute_frozen && audio::set_muted(&pids, true).is_ok_and(|n| n > 0);
+        let hide = self.settings.hide_frozen_windows && why != Why::Sleep;
+        let windows = if hide { desktop::hide_windows(&pids, HIDE_TIMEOUT) } else { vec![] };
         let report = match self.be.freeze(&group, &mut self.journal) {
             Ok(r) => r,
             Err(e) => {
                 desktop::show_windows(&windows);
+                if muted {
+                    let _ = audio::set_muted(&pids, false);
+                }
                 return Err(format!("Couldn't freeze: {e}"));
             }
         };
@@ -219,6 +321,9 @@ impl Core {
                         frozen_at_ms: None,
                         evicted: false,
                         bytes_evicted: 0,
+                        pinned: false,
+                        muted: false,
+                        sleep_frozen: false,
                     },
                     job: None,
                     stubs: Vec::new(),
@@ -228,39 +333,114 @@ impl Core {
         };
         let sess = &mut self.sessions[idx];
         let fallback = sess.rec.exe.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        sess.rec.title = if title.trim().is_empty() { fallback } else { title };
+        if !title.trim().is_empty() {
+            sess.rec.title = title;
+        } else if sess.rec.title.is_empty() {
+            sess.rec.title = fallback;
+        }
         sess.rec.root = root;
         sess.rec.members = frozen_keys;
-        sess.rec.windows = if windows.is_empty() { vec![window] } else { windows };
+        sess.rec.windows = if !windows.is_empty() {
+            windows
+        } else if window != 0 {
+            vec![window]
+        } else {
+            vec![]
+        };
         sess.rec.frozen_at_ms = Some(now_ms());
+        sess.rec.muted = muted;
+        sess.rec.sleep_frozen = why == Why::Sleep;
         // Launchers waiting on the game (Steam) now see it as closed.
         for mut stub in sess.stubs.drain(..) {
             let _ = stub.send(&Reply::Detach);
         }
+        let (id, title) = (sess.rec.id, sess.rec.title.clone());
+        match shot {
+            Some(shot) => {
+                let shot = Arc::new(shot);
+                self.shots.insert(id, shot.clone());
+                shots::save_async(id, shot);
+            }
+            None if why == Why::Hotkey => {
+                self.shots.remove(&id);
+                shots::remove(id);
+            }
+            None => {}
+        }
 
-        let mut msg = format!("Froze {} in {} ms", sess.rec.title, report.elapsed.as_millis());
-        if self.settings.evict_on_freeze {
-            match self.be.evict(&group) {
-                Ok(ev) => {
-                    let moved = ev.before.resident.saturating_sub(ev.after.resident);
-                    let sess = &mut self.sessions[idx];
-                    sess.rec.evicted = true;
-                    sess.rec.bytes_evicted = moved;
-                    msg.push_str(&format!(", moved {} to disk", human_bytes(moved)));
+        let mut msg = format!("Froze {title} in {} ms", report.elapsed.as_millis());
+        let evict = match why {
+            Why::Hotkey => self.settings.evict_on_freeze,
+            // Hibernate writes RAM to disk anyway; evicting first would only add pagefile writes
+            // and delay the power-off (ARCHITECTURE §4.3).
+            Why::Sleep | Why::PowerOff => false,
+        };
+        let mut moved = None;
+        if evict {
+            match self.evict_idx(idx) {
+                Ok(m) => {
+                    moved = Some(m);
+                    msg.push_str(&format!(", moved {} to disk", human_bytes(m)));
                 }
                 Err(e) => msg.push_str(&format!(" (memory stayed in RAM: {e})")),
             }
         }
         self.note(msg.clone());
         self.save();
+        if why == Why::Hotkey {
+            let body = match moved {
+                Some(m) if m > 0 => {
+                    format!("{} moved to disk. {} resumes it.", human_bytes(m), self.settings.resume_hotkey)
+                }
+                _ => format!("{} resumes it.", self.settings.resume_hotkey),
+            };
+            self.notify(format!("Froze {title}"), body);
+        }
         Ok(msg)
+    }
+
+    /// Moves a frozen game's memory to disk. Returns how much left RAM.
+    fn evict_idx(&mut self, idx: usize) -> Res<u64> {
+        let group = self.group_of(idx);
+        let ev = self.be.evict(&group).map_err(s)?;
+        let moved = ev.before.resident.saturating_sub(ev.after.resident);
+        let sess = &mut self.sessions[idx];
+        sess.rec.evicted = true;
+        sess.rec.bytes_evicted += moved;
+        Ok(moved)
+    }
+
+    fn shot_for(&mut self, id: u64) -> Option<Arc<Shot>> {
+        if let Some(s) = self.shots.get(&id) {
+            return Some(s.clone());
+        }
+        let shot = Arc::new(shots::load(&shots::full_path(id))?);
+        self.shots.insert(id, shot.clone());
+        Some(shot)
     }
 
     /// Thaws a session and brings its window back. Returns a live PID of the game.
     pub fn resume(&mut self, id: u64) -> Res<u32> {
+        self.resume_with(id, true)
+    }
+
+    /// `focus`: bring the game to the front (not after waking from sleep, where it never left).
+    fn resume_with(&mut self, id: u64, focus: bool) -> Res<u32> {
+        let t0 = Instant::now();
         let idx = self.index_of(id)?;
         let group = self.group_of(idx);
-        if self.sessions[idx].frozen() {
+        let was_frozen = self.sessions[idx].frozen();
+
+        // Show the last frame over the hidden window while the game wakes up.
+        let hidden = self.sessions[idx].rec.windows.first().copied().filter(|&w| w != 0 && !desktop::is_visible(w));
+        let cover = match hidden {
+            Some(w) if focus && was_frozen => {
+                self.shot_for(id).zip(system::client_rect_on_screen(w)).and_then(|(shot, r)| cover::show(shot, r))
+            }
+            _ => None,
+        };
+
+        if was_frozen {
             if self.sessions[idx].rec.evicted {
                 let _ = self.be.prefetch(&group);
             }
@@ -279,25 +459,68 @@ impl Core {
         let windows = std::mem::take(&mut sess.rec.windows);
         desktop::show_windows(&windows);
         let pids: Vec<u32> = sess.rec.members.iter().map(|m| m.pid).collect();
-        let target = windows.first().copied().or_else(|| desktop::visible_windows(&pids).first().copied());
-        if let Some(w) = target {
-            std::thread::sleep(Duration::from_millis(50)); // let the async show land first
-            desktop::focus(w);
+        if sess.rec.muted {
+            let _ = audio::set_muted(&pids, false);
         }
+        if focus {
+            let target = windows.first().copied().or_else(|| desktop::visible_windows(&pids).first().copied());
+            if let Some(w) = target {
+                std::thread::sleep(Duration::from_millis(50)); // let the async show land first
+                desktop::focus(w);
+            }
+        }
+        drop(cover); // fades out now that the game is back
         sess.rec.frozen_at_ms = None;
         sess.rec.evicted = false;
         sess.rec.bytes_evicted = 0;
+        sess.rec.muted = false;
+        sess.rec.sleep_frozen = false;
         let title = sess.rec.title.clone();
         let pid = sess.rec.members.iter().find(|m| self.be.alive(**m)).map(|m| m.pid).unwrap_or(sess.rec.root.pid);
-        self.note(format!("Resumed {title}"));
+        let ms = t0.elapsed().as_millis();
+        self.note(format!("Resumed {title} in {ms} ms"));
         self.save();
+        if focus && was_frozen {
+            self.notify(format!("Resumed {title}"), format!("Back in {:.1} s", ms as f64 / 1000.0));
+        }
         Ok(pid)
+    }
+
+    /// The resume shortcut: brings back the most recently frozen game.
+    pub fn resume_last(&mut self) -> Res<u32> {
+        let id = self
+            .sessions
+            .iter()
+            .filter(|s| s.frozen())
+            .max_by_key(|s| s.rec.frozen_at_ms)
+            .map(|s| s.rec.id)
+            .ok_or("No frozen games to resume")?;
+        self.resume(id)
     }
 
     pub fn resume_all(&mut self) {
         let ids: Vec<u64> = self.sessions.iter().filter(|s| s.frozen()).map(|s| s.rec.id).collect();
         for id in ids {
             let _ = self.resume(id);
+        }
+    }
+
+    pub fn set_pinned(&mut self, id: u64, pinned: bool) -> Res<()> {
+        let idx = self.index_of(id)?;
+        self.sessions[idx].rec.pinned = pinned;
+        if pinned && self.room_offer.as_ref().is_some_and(|o| o.id == id) {
+            self.room_offer = None;
+        }
+        self.save();
+        Ok(())
+    }
+
+    fn forget(&mut self, id: u64) {
+        self.shots.remove(&id);
+        self.mem.remove(&id);
+        shots::remove(id);
+        if self.room_offer.as_ref().is_some_and(|o| o.id == id) {
+            self.room_offer = None;
         }
     }
 
@@ -315,6 +538,7 @@ impl Core {
         }
         let _ = self.journal.compact_if_idle();
         let sess = self.sessions.remove(idx);
+        self.forget(id);
         self.note(format!("Closed {}", sess.rec.title));
         self.save();
         Ok(())
@@ -326,8 +550,8 @@ impl Core {
         let found = self.sessions.iter().position(|s| exe_id(&s.rec.exe) == want);
         let Some(idx) = found else {
             let mut stub = stub;
-            let _ = stub.send(&Reply::Spawn);
-            return Some(stub); // the stub will send Register on this connection
+            let _ = stub.send(&Reply::Spawn { make_room: self.launch_room_offer() });
+            return Some(stub); // the stub will send Quit and/or Register on this connection
         };
         let id = self.sessions[idx].rec.id;
         let mut stub = stub;
@@ -371,6 +595,9 @@ impl Core {
                 frozen_at_ms: None,
                 evicted: false,
                 bytes_evicted: 0,
+                pinned: false,
+                muted: false,
+                sleep_frozen: false,
             },
             job,
             stubs: vec![stub],
@@ -380,17 +607,190 @@ impl Core {
 
     /// Drops sessions whose game has exited.
     pub fn prune(&mut self) -> bool {
-        let before = self.sessions.len();
         let be = &self.be;
-        self.sessions.retain(|s| {
-            be.alive(s.rec.root)
-                || s.rec.members.iter().any(|m| be.alive(*m))
-                || s.job.as_ref().is_some_and(|j| !j.pids().is_empty())
-        });
-        let changed = self.sessions.len() != before;
-        if changed {
+        let (keep, gone): (Vec<Session>, Vec<Session>) =
+            std::mem::take(&mut self.sessions).into_iter().partition(|s| {
+                be.alive(s.rec.root)
+                    || s.rec.members.iter().any(|m| be.alive(*m))
+                    || s.job.as_ref().is_some_and(|j| !j.pids().is_empty())
+            });
+        self.sessions = keep;
+        for s in &gone {
+            self.forget(s.rec.id);
+        }
+        if !gone.is_empty() {
             self.save();
         }
-        changed
+        !gone.is_empty()
+    }
+
+    // ---- Memory manager ----
+
+    /// The oldest frozen game that isn't pinned: the one to close when memory runs out.
+    fn oldest_closable(&self) -> Option<RoomOffer> {
+        let s = self.sessions.iter().filter(|s| s.frozen() && !s.rec.pinned).min_by_key(|s| s.rec.frozen_at_ms)?;
+        let bytes = self.mem.get(&s.rec.id).map(|m| m.private.max(m.resident)).unwrap_or(s.rec.bytes_evicted);
+        Some(RoomOffer { id: s.rec.id, title: s.rec.title.clone(), bytes, frozen_at_ms: s.rec.frozen_at_ms? })
+    }
+
+    /// Before a new game starts: if memory (RAM + pagefile) is nearly used up, which frozen game
+    /// to offer closing first.
+    fn launch_room_offer(&self) -> Option<RoomOffer> {
+        if !self.settings.manage_memory {
+            return None;
+        }
+        let m = system::memory_status();
+        let low = m.commit_avail < (4 * GIB).max(m.commit_limit / 10);
+        if low { self.oldest_closable() } else { None }
+    }
+
+    /// "Not now" on the memory warning.
+    pub fn snooze_room_offer(&mut self) {
+        self.room_offer = None;
+        self.snooze_until_ms = now_ms() + SNOOZE_MS;
+    }
+
+    /// Runs every few seconds: refreshes memory numbers, notes the game in front, and keeps
+    /// memory in check by moving frozen games to disk and suggesting one to close.
+    pub fn tick(&mut self) {
+        self.track_foreground();
+        self.memory = system::memory_status();
+        for i in 0..self.sessions.len() {
+            let id = self.sessions[i].rec.id;
+            match self.be.mem_stats(&self.group_of(i)) {
+                Ok(m) => self.mem.insert(id, m),
+                Err(_) => self.mem.remove(&id),
+            };
+        }
+        if !self.settings.manage_memory {
+            self.room_offer = None;
+            return;
+        }
+        // RAM is short: move the oldest frozen game still in RAM to disk.
+        if self.memory.load_pct >= RAM_HIGH_PCT
+            && let Some(idx) = (0..self.sessions.len())
+                .filter(|&i| self.sessions[i].frozen() && !self.sessions[i].rec.evicted)
+                .min_by_key(|&i| self.sessions[i].rec.frozen_at_ms)
+        {
+            let title = self.sessions[idx].rec.title.clone();
+            if let Ok(moved) = self.evict_idx(idx) {
+                self.note(format!("Memory was low, so {title} moved {} to disk", human_bytes(moved)));
+                self.save();
+            }
+        }
+        // RAM + pagefile nearly used up: only closing a game frees it. Suggest one.
+        let m = self.memory;
+        let tight = m.commit_avail < (2 * GIB).max(m.commit_limit / 20);
+        if tight && now_ms() >= self.snooze_until_ms {
+            if self.room_offer.is_none()
+                && let Some(o) = self.oldest_closable()
+            {
+                self.notify(
+                    "Memory is almost full",
+                    format!("Open QuickSwitch to close {} ({}).", o.title, human_bytes(o.bytes)),
+                );
+                self.room_offer = Some(o);
+            }
+        } else if !tight {
+            self.room_offer = None;
+        }
+    }
+
+    fn track_foreground(&mut self) {
+        let Some((pid, window, title)) = desktop::foreground() else { return };
+        if pid == std::process::id() || !system::covers_monitor(window) {
+            return;
+        }
+        let Some(exe) = desktop::exe_path(pid) else { return };
+        let name = exe.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if deny::protected(&name, pid, std::process::id()).is_some() || NOT_GAMES.contains(&name.as_str()) {
+            return;
+        }
+        if let Ok(key) = self.be.key_of(pid) {
+            self.seen_game = Some(SeenGame { key, window, title });
+        }
+    }
+
+    // ---- Sleep, wake and power-off ----
+
+    /// Games that are running right now: tracked sessions plus the last fullscreen game seen.
+    fn running_games(&self) -> Vec<(u32, WindowId, String)> {
+        let mut out = Vec::new();
+        for s in self.sessions.iter().filter(|s| !s.frozen()) {
+            let mut pids: Vec<u32> = s.job.as_ref().map(Job::pids).unwrap_or_default();
+            pids.extend(s.rec.members.iter().filter(|m| self.be.alive(**m)).map(|m| m.pid));
+            let Some(&pid) = pids.first() else { continue };
+            let window = desktop::visible_windows(&pids).first().copied().unwrap_or(0);
+            out.push((pid, window, s.rec.title.clone()));
+        }
+        if let Some(g) = &self.seen_game
+            && self.be.alive(g.key)
+            && self.session_for(g.key.pid).is_none()
+        {
+            let window = if desktop::is_window(g.window) { g.window } else { 0 };
+            out.push((g.key.pid, window, g.title.clone()));
+        }
+        out
+    }
+
+    fn freeze_running(&mut self, why: Why) -> usize {
+        let mut n = 0;
+        for (pid, window, title) in self.running_games() {
+            match self.freeze(pid, window, title, why) {
+                Ok(_) => n += 1,
+                Err(e) => self.note(e),
+            }
+        }
+        n
+    }
+
+    /// The PC is going to sleep: freeze what's running so it can't drain the battery or notice
+    /// the lost time. Windows allows about two seconds; freezing takes milliseconds.
+    pub fn on_sleep(&mut self) {
+        if self.settings.freeze_on_sleep {
+            let n = self.freeze_running(Why::Sleep);
+            if n > 0 {
+                self.note(format!("PC went to sleep: froze {n} game(s)"));
+            }
+        }
+    }
+
+    /// The PC woke up: resume, in place, the games that sleep froze.
+    pub fn on_wake(&mut self) {
+        let ids: Vec<u64> =
+            self.sessions.iter().filter(|s| s.frozen() && s.rec.sleep_frozen).map(|s| s.rec.id).collect();
+        for id in &ids {
+            if let Err(e) = self.resume_with(*id, false) {
+                self.note(e);
+            }
+        }
+        if !ids.is_empty() {
+            self.note(format!("PC woke up: resumed {} game(s)", ids.len()));
+        }
+    }
+
+    /// First half of "Power off and keep my games": freeze everything that runs. The caller
+    /// then hibernates with the core unlocked.
+    pub fn prepare_power_off(&mut self) -> Res<usize> {
+        if !system::hibernate_available() {
+            return Err(HIBERNATE_OFF.into());
+        }
+        self.freeze_running(Why::PowerOff);
+        self.save();
+        let n = self.sessions.iter().filter(|s| s.frozen()).count();
+        self.note(format!("Powering off with {n} game(s) frozen"));
+        Ok(n)
+    }
+
+    /// Second half: the PC is back on.
+    pub fn after_power_on(&mut self) {
+        let n = self.sessions.iter().filter(|s| s.frozen()).count();
+        self.note(format!("Welcome back: {n} game(s) ready to resume"));
+        if n > 0 {
+            self.notify("Welcome back", format!("{n} game(s) are ready to resume."));
+        }
     }
 }
+
+pub const HIBERNATE_OFF: &str = "Hibernate is turned off on this PC, so games can't be kept through a power-off. \
+     Turn it on in Settings → Power off.";

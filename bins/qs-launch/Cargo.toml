@@ -1,6 +1,6 @@
 [package]
 name = "qs-launch"
-description = "QuickSwitch launcher stub: put in front of a game's command (Steam launch options, desktop shortcuts) so relaunching resumes a frozen game."
+description = "QuickSwitch launcher stub behind QuickSwitch desktop shortcuts: starts a game, or resumes it if frozen."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [target.'cfg(windows)'.dependencies]
 qs-ipc.workspace = true
+qs-platform.workspace = true
 qs-platform-windows.workspace = true
 windows-sys = { workspace = true, features = ["Win32_System_Environment", "Win32_UI_WindowsAndMessaging"] }
 

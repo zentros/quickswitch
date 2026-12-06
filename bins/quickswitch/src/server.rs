@@ -43,6 +43,23 @@ fn handle(mut conn: Conn<std::fs::File>, core: &Mutex<Core>, show_window: &dyn F
                     None => return,
                 }
             }
+            Request::Quit { id } => {
+                let reply = match core.lock().unwrap().quit_game(id) {
+                    Ok(()) => Reply::Ok,
+                    Err(message) => Reply::Error { message },
+                };
+                let _ = conn.send(&reply);
+            }
+            Request::Power { suspend } => {
+                let mut c = core.lock().unwrap();
+                if suspend {
+                    c.on_sleep()
+                } else {
+                    c.on_wake()
+                }
+                drop(c);
+                let _ = conn.send(&Reply::Ok);
+            }
             Request::Register { pid, exe } => {
                 core.lock().unwrap().register(pid, exe, conn);
                 return;

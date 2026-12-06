@@ -237,6 +237,12 @@ fn main() -> Result<()> {
                 let mut sessions = store.load();
                 for s in sessions.iter_mut().filter(|s| s.frozen_at_ms.is_some()) {
                     qs_platform_windows::desktop::show_windows(&s.windows);
+                    if s.muted {
+                        let pids: Vec<u32> = s.members.iter().map(|m| m.pid).collect();
+                        let _ = qs_platform_windows::audio::set_muted(&pids, false);
+                        s.muted = false;
+                    }
+                    s.sleep_frozen = false;
                     s.windows.clear();
                     s.frozen_at_ms = None;
                     s.evicted = false;

@@ -210,12 +210,12 @@ pub trait ProcessBackend: Send + Sync + 'static {
 | **evict** | `SetProcessWorkingSetSizeEx(h, -1, -1)` (same effect as `EmptyWorkingSet`) per member. Modified pages are written to the pagefile by the memory manager. Optional: lower the memory priority to `MEMORY_PRIORITY_VERY_LOW` via `SetProcessInformation(ProcessMemoryPriority)` **before** trimming, so the pages are reclaimed first. | Commit charge is **not** reduced (rule 4 above). |
 | **prefetch** | Read VA ranges with `VirtualQueryEx` (needs `PROCESS_QUERY_INFORMATION`), then call `PrefetchVirtualMemory(hProcess, ranges)` in 256 MB batches, hottest first. Restore memory priority to normal. | Async I/O issued by the kernel, so the target queue depth stays high and NVMe is used fully. |
 | **mem_stats** | `GetProcessMemoryInfo` (`PROCESS_MEMORY_COUNTERS_EX2`); VRAM via PDH `\GPU Process Memory(pid_*)\Dedicated Usage`. | Query PDH lazily, only when the overlay is open or for policy. |
-| **audio_mute** | `IAudioSessionManager2` → enumerate sessions → match PID → `ISimpleAudioVolume::SetMute`. | Runs on a dedicated COM MTA thread. |
+| **audio_mute** | `IMMDeviceEnumerator` → every active render endpoint → `IAudioSessionManager2` → enumerate sessions → match PID (`IAudioSessionControl2::GetProcessId`) → `ISimpleAudioVolume::SetMute`. | M1.5: `audio.rs`, runs on the calling thread after joining the MTA. |
 | **focus** | `AllowSetForegroundWindow` + `SetForegroundWindow` on the top-level window; if Windows refuses, use the `AttachThreadInput` fallback with the current foreground thread. | |
 | **watch_foreground** | `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` on a message-loop thread → channel. | Zero idle cost. |
 | **watch_process_start** | WMI `__InstanceCreationEvent` is too heavy. Use **ETW** `Microsoft-Windows-Kernel-Process` instead (needs admin) when the broker is present. Otherwise use foreground events: a new foreground window owned by an unknown exe triggers detection. | |
 | **watch_exit** | `RegisterWaitForSingleObject` on the process handle. | |
-| **capture** | `Windows.Graphics.Capture` of the game's HWND, single frame, before freeze. | The capture border is suppressed with `IsBorderRequired = false` (Win11). |
+| **capture** | M1.5: GDI `BitBlt` from the screen DC over the window's client rect, before the window is hidden. The game is in front when the freeze shortcut is pressed, so the screen holds its last frame; this also works for flip-model DirectX swapchains, which `PrintWindow` often returns black. | Later: `Windows.Graphics.Capture` of the HWND for games not in front (border suppressed with `IsBorderRequired = false`). |
 
 **Required handle rights:** `PROCESS_SUSPEND_RESUME | PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA | PROCESS_SET_INFORMATION | SYNCHRONIZE`, plus `PROCESS_VM_OPERATION` for prefetch only (verified in M0: `PrefetchVirtualMemory` fails without it). No `VM_READ`/`VM_WRITE`/`CREATE_THREAD`, ever.
 
@@ -253,11 +253,20 @@ qs poweroff ──► SessionActor:
 |---|---|---|
 | Capability | `GetPwrCapabilities` → `SystemS4 && HiberFilePresent` | logind `CanHibernate` == `yes` (it already checks swap size and lockdown) |
 | Trigger | `SetSuspendState(Hibernate=TRUE, Force=FALSE, DisableWakeEvent=FALSE)` (needs `SeShutdownPrivilege`, which a normal user has) | logind `org.freedesktop.login1.Manager.Hibernate(interactive=true)` over the system bus |
-| Wake detection | `WM_POWERBROADCAST` / `PBT_APMRESUMEAUTOMATIC` on the message-loop thread | logind `PrepareForSleep(false)` signal |
-| Pre-sleep hook (F-23) | `RegisterSuspendResumeNotification` | logind **delay inhibitor lock** (`Inhibit("sleep", …, "delay")`): freeze, then release the lock |
+| Wake detection | `PowerRegisterSuspendResumeNotification(DEVICE_NOTIFY_CALLBACK)`: `PBT_APMRESUMEAUTOMATIC` (no window needed; also fires on Modern Standby) | logind `PrepareForSleep(false)` signal |
+| Pre-sleep hook (F-23) | Same callback, `PBT_APMSUSPEND`: freeze in place within Windows' ~2 s budget | logind **delay inhibitor lock** (`Inhibit("sleep", …, "delay")`): freeze, then release the lock |
 | Pending-update warning | `HKLM\…\WindowsUpdate\Auto Update\RebootRequired` exists | `/run/reboot-required` (Debian family) or `needs-restarting -r` |
 
 `ProcessBackend` gains `fn can_hibernate(&self) -> HibernateSupport` and `fn hibernate(&self) -> Result<()>`. Windows Fast Startup is unaffected, because it only hibernates the kernel session, not user processes.
+
+### 4.3.1 M1.5 implementation notes (Windows app)
+
+- `qs-platform-windows::system`: memory status (`GlobalMemoryStatusEx`), window capture, `covers_monitor`, power callbacks, `hibernate_available` / `hibernate`. `audio`: per-PID mute.
+- The app's `Core` freezes for one of three reasons (`Why`): **Hotkey** (screenshot, hide, mute, evict per settings), **Sleep** (mute only; frozen in place and resumed on wake) and **PowerOff** (hide and mute, then hibernate with the core unlocked so the sleep callback can run).
+- "Running games" for sleep and power-off are the tracked sessions plus the last fullscreen app seen in front by the 3 s tick, minus the deny list and a not-a-game list (browsers, video players, lock screen).
+- **Memory manager** (in the 3 s tick): RAM ≥ 85% → evict the oldest frozen game still in RAM; commit nearly exhausted → offer to close the oldest unpinned frozen game (banner + notification, snooze 10 min). `qs-launch` gets the same offer in `Reply::Spawn { make_room }` and asks with a message box before starting a new game.
+- **Resume cover** (`cover.rs`): a topmost, layered, click-through, no-activate popup over the window's client rect, painted with the full-size last frame on its own thread; it fades out once the game is thawed, shown and focused.
+- **Tray** runs on its own thread with its own message loop, so the badge updates while the egui window is hidden. Notifications use WinRT toasts under an AppUserModelID registered in HKCU.
 
 ### 4.4 T3 capsule saves
 

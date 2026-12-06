@@ -21,7 +21,18 @@ tray-icon = "0.28"
 raw-window-handle = "0.6"
 mslnk = "0.1"
 directories.workspace = true
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_Security"] }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows = { version = "0.101", features = ["UI_Notifications", "Data_Xml_Dom", "Win32_Foundation", "Win32_System_Com"] }
+png = "0.18"
 
 [lints]
 workspace = true

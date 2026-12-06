@@ -68,6 +68,16 @@ unsafe extern "system" fn collect_visible(hwnd: HWND, lparam: LPARAM) -> i32 {
     1
 }
 
+pub fn is_window(w: WindowId) -> bool {
+    // SAFETY: IsWindow accepts any value.
+    unsafe { IsWindow(w as HWND) != 0 }
+}
+
+pub fn is_visible(w: WindowId) -> bool {
+    // SAFETY: IsWindowVisible accepts any value.
+    unsafe { IsWindowVisible(w as HWND) != 0 }
+}
+
 /// Visible top-level windows owned by any of `pids`.
 pub fn visible_windows(pids: &[u32]) -> Vec<WindowId> {
     let mut ctx = EnumCtx { pids: pids.iter().copied().collect(), found: Vec::new() };

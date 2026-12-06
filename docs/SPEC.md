@@ -67,23 +67,28 @@ QuickSwitch has two answers. For games running normally it freezes them (T1/T2).
 | F-03 | **Suspend** a session: snapshot thumbnail → mute audio → freeze tree → (optional) evict memory. |
 | F-04 | **Resume** a session: prefetch memory → thaw tree → unmute → restore foreground focus. |
 | F-05 | **Switch** = suspend the current foreground session and resume the target as one action. |
-| F-06 | Configurable slot limit (default 4). If memory budget is exceeded: demote oldest T1 → T2. If still exceeded: **notify and ask**. Never kill a game silently; auto-close is opt-in. |
-| F-07 | Pin sessions (never auto-demoted or auto-closed). |
+| F-06 | **Memory manager** (setting, default on). Every 3 s: if RAM use is ≥ 85%, the oldest frozen game still in RAM is moved to disk (T1 → T2). If RAM + pagefile is nearly used up (less than max(2 GiB, 5%) left), the window shows a banner and a notification offers to close the oldest unpinned frozen game; "Not now" snoozes it for 10 minutes. Starting a game through a QuickSwitch shortcut with less than max(4 GiB, 10%) left asks first. **Never closes a game without asking.** A slot limit (default 4) is planned. |
+| F-07 | Pin sessions: a pinned game is never offered for closing. |
 | F-08 | "Close session" = graceful `WM_CLOSE` / `SIGTERM`, then hard kill after timeout, only with user confirmation. |
 | F-09 | Sessions whose process exits on its own are removed automatically (pidfd / process handle wait). |
 | F-10 | **Panic resume:** a global hotkey and CLI command that thaws every frozen process QuickSwitch has ever frozen, even after a crash (journal-backed). |
 | F-11 | **Freeze hotkey** (default `Alt+F5`, rebindable): freezes the game in the foreground. Memory is moved to disk by default (setting: "Move frozen games' memory to disk"). |
 | F-12 | Frozen games **disappear from the taskbar and screen**: their windows are hidden *before* the freeze (the game's own thread must process the hide) and shown again on resume. |
 | F-13 | **Relaunch = resume.** Double-clicking a QuickSwitch desktop shortcut (which runs `qs-launch`) resumes and focuses a frozen game instead of starting a second copy. |
+| F-15 | **Resume shortcut** (default `Alt+F6`, rebindable): resumes the most recently frozen game. Also in the tray menu. |
+| F-16 | **Last frame.** The freeze shortcut captures the game's picture before hiding it. A 320-px thumbnail shows on the game's card. On resume, the full frame covers the window (click-through, never focused) until the game is back, then fades out over about 0.4 s, so there is no black flash. |
+| F-17 | **Mute while frozen** (setting, default on): the game's audio sessions are muted before the freeze and unmuted on resume. `qs panic` and an app restart unmute too. |
+| F-18 | **Notifications** (setting, default on): "Froze X · 4.1 GB moved to disk", "Resumed X", memory warnings, "Welcome back" after power-off. Windows hides them during fullscreen games (Do Not Disturb). |
+| F-19 | **Tray badge**: the tray icon shows how many games are frozen; the tooltip says it in words. Cards show how long a game has been paused and how much memory it holds (in total and in RAM). |
 | F-14 | ~~Launchers see a frozen game as stopped.~~ **Not achievable on Windows** (M1 testing): launchers such as Steam track the game's own process, which still exists while frozen. Only a true save-and-exit (T3, Linux) can make a launcher see the game as closed. |
 
 ### 5.2 Power-off resume (v1)
 | ID | Requirement |
 |---|---|
-| F-20 | **"Power off & keep games"** action (tray, overlay, CLI): freeze all sessions, then request OS hibernate. |
-| F-21 | `qs doctor` and the settings page check that hibernate is available. Windows: hiberfile enabled, `S4` supported. Linux: logind `CanHibernate`, swap ≥ RAM, and no kernel lockdown blocking hibernate. If it's unavailable, the UI explains how to enable it and the action is greyed out. |
+| F-20 | **"Power off & keep games"** action (tray, window; CLI later): freeze all running games (hidden and muted, not evicted), then request OS hibernate. After power-on, games stay frozen and the window opens with a "Welcome back" notification. |
+| F-21 | `qs doctor` and the settings page check that hibernate is available (the Windows app's settings show it and offer **Turn on hibernate**, which runs `powercfg /hibernate on` behind Windows' admin prompt). Windows: hiberfile enabled, `S4` supported. Linux: logind `CanHibernate`, swap ≥ RAM, and no kernel lockdown blocking hibernate. If it's unavailable, the UI explains how to enable it and the action is greyed out. |
 | F-22 | On wake, sessions stay **frozen**, and the switcher opens so the user chooses what to resume. Nothing resumes unattended. |
-| F-23 | Optional: freeze all sessions automatically before *any* OS sleep/hibernate, then return them to their previous state on wake. Default off. |
+| F-23 | **Freeze on sleep** (setting, default on): before the PC sleeps, running games are frozen in place (not hidden or evicted); on wake they are resumed automatically. "Running games" are tracked sessions plus the last fullscreen game seen in front (browsers, video players and the lock screen excluded). Games frozen for power-off (F-20) stay frozen. |
 | F-24 | Warn before power-off when an online session is frozen ("will disconnect"). |
 
 ### 5.3 Capsule saves (v2, Linux)
@@ -177,7 +182,8 @@ Design rules that follow from these budgets:
 
 - Config: `%APPDATA%\QuickSwitch\config.toml` / `$XDG_CONFIG_HOME/quickswitch/config.toml`
 - State DB + journal: `%LOCALAPPDATA%\QuickSwitch\` / `$XDG_STATE_HOME/quickswitch/`
-- Thumbnails: WebP, ≤ 480p, ≤ 60 KB each, deleted with their session.
+- Screenshots: `shots\<id>.png` (full frame, for the resume cover) and `shots\<id>-thumb.png` (320 px wide) in the state folder, deleted with their session.
+- M1.5 `config.toml` keys: `hotkey`, `resume_hotkey`, `evict_on_freeze`, `hide_frozen_windows`, `mute_frozen`, `notifications`, `freeze_on_sleep`, `manage_memory`, `start_with_windows`. The sample below is the long-term layout.
 
 ```toml
 [general]
@@ -226,7 +232,7 @@ Capsule saves: `$XDG_DATA_HOME/quickswitch/saves/<game>/<slot>/` (see ARCHITECTU
 | Wayland GNOME | No layer-shell: overlay is a normal top-level window; global hotkey via GlobalShortcuts portal. |
 | Steam and other launchers | Keep showing a frozen game as **Running** (confirmed with Steam in M1): they track the game's own process. Don't press STOP, as it ends the frozen game. Resume from QuickSwitch instead. |
 | Console-subsystem games via `qs-launch` | May hang at start on systems where Windows Terminal is the default console host (seen in M1 testing). Windowed games are unaffected. |
-| Laptop sleep / hibernate | Fully compatible. Suspended games survive OS sleep and OS hibernate like any process. |
+| Laptop sleep / hibernate | Fully compatible. Frozen games survive OS sleep and hibernate like any process. With F-23 on, the game you're playing is frozen for the sleep and resumed on wake. |
 | Power-off resume with Secure Boot (Linux) | Many distros disable hibernate under kernel lockdown. `qs doctor` explains this; PO is unavailable there. |
 | Power-off resume + Windows Update reboot | The reboot loses all sessions; the UI warns when an update reboot is pending. |
 | Capsule restore after GPU/driver/Proton update | Refused (F-34). Save files are kept so the user can roll back the driver. |
@@ -246,6 +252,7 @@ Capsule saves: `$XDG_DATA_HOME/quickswitch/saves/<game>/<slot>/` (see ARCHITECTU
 |---|---|---|
 | **M0 Spike** (2 wk) | `qs` CLI freeze/thaw/evict of a PID tree on both OSes | Manual resume of 5 real games works |
 | **M1 Agent** (4 wk) | Agent daemon, IPC, journal, panic, CLI on IPC | Soak test: 0 stuck processes |
+| **M1.5 Comfort** (Windows, done) | F-06, F-07, F-15…F-19, F-20…F-23: resume shortcut, last-frame thumbnails and resume cover, mute, notifications, tray badge, memory manager, freeze on sleep, power-off via hibernate | e2e script passes |
 | **M2 Smarts** (4 wk) | Game detection, store scanners, memory budget, auto-evict, anti-cheat guard | Budget policy unit + integration tests |
 | **M3 Switcher** (4 wk) | Overlay, thumbnails, hotkeys, gamepad, tray, audio mute, focus restore | P-04, P-06 met |
 | **M3.5 Power-off** (1 wk) | F-20…F-24, hibernate capability checks, wake handling | 20 power-off/on cycles, 0 lost sessions |
@@ -282,3 +289,18 @@ and Linux, similar to Steam Big Picture, with Quick Resume built in.
   panel, then the Linux session, then power-off resume.
 
 Before building it, rewrite this spec and the architecture around it.
+
+### To do: more features
+
+Not designed in detail yet. Roughly in order of value for effort.
+
+| Feature | What it does | Notes |
+|---|---|---|
+| **Anti-cheat guard** | Detects EasyAntiCheat, BattlEye, Vanguard, Ricochet and similar, and refuses to freeze those games | Protects players from bans. Detect by loaded modules, services and known install paths. Part of M2. |
+| **Controller shortcut** | Freeze and resume with a button combo (for example holding View + Menu) | XInput / Windows.Gaming.Input polling on Windows, evdev on Linux. Works without the Guide button, and carries over to QS Launcher. |
+| **Auto-freeze when you step away** | Freezes the game when the PC locks, or after the keyboard, mouse and controller are idle for a while | `WTS_SESSION_LOCK` notifications plus `GetLastInputInfo`; idle time configurable, off by default. |
+| **Battery saver** | On battery, freezes a game you switched away from (Alt+Tab), so it doesn't keep rendering in the background | Unfreezes when you switch back. Laptops only; uses the power-source notifications. |
+| **Play time** | Total and per-session play time per game, counting only time actually played, not time frozen | Stored with the session list; shown on cards. |
+| **Game profiles** | Per-game settings: never evict, always mute, a custom shortcut, "breaks when frozen" | Keyed by executable path. |
+| **Instant replay** | Keeps the last 30 seconds of gameplay, ready to save as a clip | Lower priority: Windows Game Bar and GPU vendors' apps already do this. |
+| **Compatibility list** | Players report "works / flickers / crashes on resume" per game; QuickSwitch warns before freezing a game known to break | Needs an online service, so it comes last. |

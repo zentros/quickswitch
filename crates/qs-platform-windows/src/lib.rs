@@ -4,7 +4,9 @@
 //! `PROCESS_VM_WRITE` or `PROCESS_CREATE_THREAD`, and never inject anything.
 #![cfg(windows)]
 
+pub mod audio;
 pub mod desktop;
+pub mod system;
 
 use qs_core::deny;
 use qs_platform::*;

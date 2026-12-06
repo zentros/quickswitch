@@ -12,20 +12,47 @@
 
 #[cfg(windows)]
 mod launch {
-    use qs_ipc::{Conn, Reply, Request, pipe};
+    use qs_ipc::{Conn, Reply, Request, RoomOffer, pipe};
+    use qs_platform::human_bytes;
     use qs_platform_windows::desktop;
     use std::fs::File;
     use std::path::PathBuf;
     use std::process::exit;
     use std::time::Duration;
     use windows_sys::Win32::System::Environment::GetCommandLineW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IDYES, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_YESNO, MESSAGEBOX_STYLE, MessageBoxW,
+    };
 
-    fn error_box(msg: &str) {
+    fn message_box(msg: &str, style: MESSAGEBOX_STYLE) -> i32 {
         let text: Vec<u16> = msg.encode_utf16().chain(Some(0)).collect();
         let title: Vec<u16> = "QuickSwitch".encode_utf16().chain(Some(0)).collect();
         // SAFETY: both strings are NUL-terminated.
-        unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR) };
+        unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), style | MB_SETFOREGROUND) }
+    }
+
+    fn error_box(msg: &str) {
+        message_box(msg, MB_OK | MB_ICONERROR);
+    }
+
+    /// Memory is nearly full: ask whether to close a frozen game before starting this one.
+    fn offer_room(c: &mut Conn<File>, offer: &RoomOffer) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        let mins = (now.as_millis() as u64).saturating_sub(offer.frozen_at_ms) / 60_000;
+        let ago = if mins < 60 { format!("{mins} min") } else { format!("{} h {} min", mins / 60, mins % 60) };
+        let msg = format!(
+            "Your PC is almost out of memory.
+
+Close {} (frozen for {ago}, using {}) before starting this game?
+
+             Anything you haven't saved in {} will be lost. Choose No to start anyway.",
+            offer.title,
+            human_bytes(offer.bytes),
+            offer.title
+        );
+        if message_box(&msg, MB_YESNO | MB_ICONWARNING) == IDYES && c.send(&Request::Quit { id: offer.id }).is_ok() {
+            let _ = c.recv::<Reply>();
+        }
     }
 
     /// Splits off the first token of a Windows command line (quoted or not).
@@ -91,8 +118,7 @@ mod launch {
         if exe.is_empty() {
             error_box(concat!(
                 "qs-launch starts or resumes a game.\n\n",
-                "Usage: qs-launch.exe <game.exe> [arguments]\n",
-                "Steam launch options: <path to qs-launch.exe> %command%"
+                "Usage: qs-launch.exe <game.exe> [arguments]"
             ));
             exit(2);
         }
@@ -116,7 +142,11 @@ mod launch {
                     error_box(&format!("Couldn't resume the game: {message}"));
                     exit(1);
                 }
-                Ok(Some(Reply::Spawn)) => {}
+                Ok(Some(Reply::Spawn { make_room })) => {
+                    if let Some(offer) = make_room {
+                        offer_room(c, &offer);
+                    }
+                }
                 _ => conn = None,
             }
         } else {

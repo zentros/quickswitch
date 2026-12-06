@@ -2,12 +2,13 @@
 
 Xbox-style **Quick Resume for PC games** on Windows and Linux, written in Rust.
 
-Press **Alt+F5** in a game and it freezes in place: no CPU, no GPU work, its memory moves to
-disk, and it disappears from the taskbar. Resume it from the QuickSwitch window or its desktop
-shortcut and it continues from the same frame, with no loading screen.
+Press **Alt+F5** in a game and it freezes in place: no CPU, no GPU work, no sound, its memory
+moves to disk, and it disappears from the taskbar. Press **Alt+F6** (or use the QuickSwitch window
+or the game's desktop shortcut) and it continues from the same frame, with no loading screen.
 
-> **Status: M1 on Windows.** Tray app with a freeze hotkey, a small window listing frozen games,
-> settings, resume-from-desktop-shortcut, and a crash-safe journal. On
+> **Status: M1.5 on Windows.** Tray app with freeze and resume shortcuts, a window listing frozen
+> games with their last frame, memory management, freeze-on-sleep, power-off resume, notifications
+> and a crash-safe journal. On
 > Linux, the `qs` command-line tool works (freeze / evict / thaw); the app comes later. See the
 > [roadmap](docs/SPEC.md#11-roadmap).
 
@@ -28,9 +29,31 @@ Settings.
 | To… | Do this |
 |---|---|
 | Freeze the game you're playing | Press **Alt+F5** |
-| See frozen games, resume or quit one | Click the tray icon (or press Alt+F5 on the desktop) |
-| Resume a game | Click **Resume**, or double-click its QuickSwitch desktop shortcut |
-| Change the shortcut, or keep memory in RAM | Open the window → **Settings** |
+| Resume the game you froze last | Press **Alt+F6** |
+| See frozen games, resume, pin or quit one | Click the tray icon (or press Alt+F5 on the desktop). The badge on the icon counts frozen games. |
+| Resume a specific game | Click **Resume**, or double-click its QuickSwitch desktop shortcut |
+| Turn off the PC without losing your games | **Power off and keep my games** (window or tray menu) |
+| Change shortcuts or behaviour | Open the window → **Settings** |
+
+### What happens automatically
+
+- **Last frame.** Each frozen game's card shows the picture it was frozen on. When you resume, that
+  picture covers the window until the game is back, so there's no black flash.
+- **Sound.** Frozen games are muted, so a paused game can't buzz or loop; the sound comes back on
+  resume.
+- **Sleep.** When the PC goes to sleep, the game you're playing is frozen, and it's resumed when the
+  PC wakes up.
+- **Memory.** When RAM gets tight, frozen games still in RAM are moved to disk. When RAM and the
+  pagefile are nearly full, QuickSwitch offers to close the oldest frozen game. It always asks and
+  never picks a **pinned** game. Starting a game from a QuickSwitch shortcut asks first too.
+- **Notifications** confirm freezes and resumes. Windows hides them while you play fullscreen.
+
+### Power off and keep your games
+
+This freezes every game and **hibernates** the PC (Windows saves all of memory to disk). Turn it on again and your
+games are frozen where you left them; resume them from QuickSwitch. It needs hibernate to be
+turned on: if it's off, **Settings → Turn on hibernate** does it (Windows asks for admin permission).
+A Windows Update restart still loses frozen games.
 
 ### Resume from a desktop shortcut
 
@@ -47,8 +70,7 @@ shortcut starts the game, or resumes it if it's frozen.
   with EasyAntiCheat / BattlEye). Online games will disconnect, and anti-cheat might treat it as
   tampering. Anti-cheat detection arrives in M2.
 - Use **borderless or windowed** mode. Exclusive fullscreen works but may flicker on resume.
-- Frozen games don't survive a reboot (power-off resume via hibernate is next; see the
-  [spec](docs/SPEC.md)).
+- Frozen games don't survive a **restart**, only a power-off through QuickSwitch (above).
 - If anything ever looks stuck: tray icon → **Resume all games**, or run `qs panic`.
 
 ## Docs
@@ -63,7 +85,7 @@ shortcut starts the game, or resumes it if it's frozen.
 |---|---|---|---|
 | **T1 Freeze** | Every thread of the game's process tree is suspended; RAM/VRAM stay resident | No | ✓ |
 | **T2 Freeze + Evict** | T1, then RAM is pushed to the pagefile/swap and prefetched back on resume (default) | No | ✓ |
-| **PO Power-off** | Freeze everything, then hibernate the PC | Survives power-off | next |
+| **PO Power-off** | Freeze everything, then hibernate the PC | Survives power-off | ✓ Windows |
 | **T3 Capsule** | Game runs with forwarded GPU calls; process + GPU state saved to a file | Yes | v2, Linux |
 
 Measured on Windows 11: freezing a test game takes 12–14 ms, moving 313 MiB to disk about 80 ms,
@@ -74,12 +96,13 @@ and resuming about 20 ms.
 ```
 crates/qs-core              domain types, process-tree logic, deny list (pure, no I/O)
 crates/qs-platform          ProcessBackend trait
-crates/qs-platform-windows  NtSuspendProcess, working-set trim, prefetch, windows, Job Objects
+crates/qs-platform-windows  NtSuspendProcess, working-set trim, prefetch, windows, Job Objects,
+                            audio mute, screenshots, memory status, sleep events, hibernate
 crates/qs-platform-linux    systemd scopes, cgroup.freeze, memory.reclaim, process_madvise
 crates/qs-store             freeze journal, settings, session list
 crates/qs-ipc               named-pipe protocol between the app and qs-launch
 crates/qs-testkit           fake-game / fake-window-game and end-to-end tests
-bins/quickswitch            QuickSwitch.exe: tray, hotkey, window (Windows)
+bins/quickswitch            QuickSwitch.exe: tray, shortcuts, window, resume cover, notifications (Windows)
 bins/qs-launch              start-or-resume stub behind QuickSwitch desktop shortcuts (Windows)
 bins/qs                     command-line tool (Windows and Linux)
 scripts/                    install.ps1, e2e-windows.ps1
@@ -87,7 +110,7 @@ scripts/                    install.ps1, e2e-windows.ps1
 
 ```powershell
 cargo test --workspace                                 # unit + process-level tests
-powershell -File scripts\e2e-windows.ps1               # full app flow with a simulated Alt+F5
+powershell -File scripts\e2e-windows.ps1               # full app flow: simulated Alt+F5/F6, sleep and wake
 ```
 
 The command-line tool is still there for scripting and Linux:
