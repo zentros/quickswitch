@@ -68,6 +68,14 @@ unsafe extern "system" fn collect_visible(hwnd: HWND, lparam: LPARAM) -> i32 {
     1
 }
 
+/// The process that owns a window.
+pub fn window_pid(w: WindowId) -> Option<u32> {
+    let mut pid = 0u32;
+    // SAFETY: plain FFI; an invalid handle yields 0.
+    unsafe { GetWindowThreadProcessId(w as HWND, &mut pid) };
+    (pid != 0).then_some(pid)
+}
+
 pub fn is_window(w: WindowId) -> bool {
     // SAFETY: IsWindow accepts any value.
     unsafe { IsWindow(w as HWND) != 0 }
@@ -84,6 +92,27 @@ pub fn visible_windows(pids: &[u32]) -> Vec<WindowId> {
     // SAFETY: the callback only touches ctx, which outlives the call.
     unsafe { EnumWindows(Some(collect_visible), &mut ctx as *mut EnumCtx as LPARAM) };
     ctx.found
+}
+
+unsafe extern "system" fn collect_all(hwnd: HWND, lparam: LPARAM) -> i32 {
+    // SAFETY: lparam is the &mut Vec passed by top_windows, alive for the whole enumeration.
+    let out = unsafe { &mut *(lparam as *mut Vec<(WindowId, u32)>) };
+    let mut pid = 0u32;
+    // SAFETY: hwnd comes from the system enumeration.
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    // SAFETY: as above.
+    if pid != 0 && unsafe { IsWindowVisible(hwnd) } != 0 && !window_title(hwnd as WindowId).is_empty() {
+        out.push((hwnd as WindowId, pid));
+    }
+    1
+}
+
+/// Every visible, titled top-level window with its owning process, front to back.
+pub fn top_windows() -> Vec<(WindowId, u32)> {
+    let mut out: Vec<(WindowId, u32)> = Vec::new();
+    // SAFETY: the callback only touches `out`, which outlives the call.
+    unsafe { EnumWindows(Some(collect_all), &mut out as *mut Vec<(WindowId, u32)> as LPARAM) };
+    out
 }
 
 /// Hides the windows (which also removes their taskbar buttons) and waits until they are gone.

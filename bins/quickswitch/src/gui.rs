@@ -1,14 +1,15 @@
 //! Global hotkeys, power events and the QuickSwitch window. The tray icon lives in `tray`.
 
-use crate::core::{Core, HIBERNATE_OFF, SessionView, now_ms};
-use crate::{autostart, icon, notify, server, shots, tray};
+use crate::tray;
 use eframe::egui::{self, Color32, RichText, ViewportCommand};
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use qs_engine::server::{self, Hooks};
+use qs_engine::{Core, HIBERNATE_OFF, SessionView, autostart, icon, instance, now_ms, shots};
 use qs_ipc::{Conn, Reply, Request, RoomOffer, pipe};
 use qs_platform::human_bytes;
 use qs_platform_windows::desktop;
-use qs_platform_windows::system::{self, MemoryStatus, PowerEvent};
+use qs_platform_windows::system::{self, MemoryStatus};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -17,8 +18,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tray_icon::menu::MenuEvent;
 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
-use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND};
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, SW_HIDE, SW_RESTORE, SW_SHOW, ShowWindow};
 
@@ -106,22 +106,10 @@ fn on_resume_key(core: &Arc<Mutex<Core>>) {
 fn power_off(core: &Arc<Mutex<Core>>) {
     let core = core.clone();
     std::thread::spawn(move || {
-        let prepared = core.lock().unwrap().prepare_power_off();
-        if let Err(e) = prepared {
-            core.lock().unwrap().note(e);
-            show_main_window();
-            return;
-        }
-        repaint();
-        hide_main_window();
-        // The core stays unlocked: the sleep notification handler needs it while we hibernate.
-        let result = system::hibernate();
-        let mut c = core.lock().unwrap();
-        match result {
-            Ok(()) => c.after_power_on(),
-            Err(e) => c.note(format!("Couldn't hibernate: {e}. Your games are frozen; resume them here.")),
-        }
-        drop(c);
+        let _ = qs_engine::power_off(&core, || {
+            repaint();
+            hide_main_window();
+        });
         show_main_window();
     });
 }
@@ -212,8 +200,9 @@ impl App {
 
     fn apply_settings(&mut self, new: qs_store::Settings) {
         let mut core = self.core.lock().unwrap();
-        if new.start_with_windows != core.settings.start_with_windows
-            && let Err(e) = autostart::set(new.start_with_windows)
+        if (new.start_with_windows, new.boot_into_launcher)
+            != (core.settings.start_with_windows, core.settings.boot_into_launcher)
+            && let Err(e) = autostart::apply(&new)
         {
             core.status = e;
         }
@@ -470,7 +459,10 @@ impl App {
             "Moves frozen games to disk when RAM runs low, and offers to close the oldest one when memory runs out",
         );
         ui.checkbox(&mut s.notifications, "Show notifications");
-        ui.checkbox(&mut s.start_with_windows, "Start QuickSwitch with Windows");
+        ui.checkbox(&mut s.start_with_windows, "Start with Windows");
+        ui.add_enabled_ui(s.start_with_windows, |ui| {
+            ui.checkbox(&mut s.boot_into_launcher, "Start in QS Launcher (full screen, controller) instead of the tray")
+        });
         if s != self.settings {
             self.apply_settings(s);
         }
@@ -584,43 +576,6 @@ impl eframe::App for App {
     }
 }
 
-fn single_instance() -> bool {
-    let name: Vec<u16> = "Local\\QuickSwitch-app\0".encode_utf16().collect();
-    // SAFETY: name is NUL-terminated. The mutex lives for the life of the process.
-    unsafe {
-        CreateMutexW(std::ptr::null(), 0, name.as_ptr());
-        GetLastError() != ERROR_ALREADY_EXISTS
-    }
-}
-
-/// The app has no console, so panics go to `crash.log` in the state folder.
-fn log_panics() {
-    let path = qs_store::default_state_dir().join("crash.log");
-    std::panic::set_hook(Box::new(move |info| {
-        use std::io::Write;
-        let bt = std::backtrace::Backtrace::force_capture();
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-            let _ = writeln!(f, "[{}] {info}\n{bt}\n", now_ms());
-        }
-    }));
-}
-
-/// Writes the app icon where Windows notifications can read it, and registers the app for them.
-fn setup_notifications() {
-    let path = qs_store::default_state_dir().join("icon.png");
-    if !path.exists() {
-        let _ = std::fs::create_dir_all(qs_store::default_state_dir());
-        if let Ok(f) = std::fs::File::create(&path) {
-            let mut enc = png::Encoder::new(std::io::BufWriter::new(f), 64, 64);
-            enc.set_color(png::ColorType::Rgba);
-            if let Ok(mut w) = enc.write_header() {
-                let _ = w.write_image_data(&icon::rgba(64));
-            }
-        }
-    }
-    notify::register(&path);
-}
-
 /// Registers a shortcut; returns it if Windows accepted it.
 fn register_key(mgr: &Option<GlobalHotKeyManager>, text: &str, id_store: &AtomicU32) -> Option<HotKey> {
     let hk = HotKey::from_str(text).ok().filter(|hk| mgr.as_ref().is_some_and(|m| m.register(*hk).is_ok()))?;
@@ -629,9 +584,9 @@ fn register_key(mgr: &Option<GlobalHotKeyManager>, text: &str, id_store: &Atomic
 }
 
 pub fn run() {
-    log_panics();
+    qs_engine::log_panics();
     let background = std::env::args().any(|a| a == "--background");
-    if !single_instance() {
+    if !instance::single(r"Local\QuickSwitch-app") {
         if !background && let Ok(f) = pipe::connect(&pipe::name(), Duration::from_secs(2)) {
             let mut c = Conn::new(f);
             let _ = c.send(&Request::Show);
@@ -640,6 +595,11 @@ pub fn run() {
         return;
     }
 
+    // QS Launcher may be running the engine: it hands over and exits, games stay frozen.
+    if !instance::claim(Duration::from_secs(8)) {
+        eprintln!("QS Launcher didn't hand over the engine");
+        return;
+    }
     let core = match Core::new() {
         Ok(c) => Arc::new(Mutex::new(c)),
         Err(e) => {
@@ -648,9 +608,10 @@ pub fn run() {
         }
     };
     let settings = core.lock().unwrap().settings.clone();
-    let _ = autostart::set(settings.start_with_windows);
-    setup_notifications();
+    let _ = autostart::apply(&settings);
+    qs_engine::setup_notifications();
     tray::spawn(settings.resume_hotkey.clone());
+    core.lock().unwrap().set_on_change(tray::set_frozen);
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -718,36 +679,18 @@ pub fn run() {
                 }
             }));
 
-            server::spawn(core.clone(), show_main_window);
+            server::spawn(
+                core.clone(),
+                Hooks {
+                    show: Box::new(show_main_window),
+                    // QS Launcher takes over. Sessions are saved after every change, so frozen
+                    // games stay frozen and it picks them up.
+                    handover: Box::new(|| std::process::exit(0)),
+                },
+            );
 
-            // Sleep and wake.
-            let c = core.clone();
-            let watched = system::on_power_events(move |e| {
-                let mut core = c.lock().unwrap();
-                match e {
-                    PowerEvent::Suspend => core.on_sleep(),
-                    PowerEvent::Resume => core.on_wake(),
-                }
-                drop(core);
-                repaint();
-            });
-            if let Err(e) = watched {
-                core.lock().unwrap().note(format!("Can't watch for sleep: {e}"));
-            }
-
-            // Forget closed games, refresh memory numbers, run the memory manager.
-            let c = core.clone();
-            std::thread::spawn(move || {
-                loop {
-                    {
-                        let mut core = c.lock().unwrap();
-                        core.prune();
-                        core.tick();
-                    }
-                    repaint();
-                    std::thread::sleep(Duration::from_secs(3));
-                }
-            });
+            // Sleep and wake, memory manager, forgetting closed games.
+            qs_engine::start_background(core.clone(), repaint);
 
             Ok(Box::new(App {
                 core,

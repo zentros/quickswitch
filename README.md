@@ -6,7 +6,7 @@ Press **Alt+F5** in a game and it freezes in place: no CPU, no GPU work, no soun
 moves to disk, and it disappears from the taskbar. Press **Alt+F6** (or use the QuickSwitch window
 or the game's desktop shortcut) and it continues from the same frame, with no loading screen.
 
-> **Status: M1.5 on Windows.** Tray app with freeze and resume shortcuts, a window listing frozen
+> **Status: M1.5 on Windows, plus QS Launcher L1.** Tray app with freeze and resume shortcuts, a window listing frozen
 > games with their last frame, memory management, freeze-on-sleep, power-off resume, notifications
 > and a crash-safe journal. On
 > Linux, the `qs` command-line tool works (freeze / evict / thaw); the app comes later. See the
@@ -20,8 +20,8 @@ Needs [Rust](https://rustup.rs). From the repository folder:
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 ```
 
-This builds QuickSwitch, installs it to `%LOCALAPPDATA%\Programs\QuickSwitch` (no admin needed),
-adds a Start menu entry and starts it in the tray. It starts with Windows; you can turn that off in
+This builds QuickSwitch and QS Launcher, installs them to `%LOCALAPPDATA%\Programs\QuickSwitch`
+(no admin needed), adds Start menu entries for both and starts QuickSwitch in the tray. It starts with Windows; you can turn that off in
 Settings.
 
 ## Use it
@@ -73,6 +73,24 @@ shortcut starts the game, or resumes it if it's frozen.
 - Frozen games don't survive a **restart**, only a power-off through QuickSwitch (above).
 - If anything ever looks stuck: tray icon → **Resume all games**, or run `qs panic`.
 
+## QS Launcher (console mode)
+
+**QS Launcher** is the same engine in a full-screen, controller-first app, like a console home
+screen. Open it from the Start menu. Use whichever you like: starting one app hands over from the
+other, and frozen games stay frozen.
+
+- **Home** shows a Quick Resume row (running and paused games, with their last frame) and your
+  library: Steam, Epic and GOG games are found automatically, with Steam cover art. Add other games
+  or hide some in `library.toml` (Settings > Add or hide games).
+- **A** plays or resumes, **X** closes a game (press twice), **Y** opens Settings, **B** goes back.
+  Keyboard: arrows, Enter, Esc, Delete, F1. The mouse works too.
+- **Guide button** in a game (or hold **View + Menu**, or press **Alt+F5**) pauses the game and
+  opens a side panel: Resume, Home, Close, switch to another game, Power off. Guide or B returns
+  to the game. Starting another game pauses the one you were playing, like on a console.
+- **Settings > Start QS Launcher when I sign in** boots into it instead of the tray app.
+- Turn off **Settings > Gaming > Game Bar > Open Game Bar using this button on a controller** in
+  Windows, or the Guide button opens Game Bar too.
+
 ## Docs
 
 - [Spec sheet](docs/SPEC.md): what QuickSwitch does, performance budget, safety rules, roadmap
@@ -102,7 +120,11 @@ crates/qs-platform-linux    systemd scopes, cgroup.freeze, memory.reclaim, proce
 crates/qs-store             freeze journal, settings, session list
 crates/qs-ipc               named-pipe protocol between the app and qs-launch
 crates/qs-testkit           fake-game / fake-window-game and end-to-end tests
-bins/quickswitch            QuickSwitch.exe: tray, shortcuts, window, resume cover, notifications (Windows)
+crates/qs-engine            the engine both apps share: freeze/resume core, memory manager, sleep and
+                            power-off, screenshots, resume cover, notifications, pipe server, autostart
+crates/qs-library           game library: Steam, Epic, GOG, manual entries, cover art
+bins/quickswitch            QuickSwitch.exe: tray, shortcuts, window (Windows)
+bins/qs-launcher            QS Launcher.exe: full-screen library, controller, Guide panel (Windows)
 bins/qs-launch              start-or-resume stub behind QuickSwitch desktop shortcuts (Windows)
 bins/qs                     command-line tool (Windows and Linux)
 scripts/                    install.ps1, e2e-windows.ps1, e2e-memory.ps1

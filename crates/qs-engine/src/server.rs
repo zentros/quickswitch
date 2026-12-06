@@ -1,12 +1,20 @@
-//! Named-pipe server: qs-launch stubs and second app instances talk to the running app here.
+//! Named-pipe server: qs-launch stubs, the other QuickSwitch app and tests talk to the engine here.
 
 use crate::core::Core;
 use qs_ipc::{Conn, Reply, Request, pipe};
 use std::sync::{Arc, Mutex};
 
+/// What the hosting app does for requests only it can handle.
+pub struct Hooks {
+    /// Bring the app's window forward (a second copy was started).
+    pub show: Box<dyn Fn() + Send + Sync>,
+    /// The other app takes over the engine: save and exit without resuming anything.
+    pub handover: Box<dyn Fn() + Send + Sync>,
+}
+
 /// Accepts connections forever on a background thread.
-pub fn spawn(core: Arc<Mutex<Core>>, show_window: impl Fn() + Send + Sync + 'static) {
-    let show_window = Arc::new(show_window);
+pub fn spawn(core: Arc<Mutex<Core>>, hooks: Hooks) {
+    let hooks = Arc::new(hooks);
     std::thread::Builder::new()
         .name("ipc".into())
         .spawn(move || {
@@ -17,14 +25,14 @@ pub fn spawn(core: Arc<Mutex<Core>>, show_window: impl Fn() + Send + Sync + 'sta
                     continue;
                 };
                 let core = core.clone();
-                let show_window = show_window.clone();
-                std::thread::spawn(move || handle(Conn::new(file), &core, &*show_window));
+                let hooks = hooks.clone();
+                std::thread::spawn(move || handle(Conn::new(file), &core, &hooks));
             }
         })
         .expect("spawn ipc thread");
 }
 
-fn handle(mut conn: Conn<std::fs::File>, core: &Mutex<Core>, show_window: &dyn Fn()) {
+fn handle(mut conn: Conn<std::fs::File>, core: &Mutex<Core>, hooks: &Hooks) {
     loop {
         let req = match conn.recv::<Request>() {
             Ok(Some(r)) => r,
@@ -32,8 +40,17 @@ fn handle(mut conn: Conn<std::fs::File>, core: &Mutex<Core>, show_window: &dyn F
         };
         match req {
             Request::Show => {
-                show_window();
+                (hooks.show)();
                 let _ = conn.send(&Reply::Ok);
+            }
+            Request::Handover => {
+                // Hold the core so nothing starts a freeze while we leave.
+                let guard = core.lock().unwrap();
+                let _ = conn.send(&Reply::Ok);
+                drop(conn);
+                (hooks.handover)();
+                drop(guard);
+                return;
             }
             Request::Launch { exe } => {
                 // Either the stub keeps talking on this connection (Spawn → Register), or the

@@ -1,7 +1,7 @@
 //! The tray icon, on its own thread with its own message loop, so its badge and tooltip update
 //! even while the window is hidden (a hidden window doesn't redraw, so it can't drive the tray).
 
-use crate::icon;
+use qs_engine::icon;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIconBuilder};

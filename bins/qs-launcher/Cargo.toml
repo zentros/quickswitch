@@ -1,0 +1,35 @@
+[package]
+name = "qs-launcher"
+description = "QS Launcher: a full-screen, controller-first game library with Quick Resume, built on the QuickSwitch engine."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "QSLauncher"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+qs-engine.workspace = true
+qs-library.workspace = true
+qs-platform.workspace = true
+qs-platform-windows.workspace = true
+qs-store.workspace = true
+qs-ipc.workspace = true
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow"] }
+global-hotkey = "0.11"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+raw-window-handle = "0.6"
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+    "Win32_UI_Input_XboxController",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[lints]
+workspace = true

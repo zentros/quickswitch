@@ -5,21 +5,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
-mod autostart;
-#[cfg(windows)]
-mod core;
-#[cfg(windows)]
-mod cover;
-#[cfg(windows)]
 mod gui;
-#[cfg(windows)]
-mod icon;
-#[cfg(windows)]
-mod notify;
-#[cfg(windows)]
-mod server;
-#[cfg(windows)]
-mod shots;
 #[cfg(windows)]
 mod tray;
 

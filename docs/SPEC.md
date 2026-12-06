@@ -269,26 +269,33 @@ Capsule saves: `$XDG_DATA_HOME/quickswitch/saves/<game>/<slot>/` (see ARCHITECTU
 | **C3 Proton** (8 wk) | DXVK/VKD3D-Proton in capsule, wineserver inside capsule, Steam launch wrapper | 10 Proton titles restore correctly |
 | **C4 Product** (6 wk) | Slots UI, manifests + compat checks, quota, compression, save-on-suspend, perf CI for P-20…P-24 | v2 release gate: 25 titles ≥ 80% restore success |
 
-### To do: QS Launcher (console mode)
+### QS Launcher (console mode)
 
-Planned, not designed in detail yet. QS Launcher is a full-screen, controller-first shell on Windows
-and Linux, similar to Steam Big Picture, with Quick Resume built in.
+A full-screen, controller-first shell with Quick Resume built in, similar to Steam Big Picture.
+It is a separate app (`QS Launcher.exe`) built on the same engine as the QuickSwitch tray app.
+Exactly one of the two runs the engine at a time: starting one hands the engine over from the
+other, and frozen games stay frozen across the switch.
 
-- **Boot into it.** On Windows it starts full screen at sign-in. On Linux it runs as its own
-  gamescope session, picked at the login screen or started automatically.
-- **Library.** Installed games from Steam, Epic, GOG, Heroic, Lutris and manual entries, with cover
-  art. Steam games launch through `steam://` with Steam kept in the background.
-- **Guide button.** The Xbox/Guide button opens a side panel over the game with Home, Close game,
-  Quick Resume games and Settings. Home freezes the current game and returns to the library.
-- **Quick Resume row.** Frozen games appear at the top of the library; picking one resumes it and
-  freezes the game in front.
-- **Known hard parts.** Capturing the Guide button on Windows (Game Bar and Steam Input take it),
-  overlays over exclusive-fullscreen games on Windows, and a UI toolkit with gamepad focus
-  navigation (egui is weak there).
-- **Rough order.** Full-screen library and launching on Windows, then the Guide button and side
-  panel, then the Linux session, then power-off resume.
+**L1 (built, Windows):**
 
-Before building it, rewrite this spec and the architecture around it.
+| ID | Requirement |
+|---|---|
+| L-01 | **Library.** Installed games from Steam (library folders + app manifests, fully installed only, tools filtered out), Epic (launcher manifests) and GOG (registry), plus manual entries in `library.toml`, which can also hide games. Cover art from Steam's library cache; a title card when there is none. Most recently played first. |
+| L-02 | **Launching.** Steam and Epic games start through their store's URI (the store keeps running in the background); GOG and manual games start their exe. The launcher waits up to 3 minutes for a window from a process inside the game's install folder, tracks it as a session and steps aside. Starting a game freezes the one that is running, like a console. |
+| L-03 | **Quick Resume row.** Games QuickSwitch knows (running or frozen) appear above the library with their screenshot (or the store banner) and Playing / Paused time. A resumes or switches; X closes (press twice). |
+| L-04 | **Guide button.** Xbox/Guide button (via `XInputGetStateEx`), View + Menu held, or the freeze shortcut (Alt+F5) over a game freezes it in place (screenshot and mute, no hiding, no eviction) and opens a side panel: Resume, Home, Close, switch to another Quick Resume game, Power off. Guide or B again resumes. A game started outside the launcher is adopted if it is in the library. |
+| L-05 | **Home from a game.** The game leaves the screen like with the freeze shortcut (hidden, moved to disk per settings), keeping the panel's screenshot, and the library comes up. |
+| L-06 | **Controls.** Controller (d-pad or left stick with repeat, A, B, X, Y), keyboard (arrows, Enter, Esc, Delete, F1) and mouse all work. Alt+F6 resumes the last game. |
+| L-07 | **Settings.** Start QS Launcher at sign-in instead of the tray app (one Run value, either app), refresh library, edit `library.toml`, power off and keep my games, exit to desktop (hide; Guide brings it back), switch to the QuickSwitch tray app. |
+| L-08 | **Gets out of the way.** Started while a game is in front (for example from a shortcut), it stays hidden until Guide. Alt+F4 hides it. |
+
+**Known limits.** Windows Game Bar also opens on the Guide button: turn off "Open Game Bar using this
+button on a controller" in Settings > Gaming > Game Bar. Steam Input may take the Guide button in
+Steam games (use View + Menu). The panel is a normal topmost window, so it can't show over
+exclusive-fullscreen games (most games use borderless or flip-model fullscreen today).
+
+**Later:** Heroic, Lutris and Xbox app libraries; the Linux version as its own gamescope session;
+per-game settings from the panel; search and sort.
 
 ### To do: more features
 

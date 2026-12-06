@@ -48,6 +48,8 @@ pub struct Settings {
     pub freeze_on_sleep: bool,
     /// Move frozen games out of RAM when memory runs low, and offer to close one when it runs out.
     pub manage_memory: bool,
+    /// At sign-in, start QS Launcher (full screen) instead of the QuickSwitch tray app.
+    pub boot_into_launcher: bool,
 }
 
 impl Default for Settings {
@@ -62,6 +64,7 @@ impl Default for Settings {
             notifications: true,
             freeze_on_sleep: true,
             manage_memory: true,
+            boot_into_launcher: false,
         }
     }
 }
@@ -108,6 +111,9 @@ pub struct SessionRecord {
     /// Frozen because the PC went to sleep; resumed automatically on wake.
     #[serde(default)]
     pub sleep_frozen: bool,
+    /// Library id of the game (e.g. `steam:730`) when QS Launcher started it.
+    #[serde(default)]
+    pub game: Option<String>,
 }
 
 pub struct SessionStore {
@@ -169,6 +175,7 @@ mod tests {
             pinned: true,
             muted: false,
             sleep_frozen: false,
+            game: Some("steam:730".into()),
         };
         store.save(std::slice::from_ref(&rec)).unwrap();
         assert_eq!(store.load(), vec![rec]);

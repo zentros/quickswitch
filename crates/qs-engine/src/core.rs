@@ -3,7 +3,7 @@
 //! All state lives in one `Core` behind a mutex. Operations are short (well under a second) and
 //! run on worker threads; the window only ever `try_lock`s it, so the UI never stalls.
 
-use crate::{cover, notify, shots, tray};
+use crate::{cover, notify, shots};
 use qs_ipc::{Conn, Reply, RoomOffer};
 use qs_platform::{FreezeJournal, Group, MemStats, ProcInfo, ProcKey, ProcessBackend, deny, human_bytes};
 use qs_platform_windows::desktop::{self, Job, WindowId};
@@ -78,6 +78,12 @@ pub enum Why {
     Sleep,
     /// The player chose "Power off and keep my games": freeze, then hibernate.
     PowerOff,
+    /// QS Launcher's Guide panel opened over the game: freeze in place (no hiding, no eviction)
+    /// so controller input meant for the panel can't reach the game.
+    Panel,
+    /// QS Launcher's "Home": the game leaves the screen like with the freeze shortcut, keeping
+    /// the picture taken when the panel opened.
+    Home,
 }
 
 pub struct Session {
@@ -106,6 +112,8 @@ pub struct SessionView {
     pub pinned: bool,
     /// Memory the game holds in total, and how much of it is in RAM right now.
     pub mem: Option<MemStats>,
+    /// Library id (e.g. `steam:730`) when QS Launcher started the game.
+    pub game: Option<String>,
 }
 
 /// The last fullscreen game seen in front, so sleep and power-off can freeze games QuickSwitch
@@ -134,6 +142,8 @@ pub struct Core {
     /// A frozen game the memory manager suggests closing; the window shows it as a banner.
     pub room_offer: Option<RoomOffer>,
     snooze_until_ms: u64,
+    /// Called with the number of frozen games after every change (the tray badge).
+    on_change: Option<Box<dyn Fn(usize) + Send>>,
 }
 
 type Res<T> = Result<T, String>;
@@ -158,6 +168,7 @@ impl Core {
             seen_game: None,
             room_offer: None,
             snooze_until_ms: 0,
+            on_change: None,
         };
         core.reconcile();
         Ok(core)
@@ -218,7 +229,15 @@ impl Core {
         if let Err(e) = self.store.save(&recs) {
             self.note(format!("Couldn't save session list: {e}"));
         }
-        tray::set_frozen(self.sessions.iter().filter(|s| s.frozen()).count());
+        if let Some(f) = &self.on_change {
+            f(self.sessions.iter().filter(|s| s.frozen()).count());
+        }
+    }
+
+    /// Registers a callback run after every change with the number of frozen games.
+    pub fn set_on_change(&mut self, f: impl Fn(usize) + Send + 'static) {
+        f(self.sessions.iter().filter(|s| s.frozen()).count());
+        self.on_change = Some(Box::new(f));
     }
 
     pub fn views(&self) -> Vec<SessionView> {
@@ -233,6 +252,7 @@ impl Core {
                 bytes_evicted: s.rec.bytes_evicted,
                 pinned: s.rec.pinned,
                 mem: self.mem.get(&s.rec.id).copied(),
+                game: s.rec.game.clone(),
             })
             .collect()
     }
@@ -289,9 +309,13 @@ impl Core {
 
         // The last frame, taken while the game is still on screen in front.
         let in_front = window != 0 && desktop::foreground().is_some_and(|f| f.1 == window);
-        let shot = if in_front && why != Why::Sleep { system::capture_window(window) } else { None };
+        let shot = if in_front && matches!(why, Why::Hotkey | Why::PowerOff | Why::Panel) {
+            system::capture_window(window)
+        } else {
+            None
+        };
         let muted = self.settings.mute_frozen && audio::set_muted(&pids, true).is_ok_and(|n| n > 0);
-        let hide = self.settings.hide_frozen_windows && why != Why::Sleep;
+        let hide = self.settings.hide_frozen_windows && matches!(why, Why::Hotkey | Why::PowerOff | Why::Home);
         let windows = if hide { desktop::hide_windows(&pids, HIDE_TIMEOUT) } else { vec![] };
         let report = match self.be.freeze(&group, &mut self.journal) {
             Ok(r) => r,
@@ -332,6 +356,7 @@ impl Core {
                         pinned: false,
                         muted: false,
                         sleep_frozen: false,
+                        game: None,
                     },
                     job: None,
                     stubs: Vec::new(),
@@ -378,10 +403,10 @@ impl Core {
 
         let mut msg = format!("Froze {title} in {} ms", report.elapsed.as_millis());
         let evict = match why {
-            Why::Hotkey => self.settings.evict_on_freeze,
+            Why::Hotkey | Why::Home => self.settings.evict_on_freeze,
             // Hibernate writes RAM to disk anyway; evicting first would only add pagefile writes
-            // and delay the power-off (ARCHITECTURE §4.3).
-            Why::Sleep | Why::PowerOff => false,
+            // and delay the power-off (ARCHITECTURE §4.3). The panel may close a second later.
+            Why::Sleep | Why::PowerOff | Why::Panel => false,
         };
         let mut moved = None;
         if evict {
@@ -436,7 +461,6 @@ impl Core {
     fn resume_with(&mut self, id: u64, focus: bool) -> Res<u32> {
         let t0 = Instant::now();
         let idx = self.index_of(id)?;
-        let group = self.group_of(idx);
         let was_frozen = self.sessions[idx].frozen();
 
         // Show the last frame over the hidden window while the game wakes up.
@@ -449,19 +473,7 @@ impl Core {
         };
 
         if was_frozen {
-            if self.sessions[idx].rec.evicted {
-                let _ = self.be.prefetch(&group);
-            }
-            for t in self.be.group_targets(&group) {
-                let owed = self.journal.count_for(&t).map_err(s)?;
-                for _ in 0..owed.max(1) {
-                    self.be.thaw_target(&t).map_err(|e| format!("Couldn't resume: {e}"))?;
-                }
-                for _ in 0..owed {
-                    self.journal.thawed(&t).map_err(s)?;
-                }
-            }
-            let _ = self.journal.compact_if_idle();
+            self.thaw_only(idx)?;
         }
         let sess = &mut self.sessions[idx];
         let windows = std::mem::take(&mut sess.rec.windows);
@@ -488,10 +500,112 @@ impl Core {
         let ms = t0.elapsed().as_millis();
         self.note(format!("Resumed {title} in {ms} ms"));
         self.save();
-        if focus && was_frozen {
+        if focus && hidden.is_some() {
             self.notify(format!("Resumed {title}"), format!("Back in {:.1} s", ms as f64 / 1000.0));
         }
         Ok(pid)
+    }
+
+    /// Lets the game's processes run again (memory first, if it was moved to disk). Windows,
+    /// sound and focus are the caller's business.
+    fn thaw_only(&mut self, idx: usize) -> Res<()> {
+        let group = self.group_of(idx);
+        if self.sessions[idx].rec.evicted {
+            let _ = self.be.prefetch(&group);
+        }
+        for t in self.be.group_targets(&group) {
+            let owed = self.journal.count_for(&t).map_err(s)?;
+            for _ in 0..owed.max(1) {
+                self.be.thaw_target(&t).map_err(|e| format!("Couldn't resume: {e}"))?;
+            }
+            for _ in 0..owed {
+                self.journal.thawed(&t).map_err(s)?;
+            }
+        }
+        let _ = self.journal.compact_if_idle();
+        let rec = &mut self.sessions[idx].rec;
+        rec.frozen_at_ms = None;
+        rec.evicted = false;
+        rec.bytes_evicted = 0;
+        Ok(())
+    }
+
+    // ---- QS Launcher ----
+
+    /// The session a live process belongs to.
+    pub fn session_of_pid(&self, pid: u32) -> Option<u64> {
+        self.session_for(pid).map(|i| self.sessions[i].rec.id)
+    }
+
+    /// Starts tracking a game QS Launcher started (found by its install folder). Returns the
+    /// session id; an existing session for that process is reused.
+    pub fn track(&mut self, pid: u32, title: String, game: Option<String>) -> Res<u64> {
+        if let Some(i) = self.session_for(pid) {
+            let rec = &mut self.sessions[i].rec;
+            rec.game = rec.game.take().or(game);
+            return Ok(rec.id);
+        }
+        let root = self.be.key_of(pid).map_err(s)?;
+        let job = Job::new().ok().filter(|j| j.assign(pid).is_ok());
+        let id = self.next_id;
+        self.next_id += 1;
+        let exe = desktop::exe_path(pid).unwrap_or_default();
+        self.sessions.push(Session {
+            rec: SessionRecord {
+                id,
+                title,
+                exe,
+                root,
+                members: vec![root],
+                windows: vec![],
+                frozen_at_ms: None,
+                evicted: false,
+                bytes_evicted: 0,
+                pinned: false,
+                muted: false,
+                sleep_frozen: false,
+                game,
+            },
+            job,
+            stubs: Vec::new(),
+        });
+        self.save();
+        Ok(id)
+    }
+
+    /// A live process of a running session and its main window (0 if none is visible).
+    fn live_target(&self, idx: usize) -> Option<(u32, WindowId)> {
+        let s = &self.sessions[idx];
+        let mut pids: Vec<u32> = s.job.as_ref().map(Job::pids).unwrap_or_default();
+        pids.extend(s.rec.members.iter().filter(|m| self.be.alive(**m)).map(|m| m.pid));
+        if self.be.alive(s.rec.root) {
+            pids.insert(0, s.rec.root.pid);
+        }
+        let window = desktop::visible_windows(&pids).first().copied().unwrap_or(0);
+        // Prefer the process that owns the window: that's the game, not its launcher.
+        let pid = if window != 0 { desktop::window_pid(window).unwrap_or(pids[0]) } else { *pids.first()? };
+        Some((pid, window))
+    }
+
+    /// Freezes a running session by id.
+    pub fn freeze_session(&mut self, id: u64, why: Why) -> Res<String> {
+        let idx = self.index_of(id)?;
+        if self.sessions[idx].frozen() {
+            return Err(format!("{} is already frozen", self.sessions[idx].rec.title));
+        }
+        let (pid, window) = self.live_target(idx).ok_or("That game isn't running any more")?;
+        let title = self.sessions[idx].rec.title.clone();
+        self.freeze(pid, window, title, why)
+    }
+
+    /// The Guide panel's "Home": a game frozen in place by the panel leaves the screen. Its
+    /// windows can only be hidden by its own threads, so it runs for a moment while they hide.
+    pub fn panel_to_home(&mut self, id: u64) -> Res<String> {
+        let idx = self.index_of(id)?;
+        if self.sessions[idx].frozen() {
+            self.thaw_only(idx)?; // still muted, still on the panel's picture
+        }
+        self.freeze_session(id, Why::Home)
     }
 
     /// The resume shortcut: brings back the most recently frozen game.
@@ -610,6 +724,7 @@ impl Core {
                 pinned: false,
                 muted: false,
                 sleep_frozen: false,
+                game: None,
             },
             job,
             stubs: vec![stub],

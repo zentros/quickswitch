@@ -268,6 +268,33 @@ qs poweroff ──► SessionActor:
 - **Resume cover** (`cover.rs`): a topmost, layered, click-through, no-activate popup over the window's client rect, painted with the full-size last frame on its own thread; it fades out once the game is thawed, shown and focused.
 - **Tray** runs on its own thread with its own message loop, so the badge updates while the egui window is hidden. Notifications use WinRT toasts under an AppUserModelID registered in HKCU.
 
+### 4.3.2 QS Launcher (Windows)
+
+- **Shared engine.** `crates/qs-engine` holds everything both apps need: `Core` (sessions,
+  freeze/resume, memory manager, sleep and power-off), screenshots, the resume cover, toasts, the
+  qs-launch pipe server and the sign-in Run value. The apps only add UI. Each app has its own
+  single-instance mutex (`Local\QuickSwitch-app`, `Local\QS-Launcher-app`); the engine has
+  `Local\QuickSwitch-engine`. A starting app that can't take the engine mutex sends `Handover` on
+  the pipe; the owner replies and exits without resuming anything (sessions are saved after every
+  change), and the new app loads them.
+- **Freeze reasons.** `Why::Panel` freezes in place (screenshot, mute; no hiding, no eviction) so
+  the panel can draw over the game and controller input can't reach it. `Why::Home` then hides
+  and evicts like the shortcut, keeping the panel's screenshot.
+- **Library** (`crates/qs-library`). Steam: `libraryfolders.vdf` + `appmanifest_*.acf` (own
+  KeyValues reader), installed when `StateFlags & 4`, art from `appcache/librarycache/<appid>/`.
+  Epic: `.item` manifests under ProgramData. GOG: `HKLM\SOFTWARE\WOW6432Node\GOG.com\Games`.
+  Manual and hidden entries: `library.toml` in the config folder.
+- **Finding a started game.** Store URIs don't give a pid, so after starting a game the launcher
+  polls visible top-level windows every 500 ms for one whose process exe is inside the game's
+  install folder, then `Core::track`s that pid (a Job Object when possible, so child processes
+  are included). Games started elsewhere are adopted the same way when Guide is pressed.
+- **Input.** A thread polls XInput slots at 60 Hz (`XInputGetStateEx`, ordinal 100 of
+  `xinput1_4.dll`, for the Guide bit; `XInputGetState` fallback); unplugged slots once a second.
+  Guide is handled on that thread because the window may be hidden and not drawing; other buttons
+  go to the UI only while it shows.
+- **Window.** One borderless eframe window moved with `SetWindowPos`: monitor-sized for Home,
+  a topmost strip on the right (27% wide, at least 440 px) for the panel, hidden otherwise.
+
 ### 4.4 T3 capsule saves
 
 Full-state, reboot-proof saves are a separate subsystem with its own processes. See **§14**.

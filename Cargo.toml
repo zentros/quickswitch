@@ -10,6 +10,8 @@ repository = "https://github.com/zentros/quickswitch"
 publish = false
 
 [workspace.dependencies]
+qs-engine = { path = "crates/qs-engine" }
+qs-library = { path = "crates/qs-library" }
 qs-core = { path = "crates/qs-core" }
 qs-platform = { path = "crates/qs-platform" }
 qs-platform-windows = { path = "crates/qs-platform-windows" }

@@ -1233,6 +1233,8 @@ dependencies = [
  "moxcms",
  "num-traits",
  "png",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -2103,6 +2105,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "qs-engine"
+version = "0.0.1"
+dependencies = [
+ "png",
+ "qs-ipc",
+ "qs-platform",
+ "qs-platform-windows",
+ "qs-store",
+ "windows",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "qs-ipc"
 version = "0.0.1"
 dependencies = [
@@ -2118,6 +2133,34 @@ dependencies = [
  "qs-ipc",
  "qs-platform",
  "qs-platform-windows",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "qs-launcher"
+version = "0.0.1"
+dependencies = [
+ "eframe",
+ "global-hotkey",
+ "image",
+ "qs-engine",
+ "qs-ipc",
+ "qs-library",
+ "qs-platform",
+ "qs-platform-windows",
+ "qs-store",
+ "raw-window-handle",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "qs-library"
+version = "0.0.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
  "windows-sys 0.101.0",
 ]
 
@@ -2182,6 +2225,7 @@ dependencies = [
  "global-hotkey",
  "mslnk",
  "png",
+ "qs-engine",
  "qs-ipc",
  "qs-platform",
  "qs-platform-windows",
@@ -3254,3 +3298,18 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zune-core"
+version = "0.5.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c1a65ee146f41cb456b005bc898af3ab1495ded4ee61ac3637103f40ccacac18"
+
+[[package]]
+name = "zune-jpeg"
+version = "0.5.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296"
+dependencies = [
+ "zune-core",
+]

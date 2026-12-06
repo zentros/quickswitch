@@ -22,6 +22,9 @@ pub enum Request {
     Quit { id: u64 },
     /// Act as if the PC were going to sleep (`suspend: true`) or waking up. For tests.
     Power { suspend: bool },
+    /// The other QuickSwitch app is starting and takes over the engine: save and exit, leaving
+    /// frozen games frozen. Answer `Ok` first.
+    Handover,
 }
 
 /// A frozen game QuickSwitch suggests closing because memory is nearly full.

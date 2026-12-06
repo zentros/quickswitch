@@ -15,6 +15,7 @@ qs-platform.workspace = true
 qs-platform-windows.workspace = true
 qs-store.workspace = true
 qs-ipc.workspace = true
+qs-engine.workspace = true
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow"] }
 global-hotkey = "0.11"
 tray-icon = "0.28"
