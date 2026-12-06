@@ -4,6 +4,10 @@
 //! Replaying the journal tells us exactly what is still frozen, so `qs panic` can undo it even
 //! after a crash. M0 uses JSON lines for easy inspection; M1 switches to fixed binary records.
 
+pub mod settings;
+
+pub use settings::{SessionRecord, SessionStore, Settings};
+
 use qs_platform::{FreezeJournal, FreezeTarget, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

@@ -230,6 +230,19 @@ fn main() -> Result<()> {
                 println!("{} {}", if gone { "gone:  " } else { "thawed:" }, o.target);
             }
             journal.compact_if_idle()?;
+            // Bring back windows the QuickSwitch app hid, and mark its sessions as running.
+            #[cfg(windows)]
+            {
+                let store = qs_store::SessionStore::open_default();
+                let mut sessions = store.load();
+                for s in sessions.iter_mut().filter(|s| s.frozen_at_ms.is_some()) {
+                    qs_platform_windows::desktop::show_windows(&s.windows);
+                    s.windows.clear();
+                    s.frozen_at_ms = None;
+                    s.evicted = false;
+                }
+                store.save(&sessions)?;
+            }
             if failed > 0 {
                 bail!("{failed} target(s) could not be thawed; see above");
             }

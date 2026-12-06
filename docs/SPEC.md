@@ -72,6 +72,10 @@ QuickSwitch has two answers. For games running normally it freezes them (T1/T2).
 | F-08 | "Close session" = graceful `WM_CLOSE` / `SIGTERM`, then hard kill after timeout, only with user confirmation. |
 | F-09 | Sessions whose process exits on its own are removed automatically (pidfd / process handle wait). |
 | F-10 | **Panic resume:** a global hotkey and CLI command that thaws every frozen process QuickSwitch has ever frozen, even after a crash (journal-backed). |
+| F-11 | **Freeze hotkey** (default `Alt+F5`, rebindable): freezes the game in the foreground. Memory is moved to disk by default (setting: "Move frozen games' memory to disk"). |
+| F-12 | Frozen games **disappear from the taskbar and screen**: their windows are hidden *before* the freeze (the game's own thread must process the hide) and shown again on resume. |
+| F-13 | **Relaunch = resume.** Starting a frozen game again through `qs-launch` (Steam launch option `"…\qs-launch.exe" %command%`, or a QuickSwitch desktop shortcut) resumes and focuses it instead of starting a second copy. |
+| F-14 | **Launchers see a frozen game as stopped** when they started it through `qs-launch`: the stub stands in for the game and exits when the game is frozen. See §9 for the Steam caveat. |
 
 ### 5.2 Power-off resume (v1)
 | ID | Requirement |
@@ -98,7 +102,7 @@ QuickSwitch has two answers. For games running normally it freezes them (T1/T2).
 ### 5.4 Switcher UI
 | ID | Requirement |
 |---|---|
-| U-01 | Default hotkey `Ctrl+Alt+Q`; gamepad chord *View + Menu held 0.6 s*. Both rebindable. |
+| U-01 | Default freeze hotkey `Alt+F5`; pressing it with no game in front opens the window. Gamepad chord *View + Menu held 0.6 s* (planned). Both rebindable. |
 | U-02 | Overlay shows a card per session: thumbnail, title, tier badge (T1 ⚡ / T2 💾), time suspended, RAM/VRAM held. |
 | U-03 | Fully operable with keyboard, gamepad and mouse. Overlay open → first paint in ≤ 150 ms. |
 | U-04 | Tray / status icon: session list, pause QuickSwitch, settings, panic resume. |
@@ -183,7 +187,7 @@ on_budget_exceeded = "ask"    # ask | evict | close_oldest
 pause_on_battery   = false
 
 [hotkeys]
-switcher   = "Ctrl+Alt+Q"
+switcher   = "Alt+F5"          # freeze the foreground game (M1: stored as top-level `hotkey`)
 panic      = "Ctrl+Alt+Shift+Q"
 gamepad    = "View+Menu:600ms"
 
@@ -220,6 +224,9 @@ Capsule saves: `$XDG_DATA_HOME/quickswitch/saves/<game>/<slot>/` (see ARCHITECTU
 | Audio | Session muted before freeze to avoid buzz/loop; the audio stream may reset on resume. |
 | Elevated (admin) games on Windows | Needs the optional elevated broker (§ARCH 6.3). |
 | Wayland GNOME | No layer-shell: overlay is a normal top-level window; global hotkey via GlobalShortcuts portal. |
+| Steam games that use Steam's API | Steam learns the game's own process from the game itself, so it may keep showing **Running / STOP** while the game is frozen even when launched through `qs-launch` (unconfirmed: Valve doesn't document this). Don't press STOP: it ends the frozen game. Resume from QuickSwitch or a QuickSwitch desktop shortcut instead. |
+| Steam overlay / Steam Input | Kept: `qs-launch` starts the game the way Steam would, so Steam's overlay follows it. |
+| Console-subsystem games via `qs-launch` | May hang at start on systems where Windows Terminal is the default console host (seen in M1 testing). Windowed games are unaffected. |
 | Laptop sleep / hibernate | Fully compatible. Suspended games survive OS sleep and OS hibernate like any process. |
 | Power-off resume with Secure Boot (Linux) | Many distros disable hibernate under kernel lockdown. `qs doctor` explains this; PO is unavailable there. |
 | Power-off resume + Windows Update reboot | The reboot loses all sessions; the UI warns when an update reboot is pending. |

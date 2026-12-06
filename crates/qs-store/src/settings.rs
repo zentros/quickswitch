@@ -1,0 +1,134 @@
+//! User settings (`config.toml`) and the persisted session list (`sessions.json`).
+
+use qs_platform::{ProcKey, Result};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn err(op: &'static str) -> impl FnOnce(std::io::Error) -> qs_platform::Error {
+    move |e| qs_platform::Error::os(op, e)
+}
+
+/// Writes via a temp file + rename so a crash never leaves a half-written file.
+fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(err("create config dir"))?;
+    }
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, data).map_err(err("write temp file"))?;
+    fs::rename(&tmp, path).map_err(err("replace file"))
+}
+
+/// `$QS_CONFIG_DIR`, else `%APPDATA%\QuickSwitch\config` / `$XDG_CONFIG_HOME/quickswitch`.
+pub fn default_config_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("QS_CONFIG_DIR") {
+        return PathBuf::from(dir);
+    }
+    directories::ProjectDirs::from("", "", "QuickSwitch").expect("no home directory").config_dir().to_path_buf()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Global shortcut that freezes the game in the foreground, e.g. `Alt+F5`.
+    pub hotkey: String,
+    /// Move a frozen game's memory to disk (T2). Off = keep it in RAM (T1, faster resume).
+    pub evict_on_freeze: bool,
+    /// Hide frozen games' windows and taskbar buttons.
+    pub hide_frozen_windows: bool,
+    /// Start QuickSwitch in the tray when you sign in.
+    pub start_with_windows: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { hotkey: "Alt+F5".into(), evict_on_freeze: true, hide_frozen_windows: true, start_with_windows: true }
+    }
+}
+
+impl Settings {
+    pub fn path() -> PathBuf {
+        default_config_dir().join("config.toml")
+    }
+
+    /// Missing or unreadable settings fall back to defaults; unknown keys are ignored.
+    pub fn load() -> Self {
+        fs::read_to_string(Self::path()).ok().and_then(|s| toml::from_str(&s).ok()).unwrap_or_default()
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let text = toml::to_string_pretty(self).map_err(|e| qs_platform::Error::Other(e.to_string()))?;
+        write_atomic(&Self::path(), text.as_bytes())
+    }
+}
+
+/// A game QuickSwitch knows about. Persisted so frozen games survive a QuickSwitch restart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRecord {
+    pub id: u64,
+    pub title: String,
+    /// Executable the game was launched from; relaunching it resumes this session.
+    pub exe: PathBuf,
+    pub root: ProcKey,
+    /// Every process frozen with the game.
+    pub members: Vec<ProcKey>,
+    /// Windows hidden at freeze time, shown again on resume.
+    pub windows: Vec<isize>,
+    /// Unix ms when frozen; `None` while running.
+    pub frozen_at_ms: Option<u64>,
+    pub evicted: bool,
+    /// Memory that was moved out of RAM at freeze time.
+    pub bytes_evicted: u64,
+}
+
+pub struct SessionStore {
+    path: PathBuf,
+}
+
+impl SessionStore {
+    pub fn open_default() -> Self {
+        Self { path: crate::default_state_dir().join("sessions.json") }
+    }
+
+    pub fn load(&self) -> Vec<SessionRecord> {
+        fs::read(&self.path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    pub fn save(&self, sessions: &[SessionRecord]) -> Result<()> {
+        let data = serde_json::to_vec_pretty(sessions).map_err(|e| qs_platform::Error::Other(e.to_string()))?;
+        write_atomic(&self.path, &data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_defaults_fill_missing_keys() {
+        let s: Settings = toml::from_str("hotkey = \"Ctrl+F9\"").unwrap();
+        assert_eq!(s.hotkey, "Ctrl+F9");
+        assert!(s.evict_on_freeze);
+        assert!(s.hide_frozen_windows);
+    }
+
+    #[test]
+    fn sessions_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore { path: dir.path().join("s.json") };
+        assert!(store.load().is_empty());
+        let rec = SessionRecord {
+            id: 1,
+            title: "Game".into(),
+            exe: "C:/g/game.exe".into(),
+            root: ProcKey { pid: 5, start_time: 6 },
+            members: vec![ProcKey { pid: 5, start_time: 6 }],
+            windows: vec![1234],
+            frozen_at_ms: Some(7),
+            evicted: true,
+            bytes_evicted: 8,
+        };
+        store.save(std::slice::from_ref(&rec)).unwrap();
+        assert_eq!(store.load(), vec![rec]);
+    }
+}

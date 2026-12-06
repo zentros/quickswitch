@@ -345,6 +345,23 @@ Needed only for (a) games running elevated and (b) ETW process-start detection. 
 
 ---
 
+### 6.4 Launcher stub (`qs-launch`, Windows, M1)
+
+Steam, desktop shortcuts and other launchers start `qs-launch.exe <game command>` instead of the game:
+
+```
+qs-launch ──Launch{exe}──► app
+   ◄── Resumed{pid}   (a session for that exe exists → app thaws, shows and focuses it)
+   ◄── Spawn          (none → stub CreateProcess(CREATE_SUSPENDED), inheriting Steam's env/cwd)
+qs-launch ──Register{pid, exe}──► app   (app assigns pid to a tracking Job Object) ◄── Ok
+stub resumes the game, then waits for:  game exit → exit(code)   |   Detach (game frozen) → exit(0)
+```
+
+- The stub is the process the launcher waits on, so a frozen game looks **stopped** to the launcher (F-14), and its playtime clock stops.
+- The stub holds the foreground right that comes with the user's click; it calls `AllowSetForegroundWindow(ASFW_ANY)` and also focuses the resumed window itself, because the app usually isn't allowed to.
+- The Job Object only *tracks* processes (no limits, no kill-on-close), so children survive a launcher that exits early and QuickSwitch restarts never touch the game.
+- Sessions (exe, process keys, hidden windows) persist in `sessions.json`, so a frozen game can be resumed after QuickSwitch restarts.
+
 ## 7. Detection & safety (`qs-detect`)
 
 ```

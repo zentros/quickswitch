@@ -4,6 +4,8 @@
 //! `PROCESS_VM_WRITE` or `PROCESS_CREATE_THREAD`, and never inject anything.
 #![cfg(windows)]
 
+pub mod desktop;
+
 use qs_core::deny;
 use qs_platform::*;
 use std::collections::HashSet;
@@ -25,8 +27,8 @@ use windows_sys::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, GetProcessTimes, MEMORY_PRIORITY, MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_NORMAL,
-    MEMORY_PRIORITY_VERY_LOW, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_INFORMATION,
+    GetCurrentProcessId, GetExitCodeProcess, GetProcessTimes, MEMORY_PRIORITY, MEMORY_PRIORITY_INFORMATION,
+    MEMORY_PRIORITY_NORMAL, MEMORY_PRIORITY_VERY_LOW, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_INFORMATION,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SUSPEND_RESUME,
     PROCESS_VM_OPERATION, ProcessMemoryPriority, SetProcessInformation,
 };
@@ -45,7 +47,12 @@ const FREEZE_ROUNDS: usize = 8;
 const PREFETCH_BATCH: usize = 512;
 
 /// A process handle that is closed on drop.
-struct Handle(HANDLE);
+pub(crate) struct Handle(pub(crate) HANDLE);
+
+// SAFETY: kernel handles may be used and closed from any thread.
+unsafe impl Send for Handle {}
+// SAFETY: as above; all operations on them are thread-safe kernel calls.
+unsafe impl Sync for Handle {}
 
 impl Drop for Handle {
     fn drop(&mut self) {
@@ -54,7 +61,7 @@ impl Drop for Handle {
     }
 }
 
-fn last_error() -> io::Error {
+pub(crate) fn last_error() -> io::Error {
     io::Error::last_os_error()
 }
 
@@ -62,7 +69,7 @@ fn filetime_u64(ft: FILETIME) -> u64 {
     (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime)
 }
 
-fn open(pid: u32, access: PROCESS_ACCESS_RIGHTS) -> Result<Handle> {
+pub(crate) fn open(pid: u32, access: PROCESS_ACCESS_RIGHTS) -> Result<Handle> {
     // SAFETY: plain FFI call; a null return is handled below.
     let h = unsafe { OpenProcess(access, 0, pid) };
     if !h.is_null() {
@@ -87,7 +94,7 @@ fn start_time_of(h: &Handle) -> Result<u64> {
 }
 
 /// Opens `key` and verifies it is still the same process (not a reused PID).
-fn open_key(key: ProcKey, access: PROCESS_ACCESS_RIGHTS) -> Result<Handle> {
+pub(crate) fn open_key(key: ProcKey, access: PROCESS_ACCESS_RIGHTS) -> Result<Handle> {
     let h = open(key.pid, access | PROCESS_QUERY_LIMITED_INFORMATION)?;
     if key.start_time != 0 && start_time_of(&h)? != key.start_time {
         return Err(Error::NotFound(format!("pid {} (exited; the PID now belongs to another process)", key.pid)));
@@ -142,6 +149,40 @@ impl WindowsBackend {
             return Err(Error::Other(format!("NtSuspendProcess(pid {}) returned NTSTATUS {status:#x}", key.pid)));
         }
         Ok(())
+    }
+
+    /// The group rooted at `root`, plus the trees of `extra` PIDs (e.g. everything in the game's Job,
+    /// which includes children whose launcher already exited).
+    pub fn group_with(&self, root: ProcKey, extra: &[u32]) -> Result<Group> {
+        let all = self.list()?;
+        let mut members = descendants(&all, root);
+        self.check_root(root, &members)?;
+        for &pid in extra {
+            if let Some(p) = all.iter().find(|p| p.key.pid == pid) {
+                for m in descendants(&all, p.key) {
+                    if !members.iter().any(|x| x.key == m.key) {
+                        members.push(m);
+                    }
+                }
+            }
+        }
+        Ok(Group { root, members, cgroup: None })
+    }
+
+    /// The `ProcKey` of a live PID.
+    pub fn key_of(&self, pid: u32) -> Result<ProcKey> {
+        let h = open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+        Ok(ProcKey { pid, start_time: start_time_of(&h)? })
+    }
+
+    /// True if `key` still names a running process.
+    pub fn alive(&self, key: ProcKey) -> bool {
+        // An exited process stays openable while anyone holds a handle to it, so check the exit code.
+        const STILL_ACTIVE: u32 = 259;
+        let Ok(h) = open_key(key, PROCESS_QUERY_LIMITED_INFORMATION) else { return false };
+        let mut code = 0u32;
+        // SAFETY: h is a live handle with QUERY_LIMITED_INFORMATION.
+        unsafe { GetExitCodeProcess(h.0, &mut code) != 0 && code == STILL_ACTIVE }
     }
 
     fn check_root(&self, root: ProcKey, members: &[ProcInfo]) -> Result<()> {

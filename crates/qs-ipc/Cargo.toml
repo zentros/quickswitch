@@ -1,0 +1,23 @@
+[package]
+name = "qs-ipc"
+description = "QuickSwitch IPC: messages between the app, the launcher stub and the CLI, over a per-user named pipe."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+] }
+
+[lints]
+workspace = true

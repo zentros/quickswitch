@@ -1,0 +1,27 @@
+[package]
+name = "quickswitch"
+description = "QuickSwitch tray app: global hotkey, frozen-games window, settings."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "QuickSwitch"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+qs-platform.workspace = true
+qs-platform-windows.workspace = true
+qs-store.workspace = true
+qs-ipc.workspace = true
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow"] }
+global-hotkey = "0.11"
+tray-icon = "0.28"
+raw-window-handle = "0.6"
+mslnk = "0.1"
+directories.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_Security"] }
+
+[lints]
+workspace = true
