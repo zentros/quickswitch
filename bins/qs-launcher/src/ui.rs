@@ -1868,6 +1868,9 @@ pub fn run() {
         viewport: egui::ViewportBuilder::default()
             .with_title("QS Launcher")
             .with_decorations(false)
+            // Starts hidden: the shell shows it (Home) or tucks it behind the game in front
+            // without taking focus from it.
+            .with_visible(false)
             .with_inner_size([1280.0, 720.0])
             .with_icon(egui::IconData { rgba: icon::rgba(64), width: 64, height: 64 }),
         ..Default::default()

@@ -14,7 +14,7 @@ use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMAR
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SetWindowPos, ShowWindow,
+    SWP_SHOWWINDOW, GetWindowRect, IsWindowVisible, SetWindowPos, ShowWindow,
 };
 
 /// How long to wait for a started game to open its window (Steam may need to start first).
@@ -246,11 +246,34 @@ impl Shell {
             return self.hide_window();
         }
         let after = under.map_or(HWND_BOTTOM, |u| u as HWND);
-        // SAFETY: our own window; position and size unchanged, not activated.
+        let r = monitor_of(w);
+        // SAFETY: our own window; full screen, shown, never activated (the game keeps focus).
         unsafe {
             SetWindowPos(w as HWND, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            SetWindowPos(w as HWND, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            SetWindowPos(
+                w as HWND,
+                after,
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
         }
+    }
+
+    /// Whether the launcher's window is showing and fills its monitor.
+    fn covers_screen(&self) -> bool {
+        let w = self.hwnd.load(Ordering::Relaxed);
+        if w == 0 {
+            return true;
+        }
+        let m = monitor_of(w);
+        // SAFETY: RECT is plain old data.
+        let mut r: RECT = unsafe { std::mem::zeroed() };
+        // SAFETY: our own window; r is a local output.
+        let ok = unsafe { IsWindowVisible(w as HWND) != 0 && GetWindowRect(w as HWND, &mut r) != 0 };
+        ok && (r.left, r.top, r.right, r.bottom) == (m.left, m.top, m.right, m.bottom)
     }
 
     fn hide_window(&self) {
@@ -273,6 +296,11 @@ impl Shell {
             Some(id) => {
                 *self.front.lock().unwrap() = Some(id);
                 self.freeze_running(Some(id));
+                // Keep the backdrop full screen right behind the game (it can come up small or
+                // hidden, e.g. when the launcher starts while a game is being played).
+                if self.backdrop() && !self.covers_screen() {
+                    self.hide_under(desktop::foreground().map(|(_, w, _)| w));
+                }
             }
             None => {
                 let last = *self.front.lock().unwrap();
