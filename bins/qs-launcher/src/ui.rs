@@ -62,6 +62,7 @@ const I_REFRESH: &str = "\u{E895}";
 const I_SAVE: &str = "\u{E74E}";
 const I_BOOT: &str = "\u{E7FC}";
 const I_TRAY: &str = "\u{E8A7}";
+const I_BACKDROP: &str = "\u{E7F8}";
 
 /// A second press within this time confirms closing a game, restarting or shutting down.
 /// Controller presses older than this when the UI gets to them are dropped.
@@ -249,6 +250,7 @@ enum Item {
     Close(u64),
     Switch(u64),
     BootToggle,
+    BackdropToggle,
     Refresh,
     EditLibrary,
     TrayApp,
@@ -286,6 +288,9 @@ struct App {
     games: Vec<Game>,
     memory: MemoryStatus,
     boot_into_launcher: bool,
+    backdrop: bool,
+    /// The controller or keyboard was used since the mouse last moved: hide the cursor.
+    hide_cursor: bool,
     mode: Mode,
     mode_since: Instant,
     focus_since: Instant,
@@ -355,7 +360,7 @@ impl App {
 
     fn overlay_items(&self) -> Vec<Item> {
         match self.overlay {
-            Overlay::Settings => vec![Item::BootToggle, Item::Refresh, Item::EditLibrary, Item::TrayApp],
+            Overlay::Settings => vec![Item::BootToggle, Item::BackdropToggle, Item::Refresh, Item::EditLibrary, Item::TrayApp],
             Overlay::Power => vec![Item::Desktop, Item::Sleep, Item::PowerOff, Item::Restart, Item::ShutDown],
             Overlay::None => vec![],
         }
@@ -373,6 +378,11 @@ impl App {
                 I_BOOT,
                 "Start QS Launcher when I sign in".into(),
                 Some(if self.boot_into_launcher { "On" } else { "Off" }.into()),
+            ),
+            Item::BackdropToggle => (
+                I_BACKDROP,
+                "Stay behind games".into(),
+                Some(if self.backdrop { "On: the desktop never shows" } else { "Off" }.into()),
             ),
             Item::Refresh => (I_REFRESH, "Refresh library".into(), None),
             Item::EditLibrary => (I_EDIT, "Add or hide games".into(), Some("Opens library.toml".into())),
@@ -418,6 +428,15 @@ impl App {
                 let applied = autostart::apply(&core.settings);
                 drop(core);
                 if let Err(e) = saved.and(applied) {
+                    self.shell.say(e);
+                }
+            }
+            Item::BackdropToggle => {
+                let mut core = self.shell.core.lock().unwrap();
+                core.settings.launcher_backdrop = !core.settings.launcher_backdrop;
+                let saved = core.settings.save().map_err(|e| e.to_string());
+                drop(core);
+                if let Err(e) = saved {
                     self.shell.say(e);
                 }
             }
@@ -694,7 +713,9 @@ impl App {
     }
 
     /// The background art for whatever is selected.
-    fn wanted_hero(&mut self) -> Option<Pic> {
+    /// The background art for the selection: `Some(None)` when it has none (fade to plain),
+    /// `None` while it is still loading (keep what is showing).
+    fn wanted_hero(&mut self) -> Option<Option<Pic>> {
         let game = match self.focus {
             Focus::Library(i) => self.games.get(i).cloned(),
             Focus::Resume(i) => {
@@ -703,23 +724,31 @@ impl App {
                     Some(g) => Some(g),
                     None => {
                         let full = shots::full_path(v.id);
-                        return full.exists().then(|| self.art.get(Some(&full))).flatten();
+                        if !full.exists() {
+                            return Some(None);
+                        }
+                        let pic = self.art.get(Some(&full));
+                        return (pic.is_some() || self.art.done(&full, false)).then_some(pic);
                     }
                 }
             }
-            Focus::Header(_) => return self.hero.clone(),
-        }?;
-        if game.hero.is_some() {
-            return self.art.get(game.hero.as_deref());
-        }
-        self.art.blurred(game.cover.as_deref().or(game.banner.as_deref()))
+            Focus::Header(_) => return None,
+        };
+        let Some(game) = game else { return Some(None) };
+        let (path, blur) = match (&game.hero, game.cover.as_ref().or(game.banner.as_ref())) {
+            (Some(h), _) => (h.clone(), false),
+            (None, Some(c)) => (c.clone(), true),
+            (None, None) => return Some(None),
+        };
+        let pic = if blur { self.art.blurred(Some(&path)) } else { self.art.get(Some(&path)) };
+        (pic.is_some() || self.art.done(&path, blur)).then_some(pic)
     }
 
     fn update_hero(&mut self) {
-        let want = self.wanted_hero();
+        let Some(want) = self.wanted_hero() else { return };
         let same = match (&want, &self.hero) {
             (Some(a), Some(b)) => a.tex.id() == b.tex.id(),
-            (None, _) => true,
+            (None, None) => true,
             _ => false,
         };
         if !same {
@@ -1492,6 +1521,7 @@ impl eframe::App for App {
             self.views = views;
             self.memory = core.memory;
             self.boot_into_launcher = core.settings.boot_into_launcher;
+            self.backdrop = core.settings.launcher_backdrop;
         }
         if let Ok(g) = self.shell.games.try_lock() {
             self.games = g.clone();
@@ -1577,6 +1607,16 @@ impl eframe::App for App {
             .map(|(b, _)| b)
             .collect();
         buttons.extend(self.keyboard(&ctx));
+        // Like a console: no mouse pointer while the controller is in use; moving the mouse brings it back.
+        if !buttons.is_empty() {
+            self.hide_cursor = true;
+        }
+        if ctx.input(|i| i.pointer.delta() != Vec2::ZERO || i.pointer.any_pressed()) {
+            self.hide_cursor = false;
+        }
+        if self.hide_cursor {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+        }
         for b in buttons {
             self.on_button(b);
         }
@@ -1771,6 +1811,7 @@ pub fn run() {
         .spawn(move || {
             loop {
                 s.enforce_console();
+                s.watch();
                 std::thread::sleep(Duration::from_millis(1500));
             }
         })
@@ -1893,6 +1934,8 @@ pub fn run() {
                 games: Vec::new(),
                 memory: MemoryStatus::default(),
                 boot_into_launcher: false,
+                backdrop: true,
+                hide_cursor: true,
                 mode: Mode::Away,
                 mode_since: now,
                 focus_since: now,

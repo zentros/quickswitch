@@ -13,7 +13,7 @@ use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    HWND_NOTOPMOST, HWND_TOPMOST, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_SHOWWINDOW, SetWindowPos, ShowWindow,
 };
 
@@ -51,6 +51,8 @@ pub struct Shell {
     /// Held while Guide is being handled, so a double press can't run it twice at once.
     guide_busy: Mutex<()>,
     hwnd: AtomicIsize,
+    /// The game last seen in front while the launcher was away (to notice it closing or crashing).
+    front: Mutex<Option<u64>>,
     repaint: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -87,6 +89,7 @@ impl Shell {
             console: AtomicBool::new(false),
             guide_busy: Mutex::new(()),
             hwnd: AtomicIsize::new(0),
+            front: Mutex::new(None),
             repaint: Box::new(repaint),
         })
     }
@@ -175,7 +178,7 @@ impl Shell {
         self.console.store(false, Ordering::Relaxed);
         desktop::set_taskbar_visible(true);
         self.set_mode(Mode::Away);
-        self.hide();
+        self.hide_window();
     }
 
     /// Before the launcher exits for any reason.
@@ -219,11 +222,62 @@ impl Shell {
         }
     }
 
+    /// Whether the launcher stays full screen behind games (Steam Big Picture style).
+    pub fn backdrop(&self) -> bool {
+        self.console() && self.core.lock().unwrap().settings.launcher_backdrop
+    }
+
+    /// Gets out of the way of a game. As a backdrop the launcher stays full screen just behind
+    /// `under` (or behind everything), so the desktop never shows; otherwise it hides.
     pub fn hide(&self) {
+        self.hide_under(None);
+    }
+
+    fn hide_under(&self, under: Option<WindowId>) {
+        let w = self.hwnd.load(Ordering::Relaxed);
+        if w == 0 {
+            return;
+        }
+        if !self.backdrop() {
+            return self.hide_window();
+        }
+        let after = under.map_or(HWND_BOTTOM, |u| u as HWND);
+        // SAFETY: our own window; position and size unchanged, not activated.
+        unsafe {
+            SetWindowPos(w as HWND, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            SetWindowPos(w as HWND, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+
+    fn hide_window(&self) {
         let w = self.hwnd.load(Ordering::Relaxed);
         if w != 0 {
             // SAFETY: as above.
             unsafe { ShowWindow(w as HWND, SW_HIDE) };
+        }
+    }
+
+    /// Every 1.5 s while a game is in front, like a console: the game in front is the only one
+    /// running (others get paused), and if it closes or crashes, Home comes back.
+    pub fn watch(self: &Arc<Self>) {
+        if self.mode() != Mode::Away || !self.console() {
+            *self.front.lock().unwrap() = None;
+            return;
+        }
+        let Ok(_busy) = self.guide_busy.try_lock() else { return };
+        match self.game_in_front() {
+            Some(id) => {
+                *self.front.lock().unwrap() = Some(id);
+                self.freeze_running(Some(id));
+            }
+            None => {
+                let last = *self.front.lock().unwrap();
+                let gone = last.is_some_and(|id| !self.core.lock().unwrap().sessions.iter().any(|s| s.rec.id == id));
+                if gone {
+                    *self.front.lock().unwrap() = None;
+                    self.show_home();
+                }
+            }
         }
     }
 
@@ -342,7 +396,11 @@ impl Shell {
         match r {
             Ok(pid) => {
                 self.set_mode(Mode::Away);
-                self.hide();
+                if self.backdrop() {
+                    self.not_topmost();
+                } else {
+                    self.hide_window();
+                }
                 let me = self.clone();
                 std::thread::spawn(move || {
                     let pids: Vec<u32> = {
@@ -354,9 +412,11 @@ impl Shell {
                             .unwrap_or_else(|| vec![pid])
                     };
                     std::thread::sleep(Duration::from_millis(80));
-                    if let Some(&w) = desktop::visible_windows(&pids).first() {
+                    let w = desktop::visible_windows(&pids).first().copied();
+                    if let Some(w) = w {
                         desktop::focus(w);
                     }
+                    me.hide_under(w);
                 });
             }
             Err(e) => {
@@ -499,8 +559,8 @@ impl Shell {
                 }
                 if !cancelled {
                     self.set_mode(Mode::Away);
-                    self.hide();
                     desktop::focus(window);
+                    self.hide_under(Some(window));
                 }
                 return;
             }

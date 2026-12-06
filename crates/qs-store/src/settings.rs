@@ -50,6 +50,9 @@ pub struct Settings {
     pub manage_memory: bool,
     /// At sign-in, start QS Launcher (full screen) instead of the QuickSwitch tray app.
     pub boot_into_launcher: bool,
+    /// QS Launcher stays full screen behind games (like Steam Big Picture), so the desktop never
+    /// shows between games or when one crashes.
+    pub launcher_backdrop: bool,
 }
 
 impl Default for Settings {
@@ -65,6 +68,7 @@ impl Default for Settings {
             freeze_on_sleep: true,
             manage_memory: true,
             boot_into_launcher: false,
+            launcher_backdrop: true,
         }
     }
 }

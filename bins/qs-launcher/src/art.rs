@@ -117,6 +117,11 @@ impl Art {
         None
     }
 
+    /// Whether loading `path` has finished (successfully or not).
+    pub fn done(&self, path: &Path, blur: bool) -> bool {
+        self.pics.contains_key(&(path.to_path_buf(), blur))
+    }
+
     /// The picture at `path`, loading it in the background the first time.
     pub fn get(&mut self, path: Option<&Path>) -> Option<Pic> {
         self.fetch(path?, false)
