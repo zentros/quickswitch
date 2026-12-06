@@ -578,6 +578,13 @@ impl Shell {
         }
     }
 
+    /// Sleep from the power menu. The game in front stays frozen (like a console); Windows'
+    /// own sleep path is used, see `qs_platform_windows::system::sleep`.
+    pub fn sleep(&self) -> Result<(), String> {
+        let w = self.hwnd.load(Ordering::Relaxed);
+        qs_platform_windows::system::sleep(w).map_err(|e| e.to_string())
+    }
+
     /// Hides the launcher without leaving console mode (for example to show Notepad).
     pub fn step_aside(&self) {
         self.set_mode(Mode::Away);

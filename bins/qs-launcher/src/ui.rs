@@ -469,11 +469,11 @@ impl App {
             }
             Item::Sleep => {
                 self.overlay = Overlay::None;
-                std::thread::spawn(|| {
-                    use windows_sys::Win32::System::Power::SetSuspendState;
+                self.spawn(|s| {
                     std::thread::sleep(Duration::from_millis(300));
-                    // SAFETY: plain FFI; the engine freezes the game in front on the way down.
-                    unsafe { SetSuspendState(0, 0, 0) };
+                    if let Err(e) = s.sleep() {
+                        s.say(format!("Couldn't sleep: {e}"));
+                    }
                 });
             }
             Item::PowerOff => {

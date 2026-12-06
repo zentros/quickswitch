@@ -19,7 +19,8 @@ use windows_sys::Win32::System::Power::{
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DEVICE_NOTIFY_CALLBACK, GetClientRect, GetWindowRect, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND,
+    DEVICE_NOTIFY_CALLBACK, GetClientRect, GetWindowRect, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, PostMessageW,
+    SC_MONITORPOWER, WM_SYSCOMMAND,
 };
 
 /// RAM and commit (RAM + pagefile) usage of the whole system.
@@ -207,6 +208,34 @@ pub fn hibernate_available() -> bool {
         let mut caps: SYSTEM_POWER_CAPABILITIES = zeroed();
         GetPwrCapabilities(&mut caps) != 0 && caps.SystemS4 != 0 && caps.HiberFilePresent != 0
     }
+}
+
+/// Whether this PC sleeps with Modern Standby (S0 low power idle) instead of S3.
+pub fn modern_standby() -> bool {
+    // SAFETY: plain old data output.
+    unsafe {
+        let mut caps: SYSTEM_POWER_CAPABILITIES = zeroed();
+        GetPwrCapabilities(&mut caps) != 0 && caps.AoAc != 0
+    }
+}
+
+/// Puts the PC to sleep the way it supports. On Modern Standby PCs `SetSuspendState` isn't
+/// supported (and has left PCs hung with the screen off), so this turns the display off
+/// instead, which is what starts Modern Standby. `window` is one of the caller's own top-level
+/// windows: the request is posted to it, never broadcast, so a frozen game's window can't block it.
+pub fn sleep(window: isize) -> Result<()> {
+    if modern_standby() {
+        // SAFETY: posting to our own window; DefWindowProc handles SC_MONITORPOWER.
+        if unsafe { PostMessageW(window as HWND, WM_SYSCOMMAND, SC_MONITORPOWER as usize, 2) } == 0 {
+            return Err(Error::os("PostMessageW", last_error()));
+        }
+        return Ok(());
+    }
+    // SAFETY: plain FFI call.
+    if unsafe { SetSuspendState(0, 0, 0) } == 0 {
+        return Err(Error::os("SetSuspendState", last_error()));
+    }
+    Ok(())
 }
 
 /// Hibernates the PC: everything in memory, frozen games included, is written to disk and
