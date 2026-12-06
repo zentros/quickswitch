@@ -12,11 +12,14 @@ use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    HWND_NOTOPMOST, HWND_TOPMOST, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_SHOWWINDOW, SetWindowPos, ShowWindow,
+    HWND_NOTOPMOST, HWND_TOPMOST, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SetWindowPos, ShowWindow,
 };
 
 /// How long to wait for a started game to open its window (Steam may need to start first).
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(180);
+/// How long a message stays on screen.
+const STATUS_FOR: Duration = Duration::from_secs(6);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
@@ -34,7 +37,9 @@ pub struct Shell {
     pub core: Arc<Mutex<Core>>,
     pub games: Mutex<Vec<Game>>,
     pub mode: Mutex<Mode>,
-    pub status: Mutex<String>,
+    status: Mutex<(String, Instant)>,
+    /// Held while Guide is being handled, so a double press can't run it twice at once.
+    guide_busy: Mutex<()>,
     hwnd: AtomicIsize,
     repaint: Box<dyn Fn() + Send + Sync>,
 }
@@ -66,7 +71,8 @@ impl Shell {
             core,
             games: Mutex::new(qs_library::scan(&library_file())),
             mode: Mutex::new(Mode::Home),
-            status: Mutex::new(String::new()),
+            status: Mutex::new((String::new(), Instant::now())),
+            guide_busy: Mutex::new(()),
             hwnd: AtomicIsize::new(0),
             repaint: Box::new(repaint),
         })
@@ -86,8 +92,14 @@ impl Shell {
     }
 
     pub fn say(&self, msg: impl Into<String>) {
-        *self.status.lock().unwrap() = msg.into();
+        *self.status.lock().unwrap() = (msg.into(), Instant::now());
         (self.repaint)();
+    }
+
+    /// The last message, for a few seconds after it was said.
+    pub fn status(&self) -> String {
+        let (msg, at) = &*self.status.lock().unwrap();
+        if at.elapsed() < STATUS_FOR { msg.clone() } else { String::new() }
     }
 
     pub fn refresh_library(&self) {
@@ -112,11 +124,21 @@ impl Shell {
         (self.repaint)();
     }
 
-    /// Full screen on the launcher's monitor.
+    /// Full screen on the launcher's monitor, above the taskbar.
     pub fn show_home(&self) {
         self.refresh_library();
         self.set_mode(Mode::Home);
-        self.place(monitor_of(self.hwnd.load(Ordering::Relaxed)), false);
+        self.place(monitor_of(self.hwnd.load(Ordering::Relaxed)), true);
+    }
+
+    /// Drops "always on top" so a starting game's own windows (store dialogs, splash screens,
+    /// publisher launchers) can come to the front.
+    pub fn not_topmost(&self) {
+        let w = self.hwnd.load(Ordering::Relaxed);
+        if w != 0 {
+            // SAFETY: our own window; position and size unchanged.
+            unsafe { SetWindowPos(w as HWND, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+        }
     }
 
     fn show_panel(&self, over: WindowId) {
@@ -138,9 +160,13 @@ impl Shell {
     /// Guide / Alt+F5. Over a game: freeze it in place and open the panel. On the panel: back to
     /// the game. Anywhere else: Home.
     pub fn guide(&self) {
+        let Ok(_busy) = self.guide_busy.try_lock() else { return };
         match self.mode() {
             Mode::Panel { id } => self.back_to_game(id),
-            Mode::Home | Mode::Launching { .. } => {}
+            Mode::Launching { .. } => {}
+            // Home is showing but something else is in front (Alt+Tab, taskbar): same as Away.
+            Mode::Home if desktop::foreground().is_some_and(|f| f.0 != std::process::id()) => self.open_panel(),
+            Mode::Home => {}
             Mode::Away => self.open_panel(),
         }
     }
@@ -190,12 +216,37 @@ impl Shell {
 
     /// Leaves the panel and lets the game run again, in front.
     pub fn back_to_game(&self, id: u64) {
-        self.hide();
         self.set_mode(Mode::Away);
         let r = self.core.lock().unwrap().resume(id);
-        if let Err(e) = r {
-            self.say(e);
-            self.show_home();
+        self.after_resume(r);
+    }
+
+    /// Hides the launcher once the game is back. Resuming happens while the launcher is still in
+    /// front: only the foreground app may hand focus to another window, and a full-screen game
+    /// that comes back without focus minimizes itself.
+    fn after_resume(&self, r: Result<u32, String>) {
+        match r {
+            Ok(pid) => {
+                self.hide();
+                // Hiding a topmost full-screen window can leave nothing in front; make sure the
+                // game is (restoring it if it minimized itself meanwhile).
+                let pids: Vec<u32> = {
+                    let core = self.core.lock().unwrap();
+                    core.sessions
+                        .iter()
+                        .find(|s| s.rec.members.iter().any(|m| m.pid == pid))
+                        .map(|s| s.rec.members.iter().map(|m| m.pid).collect())
+                        .unwrap_or_else(|| vec![pid])
+                };
+                std::thread::sleep(Duration::from_millis(100));
+                if let Some(&w) = desktop::visible_windows(&pids).first() {
+                    desktop::focus(w);
+                }
+            }
+            Err(e) => {
+                self.say(e);
+                self.show_home();
+            }
         }
     }
 
@@ -226,25 +277,17 @@ impl Shell {
             let _ = self.core.lock().unwrap().panel_to_home(current);
         }
         self.freeze_running(Some(id));
-        self.hide();
         self.set_mode(Mode::Away);
         // A frozen game is thawed and shown; a running one is just brought to the front.
         let r = self.core.lock().unwrap().resume(id);
-        if let Err(e) = r {
-            self.say(e);
-            self.show_home();
-        }
+        self.after_resume(r);
     }
 
     pub fn resume_last(&self) {
         self.freeze_running(None);
-        self.hide();
         self.set_mode(Mode::Away);
         let r = self.core.lock().unwrap().resume_last();
-        if let Err(e) = r {
-            self.say(e);
-            self.show_home();
-        }
+        self.after_resume(r);
     }
 
     /// Like the console: starting or resuming a game freezes the one that is running.
@@ -274,7 +317,7 @@ impl Shell {
         if let Err(e) = start(&game.launch) {
             return self.say(format!("Couldn't start {}: {e}", game.title));
         }
-        self.say(format!("Starting {}…", game.title));
+        self.not_topmost();
         self.set_mode(Mode::Launching { game: game.id.clone(), title: game.title.clone() });
         let me = self.clone();
         let game = game.clone();

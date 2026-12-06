@@ -84,6 +84,7 @@ struct App {
     memory: MemoryStatus,
     boot_into_launcher: bool,
     last_mode: Mode,
+    had_focus: bool,
 }
 
 fn ago(ms: u64) -> String {
@@ -411,7 +412,7 @@ impl App {
     }
 
     fn status_line(&self, ui: &mut egui::Ui) {
-        let status = self.shell.status.lock().unwrap().clone();
+        let status = self.shell.status();
         if !status.is_empty() {
             ui.label(RichText::new(status).size(18.0).color(Color32::from_rgb(240, 190, 90)));
         }
@@ -442,66 +443,66 @@ impl App {
         ui.add_space(8.0);
         let footer_h = 40.0;
         let mut clicked: Option<(Zone, usize)> = None;
-        egui::ScrollArea::vertical().max_height(ui.available_height() - footer_h).auto_shrink([false, false]).show(
-            ui,
-            |ui| {
-                if !self.views.is_empty() {
-                    ui.label(RichText::new("Quick Resume").size(22.0).color(Color32::WHITE));
-                    ui.add_space(6.0);
-                    egui::ScrollArea::horizontal().id_salt("resume").show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = GAP;
-                            for (i, v) in self.views.clone().iter().enumerate() {
-                                ui.vertical(|ui| {
-                                    let tex = self.session_tex(v);
-                                    let focused = self.zone == Zone::Resume && self.sel_resume == i;
-                                    if self.tile(ui, RESUME_TILE, tex, &v.title, focused).clicked() {
-                                        clicked = Some((Zone::Resume, i));
-                                    }
-                                    ui.add_space(6.0);
-                                    ui.label(RichText::new(&v.title).size(19.0).color(Color32::WHITE));
-                                    let state = match v.frozen_at_ms {
-                                        None => RichText::new("Playing").color(ACCENT),
-                                        Some(t) => RichText::new(format!("Paused {}", ago(t))).color(DIM),
-                                    };
-                                    ui.label(state.size(16.0));
-                                });
-                            }
-                        });
-                    });
-                    ui.add_space(18.0);
-                }
-                ui.label(RichText::new("Library").size(22.0).color(Color32::WHITE));
+        let mut area = egui::ScrollArea::vertical();
+        if self.reveal && self.zone == Zone::Resume {
+            // The Quick Resume row is at the top.
+            area = area.vertical_scroll_offset(0.0);
+        }
+        area.max_height(ui.available_height() - footer_h).auto_shrink([false, false]).show(ui, |ui| {
+            if !self.views.is_empty() {
+                ui.label(RichText::new("Quick Resume").size(22.0).color(Color32::WHITE));
                 ui.add_space(6.0);
-                if self.games.is_empty() {
-                    ui.label(
-                        RichText::new(
-                            "No games found. Install games with Steam, Epic or GOG, or add them in Settings.",
-                        )
-                        .size(18.0)
-                        .color(DIM),
-                    );
-                }
-                let width = ui.available_width();
-                self.cols = (((width + GAP) / (COVER_TILE.x + GAP)).floor() as usize).max(1);
-                let games = self.games.clone();
-                for (row, chunk) in games.chunks(self.cols).enumerate() {
+                egui::ScrollArea::horizontal().id_salt("resume").show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = GAP;
-                        for (j, g) in chunk.iter().enumerate() {
-                            let i = row * self.cols + j;
-                            let tex = self.picture(g.cover.as_deref());
-                            let focused = self.zone == Zone::Library && self.sel_lib == i;
-                            let resp = self.tile(ui, COVER_TILE, tex, &g.title, focused).on_hover_text(&g.title);
-                            if resp.clicked() {
-                                clicked = Some((Zone::Library, i));
-                            }
+                        for (i, v) in self.views.clone().iter().enumerate() {
+                            ui.vertical(|ui| {
+                                let tex = self.session_tex(v);
+                                let focused = self.zone == Zone::Resume && self.sel_resume == i;
+                                if self.tile(ui, RESUME_TILE, tex, &v.title, focused).clicked() {
+                                    clicked = Some((Zone::Resume, i));
+                                }
+                                ui.add_space(6.0);
+                                ui.label(RichText::new(&v.title).size(19.0).color(Color32::WHITE));
+                                let state = match v.frozen_at_ms {
+                                    None => RichText::new("Playing").color(ACCENT),
+                                    Some(t) => RichText::new(format!("Paused {}", ago(t))).color(DIM),
+                                };
+                                ui.label(state.size(16.0));
+                            });
                         }
                     });
-                    ui.add_space(GAP);
-                }
-            },
-        );
+                });
+                ui.add_space(18.0);
+            }
+            ui.label(RichText::new("Library").size(22.0).color(Color32::WHITE));
+            ui.add_space(6.0);
+            if self.games.is_empty() {
+                ui.label(
+                    RichText::new("No games found. Install games with Steam, Epic or GOG, or add them in Settings.")
+                        .size(18.0)
+                        .color(DIM),
+                );
+            }
+            let width = ui.available_width();
+            self.cols = (((width + GAP) / (COVER_TILE.x + GAP)).floor() as usize).max(1);
+            let games = self.games.clone();
+            for (row, chunk) in games.chunks(self.cols).enumerate() {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = GAP;
+                    for (j, g) in chunk.iter().enumerate() {
+                        let i = row * self.cols + j;
+                        let tex = self.picture(g.cover.as_deref());
+                        let focused = self.zone == Zone::Library && self.sel_lib == i;
+                        let resp = self.tile(ui, COVER_TILE, tex, &g.title, focused).on_hover_text(&g.title);
+                        if resp.clicked() {
+                            clicked = Some((Zone::Library, i));
+                        }
+                    }
+                });
+                ui.add_space(GAP);
+            }
+        });
         if let Some((zone, i)) = clicked {
             self.zone = zone;
             match zone {
@@ -657,6 +658,12 @@ impl eframe::App for App {
             }
         }
         let mode = self.shell.mode();
+        // Left Home for another window (Alt+Tab, taskbar): stop covering it.
+        let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+        if mode == Mode::Home && self.had_focus && !focused {
+            self.shell.not_topmost();
+        }
+        self.had_focus = focused;
         if mode != self.last_mode {
             self.sel_menu = 0;
             self.armed = None;
@@ -837,6 +844,7 @@ pub fn run() {
                 memory: MemoryStatus::default(),
                 boot_into_launcher: false,
                 last_mode: Mode::Away,
+                had_focus: true,
             }))
         }),
     );

@@ -23,7 +23,8 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{KEYEVENTF_KEYUP, VK_MENU, keybd_event};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetForegroundWindow, GetWindowTextW,
-    GetWindowThreadProcessId, IsWindow, IsWindowVisible, SW_HIDE, SW_SHOW, SetForegroundWindow, ShowWindowAsync,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow,
+    ShowWindow, ShowWindowAsync,
 };
 
 /// A window handle stored as an integer so it can be persisted and sent across threads.
@@ -153,6 +154,10 @@ pub fn focus(w: WindowId) -> bool {
     unsafe {
         if IsWindow(hwnd) == 0 {
             return false;
+        }
+        // Full-screen games minimize themselves when they lose focus.
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
         }
         if SetForegroundWindow(hwnd) != 0 {
             return true;
