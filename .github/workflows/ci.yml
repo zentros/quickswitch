@@ -48,6 +48,5 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           cat /sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.subtree_control || true
-          systemd-run --user --scope --quiet --same-dir -E PATH -E HOME -E CARGO_HOME -E RUSTUP_HOME \
-            -E RUSTFLAGS -E CARGO_TERM_COLOR \
-            cargo test --workspace -- --nocapture
+          # A --scope unit runs the command directly, so it keeps this shell's environment.
+          systemd-run --user --scope --quiet cargo test --workspace -- --nocapture
