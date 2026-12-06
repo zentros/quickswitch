@@ -105,7 +105,7 @@ crates/qs-testkit           fake-game / fake-window-game and end-to-end tests
 bins/quickswitch            QuickSwitch.exe: tray, shortcuts, window, resume cover, notifications (Windows)
 bins/qs-launch              start-or-resume stub behind QuickSwitch desktop shortcuts (Windows)
 bins/qs                     command-line tool (Windows and Linux)
-scripts/                    install.ps1, e2e-windows.ps1
+scripts/                    install.ps1, e2e-windows.ps1, e2e-memory.ps1
 ```
 
 ```powershell

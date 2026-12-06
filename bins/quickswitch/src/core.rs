@@ -51,6 +51,14 @@ const NOT_GAMES: &[&str] = &[
     "discord",
 ];
 
+/// Free commit (RAM + pagefile) below which memory counts as nearly full: the larger of
+/// `min_gib` and `pct`% of the limit. `QS_COMMIT_RESERVE_GB` raises the floor, so tests can
+/// simulate a full PC without filling it.
+fn commit_floor(limit: u64, min_gib: u64, pct: u64) -> u64 {
+    let test = std::env::var("QS_COMMIT_RESERVE_GB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    (min_gib * GIB).max(limit / 100 * pct).max(test * GIB)
+}
+
 pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
@@ -550,7 +558,11 @@ impl Core {
         let found = self.sessions.iter().position(|s| exe_id(&s.rec.exe) == want);
         let Some(idx) = found else {
             let mut stub = stub;
-            let _ = stub.send(&Reply::Spawn { make_room: self.launch_room_offer() });
+            let make_room = self.launch_room_offer();
+            if let Some(o) = &make_room {
+                self.note(format!("Memory is almost full: asking whether to close {} first", o.title));
+            }
+            let _ = stub.send(&Reply::Spawn { make_room });
             return Some(stub); // the stub will send Quit and/or Register on this connection
         };
         let id = self.sessions[idx].rec.id;
@@ -640,7 +652,7 @@ impl Core {
             return None;
         }
         let m = system::memory_status();
-        let low = m.commit_avail < (4 * GIB).max(m.commit_limit / 10);
+        let low = m.commit_avail < commit_floor(m.commit_limit, 4, 10);
         if low { self.oldest_closable() } else { None }
     }
 
@@ -680,11 +692,12 @@ impl Core {
         }
         // RAM + pagefile nearly used up: only closing a game frees it. Suggest one.
         let m = self.memory;
-        let tight = m.commit_avail < (2 * GIB).max(m.commit_limit / 20);
+        let tight = m.commit_avail < commit_floor(m.commit_limit, 2, 5);
         if tight && now_ms() >= self.snooze_until_ms {
             if self.room_offer.is_none()
                 && let Some(o) = self.oldest_closable()
             {
+                self.note(format!("Memory is almost full: offering to close {}", o.title));
                 self.notify(
                     "Memory is almost full",
                     format!("Open QuickSwitch to close {} ({}).", o.title, human_bytes(o.bytes)),
@@ -793,4 +806,4 @@ impl Core {
 }
 
 pub const HIBERNATE_OFF: &str = "Hibernate is turned off on this PC, so games can't be kept through a power-off. \
-     Turn it on in Settings → Power off.";
+     Turn it on in Settings, under Power off.";
