@@ -1715,7 +1715,10 @@ pub fn run() {
         .spawn(move || {
             for b in pad_rx {
                 if b == Button::Guide {
-                    s.guide();
+                    // On its own thread: whatever Guide does (freezing, focusing windows), the
+                    // buttons that follow must keep flowing.
+                    let s = s.clone();
+                    std::thread::spawn(move || s.guide());
                 } else if s.mode() != Mode::Away {
                     let _ = ui_tx.send(b);
                     repaint();

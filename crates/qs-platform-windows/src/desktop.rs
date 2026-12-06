@@ -23,8 +23,8 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{KEYEVENTF_KEYUP, VK_MENU, keybd_event};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetClassNameW, GetForegroundWindow,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SW_HIDE, SW_RESTORE, SW_SHOW,
-    SetForegroundWindow, ShowWindow, ShowWindowAsync,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SMTO_ABORTIFHUNG, SW_HIDE,
+    SW_RESTORE, SW_SHOW, SendMessageTimeoutW, SetForegroundWindow, ShowWindow, ShowWindowAsync, WM_NULL,
 };
 
 /// A window handle stored as an integer so it can be persisted and sent across threads.
@@ -188,9 +188,15 @@ pub fn focus(w: WindowId) -> bool {
             return true;
         }
         // Borrow the current foreground thread's input state, which carries the right to switch.
-        let fg_thread = GetWindowThreadProcessId(GetForegroundWindow(), null_mut());
+        // Only if that thread answers: with input attached, switching sends it activation
+        // messages and waits, so attaching to a frozen game's window would hang this thread.
+        let fg = GetForegroundWindow();
+        let fg_thread = GetWindowThreadProcessId(fg, null_mut());
         let me = GetCurrentThreadId();
-        if fg_thread != 0 && fg_thread != me && AttachThreadInput(me, fg_thread, 1) != 0 {
+        let mut answer = 0usize;
+        let responsive =
+            !fg.is_null() && SendMessageTimeoutW(fg, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 150, &mut answer) != 0;
+        if responsive && fg_thread != 0 && fg_thread != me && AttachThreadInput(me, fg_thread, 1) != 0 {
             BringWindowToTop(hwnd);
             let ok = SetForegroundWindow(hwnd) != 0;
             AttachThreadInput(me, fg_thread, 0);
