@@ -41,6 +41,8 @@ pub struct Shell {
     pub core: Arc<Mutex<Core>>,
     pub games: Mutex<Vec<Game>>,
     mode: Mutex<Mode>,
+    /// When `mode` last changed (controller presses from before then are dropped).
+    mode_at: Mutex<Instant>,
     /// Set when the resume behind a `Resuming` screen has finished.
     resumed: Mutex<Option<Result<u32, String>>>,
     status: Mutex<(String, Instant)>,
@@ -79,6 +81,7 @@ impl Shell {
             core,
             games: Mutex::new(qs_library::scan(&library_file())),
             mode: Mutex::new(Mode::Home),
+            mode_at: Mutex::new(Instant::now()),
             resumed: Mutex::new(None),
             status: Mutex::new((String::new(), Instant::now())),
             console: AtomicBool::new(false),
@@ -97,8 +100,32 @@ impl Shell {
     }
 
     fn set_mode(&self, m: Mode) {
-        *self.mode.lock().unwrap() = m;
+        {
+            let mut mode = self.mode.lock().unwrap();
+            if *mode != m {
+                *self.mode_at.lock().unwrap() = Instant::now();
+            }
+            *mode = m;
+        }
         (self.repaint)();
+    }
+
+    /// When the mode last changed.
+    pub fn mode_at(&self) -> Instant {
+        *self.mode_at.lock().unwrap()
+    }
+
+    /// Whether controller presses are meant for the launcher right now. The panel and the resume
+    /// screen are on top of everything; Home and the launch screen only count while the launcher
+    /// is the foreground window, so playing a game with Home behind it never presses Home's buttons.
+    pub fn wants_input(&self) -> bool {
+        match self.mode() {
+            Mode::Away => false,
+            Mode::Panel { .. } | Mode::Resuming { .. } => true,
+            Mode::Home | Mode::Launching { .. } => {
+                desktop::foreground().is_none_or(|(pid, _, _)| pid == std::process::id())
+            }
+        }
     }
 
     pub fn say(&self, msg: impl Into<String>) {
@@ -358,7 +385,28 @@ impl Shell {
             if core.on_panel == Some(id) {
                 core.on_panel = None;
             }
-            core.quit_game(id)
+            let dir = core
+                .sessions
+                .iter()
+                .find(|s| s.rec.id == id)
+                .and_then(|s| s.rec.game.clone())
+                .and_then(|g| self.games.lock().unwrap().iter().find(|x| x.id == g).and_then(|x| x.install_dir.clone()));
+            let r = core.quit_game(id);
+            // Copies of the game QuickSwitch never tracked (a second launch, a helper process).
+            if let Some(dir) = dir {
+                let me = std::process::id();
+                let mut pids: Vec<u32> = desktop::top_windows()
+                    .into_iter()
+                    .map(|(_, pid)| pid)
+                    .filter(|pid| *pid != me && desktop::exe_path(*pid).is_some_and(|e| qs_library::path_in(&e, &dir)))
+                    .collect();
+                pids.sort_unstable();
+                pids.dedup();
+                for pid in pids {
+                    core.terminate_pid(pid);
+                }
+            }
+            r
         };
         if let Err(e) = r {
             self.say(e);
@@ -402,8 +450,20 @@ impl Shell {
 
     /// Plays a library game: resumes it if QuickSwitch has it, otherwise starts it.
     pub fn play(self: &Arc<Self>, game: &Game) {
+        if self.mode() != Mode::Home {
+            return; // already launching or resuming something
+        }
         if let Some(id) = self.session_of_game(game) {
             return self.begin_resume(id);
+        }
+        // Already running without QuickSwitch knowing (started elsewhere, or a launch that was
+        // cancelled): adopt that copy instead of starting a second one.
+        if let Some((_, pid)) = game.install_dir.as_deref().and_then(running_in) {
+            let tracked = self.core.lock().unwrap().track(pid, game.title.clone(), Some(game.id.clone()));
+            match tracked {
+                Ok(id) => return self.begin_resume(id),
+                Err(e) => return self.say(e),
+            }
         }
         self.set_mode(Mode::Launching { game: game.id.clone(), title: game.title.clone() });
         let me = self.clone();
@@ -427,30 +487,29 @@ impl Shell {
             self.set_mode(Mode::Away);
             return self.hide();
         };
-        let me = std::process::id();
         let deadline = Instant::now() + LAUNCH_TIMEOUT;
         while Instant::now() < deadline {
-            if self.mode() != launching {
-                return; // cancelled
-            }
-            let found = desktop::top_windows()
-                .into_iter()
-                .filter(|(_, pid)| *pid != me)
-                .find(|(_, pid)| desktop::exe_path(*pid).is_some_and(|exe| qs_library::path_in(&exe, &dir)));
-            if let Some((window, pid)) = found {
+            // A cancelled launch can't stop the store from starting the game, so keep watching:
+            // the game still gets tracked (and shows under Running), it just doesn't take over.
+            let cancelled = self.mode() != launching;
+            if let Some((window, pid)) = running_in(&dir) {
                 let tracked = self.core.lock().unwrap().track(pid, game.title.clone(), Some(game.id.clone()));
                 if let Err(e) = tracked {
                     self.say(e);
                 }
-                self.set_mode(Mode::Away);
-                self.hide();
-                desktop::focus(window);
+                if !cancelled {
+                    self.set_mode(Mode::Away);
+                    self.hide();
+                    desktop::focus(window);
+                }
                 return;
             }
             std::thread::sleep(Duration::from_millis(500));
         }
-        self.say(format!("{} didn't open a window", game.title));
-        self.show_home();
+        if self.mode() == launching {
+            self.say(format!("{} didn't open a window", game.title));
+            self.show_home();
+        }
     }
 
     pub fn cancel_launch(&self) {
@@ -464,6 +523,15 @@ impl Shell {
         self.set_mode(Mode::Away);
         self.hide();
     }
+}
+
+/// A window (and its process) belonging to a program inside `dir`, other than the launcher.
+fn running_in(dir: &std::path::Path) -> Option<(WindowId, u32)> {
+    let me = std::process::id();
+    desktop::top_windows()
+        .into_iter()
+        .filter(|(_, pid)| *pid != me)
+        .find(|(_, pid)| desktop::exe_path(*pid).is_some_and(|exe| qs_library::path_in(&exe, dir)))
 }
 
 /// Starts a game the way its store wants.

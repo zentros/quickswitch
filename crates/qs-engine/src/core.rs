@@ -664,6 +664,11 @@ impl Core {
         for m in &group.members {
             let _ = desktop::terminate(m.key);
         }
+        // Everything else the game started (tracked by its Job Object), too.
+        let job_pids: Vec<u32> = self.sessions[idx].job.as_ref().map(Job::pids).unwrap_or_default();
+        for pid in job_pids {
+            self.terminate_pid(pid);
+        }
         for t in self.be.group_targets(&group) {
             for _ in 0..self.journal.count_for(&t).unwrap_or(0) {
                 let _ = self.journal.thawed(&t);
@@ -675,6 +680,11 @@ impl Core {
         self.note(format!("Closed {}", sess.rec.title));
         self.save();
         Ok(())
+    }
+
+    /// Ends one process (identified by pid now, so a reused pid can't be hit later).
+    pub fn terminate_pid(&self, pid: u32) -> bool {
+        self.be.key_of(pid).is_ok_and(|k| desktop::terminate(k).is_ok())
     }
 
     /// qs-launch asks to start `exe`: resume it if we have it, otherwise tell the stub to start it.

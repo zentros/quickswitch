@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::f32::consts::TAU;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -64,6 +64,8 @@ const I_BOOT: &str = "\u{E7FC}";
 const I_TRAY: &str = "\u{E8A7}";
 
 /// A second press within this time confirms closing a game, restarting or shutting down.
+/// Controller presses older than this when the UI gets to them are dropped.
+const STALE_PRESS: Duration = Duration::from_millis(600);
 const CONFIRM: Duration = Duration::from_secs(4);
 /// Panel slide and dim.
 const PANEL_T: f32 = 0.30;
@@ -268,11 +270,14 @@ enum Click {
 struct App {
     shell: Arc<Shell>,
     art: Art,
-    input: Receiver<Button>,
+    input: Receiver<(Button, Instant)>,
     _hotkeys: Option<GlobalHotKeyManager>,
     focus: Focus,
     last_resume: usize,
     last_library: usize,
+    /// What the focus is on, so it stays on the same game when the rows reorder.
+    focus_session: Option<u64>,
+    focus_game: Option<String>,
     overlay: Overlay,
     overlay_since: Instant,
     sel: usize,
@@ -291,6 +296,10 @@ struct App {
     zoom_from: Option<Rect>,
     /// Full-size last frames, by session id and freeze time.
     frames: HashMap<u64, (Option<u64>, TextureHandle)>,
+    /// Frames asked of the loader thread (by freeze time), and its answers.
+    frames_wanted: HashMap<u64, Option<u64>>,
+    frame_tx: Sender<u64>,
+    frame_rx: Receiver<(u64, egui::ColorImage)>,
     shot_seen: HashMap<u64, Option<u64>>,
     /// Background art cross-fade.
     hero: Option<Pic>,
@@ -494,12 +503,48 @@ impl App {
         if f != self.focus {
             self.focus = f;
             self.focus_since = Instant::now();
-            match f {
-                Focus::Resume(i) => self.last_resume = i,
-                Focus::Library(i) => self.last_library = i,
-                Focus::Header(_) => {}
-            }
         }
+        match f {
+            Focus::Resume(i) => {
+                self.last_resume = i;
+                self.focus_session = self.views.get(i).map(|v| v.id);
+            }
+            Focus::Library(i) => {
+                self.last_library = i;
+                self.focus_game = self.games.get(i).map(|g| g.id.clone());
+            }
+            Focus::Header(_) => {}
+        }
+    }
+
+    /// The rows were rebuilt (a game paused, the library refreshed): keep the focus on the same
+    /// game rather than the same position.
+    fn follow_focus(&mut self) {
+        match self.focus {
+            Focus::Resume(i) => {
+                if let Some(j) = self.focus_session.and_then(|id| self.views.iter().position(|v| v.id == id))
+                    && j != i
+                {
+                    self.focus = Focus::Resume(j);
+                    self.last_resume = j;
+                }
+            }
+            Focus::Library(i) => {
+                let want = self.focus_game.as_deref();
+                if let Some(j) = want.and_then(|id| self.games.iter().position(|g| g.id == id))
+                    && j != i
+                {
+                    self.focus = Focus::Library(j);
+                    self.last_library = j;
+                }
+            }
+            Focus::Header(_) => {}
+        }
+    }
+
+    /// The session of a library game, from this frame's rows (never waits for the engine).
+    fn session_of(&self, game: &Game) -> Option<u64> {
+        self.views.iter().find(|v| v.game.as_deref() == Some(game.id.as_str())).map(|v| v.id)
     }
 
     fn open_overlay(&mut self, o: Overlay) {
@@ -585,7 +630,7 @@ impl App {
             }
             (Focus::Library(i), Button::A) => {
                 if let Some(g) = self.games.get(i).cloned() {
-                    if let Some(id) = self.shell.session_of_game(&g) {
+                    if let Some(id) = self.session_of(&g) {
                         self.zoom_from = self.tile_rects.get(&Focus::Library(i)).copied();
                         self.load_frame(id);
                     }
@@ -593,7 +638,7 @@ impl App {
                 }
             }
             (Focus::Library(i), Button::X) => {
-                let id = self.games.get(i).and_then(|g| self.shell.session_of_game(g));
+                let id = self.games.get(i).and_then(|g| self.session_of(g));
                 if let Some(id) = id {
                     self.activate(Item::Close(id));
                 }
@@ -604,21 +649,26 @@ impl App {
 
     // ---- Pictures ----
 
-    /// Loads a game's full last frame into a texture (while the core is free, before resuming).
+    /// Asks for a game's full last frame (read on the loader thread; the UI never waits for it).
     fn load_frame(&mut self, id: u64) {
-        let Some(ctx) = UI_CTX.get().cloned() else { return };
         let frozen_at = self.views.iter().find(|v| v.id == id).and_then(|v| v.frozen_at_ms);
         if self.frames.get(&id).is_some_and(|(t, _)| *t == frozen_at) {
             return;
         }
-        let Some(shot) = self.shell.frame(id) else { return };
-        let mut rgba = shot.rgba.clone();
-        for px in rgba.chunks_exact_mut(4) {
-            px[3] = 255;
+        if self.frames_wanted.get(&id) == Some(&frozen_at) {
+            return;
         }
-        let img = egui::ColorImage::from_rgba_unmultiplied([shot.width as usize, shot.height as usize], &rgba);
-        let tex = ctx.load_texture(format!("frame-{id}"), img, egui::TextureOptions::LINEAR);
-        self.frames.insert(id, (frozen_at, tex));
+        self.frames_wanted.insert(id, frozen_at);
+        let _ = self.frame_tx.send(id);
+    }
+
+    /// Turns frames the loader finished into textures.
+    fn poll_frames(&mut self, ctx: &egui::Context) {
+        while let Ok((id, img)) = self.frame_rx.try_recv() {
+            let frozen_at = self.frames_wanted.get(&id).copied().flatten();
+            let tex = ctx.load_texture(format!("frame-{id}"), img, egui::TextureOptions::LINEAR);
+            self.frames.insert(id, (frozen_at, tex));
+        }
     }
 
     fn frame_of(&self, id: u64) -> Option<TextureHandle> {
@@ -1434,6 +1484,7 @@ impl eframe::App for App {
             self.shell.step_aside();
         }
         self.art.poll(&ctx);
+        self.poll_frames(&ctx);
         if let Ok(core) = self.shell.core.try_lock() {
             let mut views = core.views();
             // Running games first, then the most recently paused.
@@ -1462,6 +1513,19 @@ impl eframe::App for App {
                     }
                 }
             }
+        }
+
+        self.follow_focus();
+        // Frames for whatever a press of A would zoom into, ready before it's pressed.
+        let pre = match self.focus {
+            Focus::Resume(i) => self.views.get(i).map(|v| v.id),
+            Focus::Library(i) => self.games.get(i).and_then(|g| self.session_of(g)),
+            Focus::Header(_) => None,
+        };
+        if let Some(id) = pre
+            && self.mode == Mode::Home
+        {
+            self.load_frame(id);
         }
 
         let mode = self.shell.mode();
@@ -1503,7 +1567,15 @@ impl eframe::App for App {
             _ => {}
         }
 
-        let mut buttons: Vec<Button> = self.input.try_iter().collect();
+        // Presses from before the screen changed (or held up while something was busy) were
+        // meant for something else: drop them rather than act on them now.
+        let since = self.shell.mode_at();
+        let mut buttons: Vec<Button> = self
+            .input
+            .try_iter()
+            .filter(|(_, at)| *at >= since && at.elapsed() < STALE_PRESS)
+            .map(|(b, _)| b)
+            .collect();
         buttons.extend(self.keyboard(&ctx));
         for b in buttons {
             self.on_button(b);
@@ -1719,13 +1791,35 @@ pub fn run() {
                     // buttons that follow must keep flowing.
                     let s = s.clone();
                     std::thread::spawn(move || s.guide());
-                } else if s.mode() != Mode::Away {
-                    let _ = ui_tx.send(b);
+                } else if s.wants_input() {
+                    let _ = ui_tx.send((b, Instant::now()));
                     repaint();
                 }
             }
         })
         .expect("spawn input thread");
+
+    // Full-size last frames, read off the UI thread (it needs the engine, which may be busy).
+    let (frame_tx, frame_jobs) = channel::<u64>();
+    let (frame_done, frame_rx) = channel();
+    let s = shell.clone();
+    std::thread::Builder::new()
+        .name("frames".into())
+        .spawn(move || {
+            for id in frame_jobs {
+                let Some(shot) = s.frame(id) else { continue };
+                let mut rgba = shot.rgba.clone();
+                for px in rgba.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+                let img = egui::ColorImage::from_rgba_unmultiplied([shot.width as usize, shot.height as usize], &rgba);
+                if frame_done.send((id, img)).is_err() {
+                    return;
+                }
+                repaint();
+            }
+        })
+        .expect("spawn frames thread");
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -1789,6 +1883,8 @@ pub fn run() {
                 focus: Focus::Resume(0),
                 last_resume: 0,
                 last_library: 0,
+                focus_session: None,
+                focus_game: None,
                 overlay: Overlay::None,
                 overlay_since: now,
                 sel: 0,
@@ -1804,6 +1900,9 @@ pub fn run() {
                 tile_rects: HashMap::new(),
                 zoom_from: None,
                 frames: HashMap::new(),
+                frames_wanted: HashMap::new(),
+                frame_tx,
+                frame_rx,
                 shot_seen: HashMap::new(),
                 hero: None,
                 hero_prev: None,
