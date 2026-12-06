@@ -111,6 +111,7 @@ scripts/                    install.ps1, e2e-windows.ps1, e2e-memory.ps1
 ```powershell
 cargo test --workspace                                 # unit + process-level tests
 powershell -File scripts\e2e-windows.ps1               # full app flow: simulated Alt+F5/F6, sleep and wake
+powershell -File scripts\e2e-memory.ps1                # memory manager under real memory pressure
 ```
 
 The command-line tool is still there for scripting and Linux:
