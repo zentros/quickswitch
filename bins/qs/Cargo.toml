@@ -1,0 +1,26 @@
+[package]
+name = "qs"
+description = "QuickSwitch command-line tool (M0: freeze, thaw, evict a game's process tree)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "qs"
+path = "src/main.rs"
+
+[dependencies]
+qs-platform.workspace = true
+qs-store.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+qs-platform-windows.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+qs-platform-linux.workspace = true
+
+[lints]
+workspace = true

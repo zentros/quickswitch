@@ -1,0 +1,25 @@
+[package]
+name = "qs-testkit"
+description = "QuickSwitch test tools: the fake-game binary and end-to-end freeze tests."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "fake-game"
+path = "src/bin/fake-game.rs"
+
+[dev-dependencies]
+qs-platform.workspace = true
+qs-store.workspace = true
+tempfile.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+qs-platform-windows.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+qs-platform-linux.workspace = true
+
+[lints]
+workspace = true

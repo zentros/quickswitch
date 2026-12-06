@@ -1,0 +1,257 @@
+# QuickSwitch — Product Spec Sheet
+
+> Xbox-style Quick Resume for Windows and Linux PCs. Written in Rust.
+> Status: Draft v0.2 · 2026-12-06 · Companion doc: [ARCHITECTURE.md](ARCHITECTURE.md)
+
+---
+
+## 1. One-liner
+
+Press a hotkey, pick another game, and the one you were playing **freezes in place**: no CPU, no GPU time, and its RAM gradually moves to disk. Switch back seconds or hours later and it continues from the same frame, with no load screen or main menu.
+
+## 2. How state is saved (read first)
+
+The Xbox can do this because no game touches real hardware: each title runs in a VM partition with a **paravirtualized GPU**, so the host can serialize everything, GPU state included. A normal PC process holds driver state, GPU memory and live connections to the display and audio servers, and nothing can serialize those from outside.
+
+QuickSwitch has two answers. For games running normally it freezes them (T1/T2). For full saves it runs a game inside a **capsule** that recreates the Xbox model in user space (T3). The UI always shows which tier a game is in.
+
+| Tier | Name | What happens | Survives reboot? | Platforms | Release |
+|---|---|---|---|---|---|
+| **T1** | **Freeze** | All threads of the game's process tree are suspended. RAM and VRAM stay resident. | ❌ | Windows + Linux | v1 |
+| **T2** | **Freeze + Evict** | T1, then the game's RAM is pushed out to the pagefile or swap and prefetched back on resume. VRAM stays allocated. | ❌ | Windows + Linux | v1 |
+| **PO** | **Power-off resume** | Every session is frozen, then the **whole PC hibernates** (OS S4). On power-on, every game is exactly where it was. | ✅ power-off<br>❌ reboot for updates | Windows + Linux | v1 |
+| **T3** | **Capsule save** | The game runs isolated from the GPU and system services. All GPU calls are forwarded to a QuickSwitch renderer. Saving checkpoints the capsule's processes (CRIU) and the renderer's GPU state to a per-game save file. | ✅ reboot, updates, power-off; many saves | **Linux** (native + Proton) | v2, opt-in per game |
+
+- **v1 = T1 + T2 + PO.** Instant switching between several open games, and games survive turning the PC off.
+- **v2 = T3 capsule on Linux.** This is true Xbox Quick Resume: per-game saves that survive reboots. The cost is about 5–20% FPS for forwarded graphics calls, so it is opt-in per game.
+- **Windows T3** stays a research item. Windows has no per-process checkpoint mechanism, so saving a process's kernel and window-system state would need an undocumented kernel driver (see ARCHITECTURE §14.9).
+
+## 3. Goals / Non-goals
+
+### Goals
+- G1. Suspend and resume any **user-level** game process tree on Windows 10 22H2+/11 and Linux (kernel ≥ 5.19, cgroup v2).
+- G2. Several concurrent suspended sessions ("slots"), default 4, bounded by RAM, VRAM and commit budgets.
+- G3. Fast switcher overlay with thumbnails, opened by keyboard or gamepad.
+- G4. Very small footprint, so it never costs the running game a frame.
+- G5. Safe by default: never inject into games, never touch anti-cheat-protected titles, never leave a game frozen when QuickSwitch itself crashes.
+- G6. No admin/root needed for the common case.
+- G7. **Power-off resume** (v1): one action freezes all sessions and hibernates the PC. On wake, sessions are restored to the switcher.
+- G8. **Capsule saves** (v2, Linux): per-game, reboot-proof saves of the complete game state, GPU included, with several save slots per game.
+
+### Non-goals
+- Per-game reboot-proof saves on **Windows** (research only, see §2).
+- Restoring a capsule save on a **different GPU model or driver version** (v2 refuses with an explanation; see §9).
+- Keeping online and multiplayer sessions alive. Servers will time you out, and we say so in the UI.
+- Code injection, DLL hooks, or rendering-API interception of any kind.
+- macOS.
+- Steam Deck / gamescope session (planned for v1.x, see §11).
+
+## 4. Target platforms
+
+| | Windows | Linux |
+|---|---|---|
+| OS | Windows 10 22H2, Windows 11 23H2+ | Kernel ≥ 5.19 (needs `memory.reclaim`), systemd ≥ 247, cgroup v2 unified |
+| Arch | x86_64, aarch64 (best-effort) | x86_64, aarch64 (best-effort) |
+| GPU | Any WDDM 2.x driver | Mesa (amdgpu, i915/xe), NVIDIA proprietary ≥ 550 |
+| Display | Desktop (DWM) | X11, Wayland (KDE/wlroots full; GNOME reduced overlay) |
+| Game runtimes | Win32, DX9–12, Vulkan, OpenGL | Native, Proton/Wine, Flatpak Steam |
+| Store integration | Steam, Epic, GOG, Xbox app (non-UWP-sandboxed titles), manual | Steam, Heroic, Lutris, manual |
+
+## 5. Functional requirements
+
+### 5.1 Sessions
+| ID | Requirement |
+|---|---|
+| F-01 | Detect a game when it starts: store library match, user allowlist, or the "fullscreen + GPU-active > 30 s" heuristic. Ask once before adopting a heuristic match. |
+| F-02 | Track the game's **whole process tree** (launcher children, crash handlers, Proton subprocesses), excluding shared infra (Steam client, `wineserver` when shared, `explorer.exe`). |
+| F-03 | **Suspend** a session: snapshot thumbnail → mute audio → freeze tree → (optional) evict memory. |
+| F-04 | **Resume** a session: prefetch memory → thaw tree → unmute → restore foreground focus. |
+| F-05 | **Switch** = suspend the current foreground session and resume the target as one action. |
+| F-06 | Configurable slot limit (default 4). If memory budget is exceeded: demote oldest T1 → T2. If still exceeded: **notify and ask**. Never kill a game silently; auto-close is opt-in. |
+| F-07 | Pin sessions (never auto-demoted or auto-closed). |
+| F-08 | "Close session" = graceful `WM_CLOSE` / `SIGTERM`, then hard kill after timeout, only with user confirmation. |
+| F-09 | Sessions whose process exits on its own are removed automatically (pidfd / process handle wait). |
+| F-10 | **Panic resume:** a global hotkey and CLI command that thaws every frozen process QuickSwitch has ever frozen, even after a crash (journal-backed). |
+
+### 5.2 Power-off resume (v1)
+| ID | Requirement |
+|---|---|
+| F-20 | **"Power off & keep games"** action (tray, overlay, CLI): freeze all sessions, then request OS hibernate. |
+| F-21 | `qs doctor` and the settings page check that hibernate is available. Windows: hiberfile enabled, `S4` supported. Linux: logind `CanHibernate`, swap ≥ RAM, and no kernel lockdown blocking hibernate. If it's unavailable, the UI explains how to enable it and the action is greyed out. |
+| F-22 | On wake, sessions stay **frozen**, and the switcher opens so the user chooses what to resume. Nothing resumes unattended. |
+| F-23 | Optional: freeze all sessions automatically before *any* OS sleep/hibernate, then return them to their previous state on wake. Default off. |
+| F-24 | Warn before power-off when an online session is frozen ("will disconnect"). |
+
+### 5.3 Capsule saves (v2, Linux)
+| ID | Requirement |
+|---|---|
+| F-30 | Per-game opt-in "**Run in capsule**". Steam launch option `qs capsule run -- %command%` and a Heroic/Lutris wrapper set it up automatically. |
+| F-31 | **Save** a running capsule to a named slot (default: auto-slot on suspend). The game keeps running afterwards, or is closed (configurable). |
+| F-32 | **Restore** a slot, including after reboot: the game continues from the saved frame with input, audio and display working. |
+| F-33 | Several slots per game (default 3), with thumbnail, timestamp and size. Slots can be deleted. Disk quota is configurable. |
+| F-34 | Every save stores a manifest with the GPU model, driver version, kernel, Proton build, game build id and file hashes. Restore checks it and **refuses on mismatch** with a clear reason ("driver updated 550.90 → 560.12"). |
+| F-35 | Steam auto-update is blocked for games that have saves (via an `appmanifest` `AutoUpdateBehavior` hint plus a warning). If game files change anyway, the save is marked stale. |
+| F-36 | Network inside the capsule is isolated (own network namespace + user-mode NAT). On restore, all connections are closed and the game sees a disconnect. |
+| F-37 | Gamepads appear inside the capsule as hot-pluggable virtual devices. They are unplugged before save and re-plugged after restore. |
+| F-38 | Capsule-incompatible titles (anti-cheat, missing Vulkan features, unsupported APIs) are detected at launch and run normally (T1/T2) with an explanation. |
+
+### 5.4 Switcher UI
+| ID | Requirement |
+|---|---|
+| U-01 | Default hotkey `Ctrl+Alt+Q`; gamepad chord *View + Menu held 0.6 s*. Both rebindable. |
+| U-02 | Overlay shows a card per session: thumbnail, title, tier badge (T1 ⚡ / T2 💾), time suspended, RAM/VRAM held. |
+| U-03 | Fully operable with keyboard, gamepad and mouse. Overlay open → first paint in ≤ 150 ms. |
+| U-04 | Tray / status icon: session list, pause QuickSwitch, settings, panic resume. |
+| U-05 | Per-game settings: never suspend, always evict, pin, slot priority. |
+| U-06 | Warnings: online game, anti-cheat detected (suspend disabled), low disk for pagefile/swap. |
+
+### 5.5 CLI (`qs`)
+```
+qs list                      # sessions, tiers, memory held
+qs suspend <id|name|--fg>    # suspend (with --evict for T2)
+qs resume  <id|name>
+qs switch  <id|name>
+qs close   <id|name> [--force]
+qs adopt   <pid>             # manually add a running process tree
+qs panic                     # thaw everything we ever froze
+qs doctor                    # check cgroup v2, swap/pagefile, hibernate, permissions, portals, GPU
+qs poweroff                  # freeze all sessions, then hibernate the PC
+
+# v2, Linux
+qs capsule run [--game <ref>] -- <cmd...>   # launch a game inside a capsule
+qs capsule save <id|name> [--slot N] [--close]
+qs capsule restore <game> [--slot N]
+qs capsule slots [<game>]                    # list saves, sizes, compatibility
+qs capsule rm <game> --slot N
+```
+
+## 6. Non-functional requirements (performance budget)
+
+All numbers are **p95** on reference hardware (8-core CPU, 32 GB RAM, NVMe at 3 GB/s, discrete GPU) unless stated otherwise.
+
+| ID | Metric | Target | Hard limit |
+|---|---|---|---|
+| P-01 | Agent idle CPU | < 0.05% of one core | 0.2% |
+| P-02 | Agent RSS | < 12 MB | 25 MB |
+| P-03 | Overlay RSS while hidden | 0 (process not resident) | — |
+| P-04 | Overlay open → first frame | ≤ 150 ms | 300 ms |
+| P-05 | Freeze latency (hotkey → all threads stopped) | ≤ 30 ms | 100 ms |
+| P-06 | Thaw latency T1 → first new game frame | ≤ 100 ms | 250 ms |
+| P-07 | Thaw latency T2, 6 GB working set | ≤ 3 s | 6 s |
+| P-08 | Eviction throughput | ≥ 1.5 GB/s (NVMe) | — |
+| P-09 | Frame-time impact on a running foreground game | 0 measurable (< 0.1 ms p99 delta) | 0.5 ms |
+| P-10 | Agent cold start | ≤ 200 ms | 500 ms |
+| P-11 | Binary size (agent, stripped) | ≤ 4 MB | 8 MB |
+| P-12 | Power-off: action → hibernate begins | ≤ 1 s + OS time | 3 s |
+| P-20 | Capsule FPS overhead vs. native (GPU-bound titles) | ≤ 10% | 20% |
+| P-21 | Capsule added frame latency | ≤ 1 frame | 2 frames |
+| P-22 | Capsule save, 8 GB RAM + 6 GB VRAM | ≤ 8 s | 15 s |
+| P-23 | Capsule restore, same size → first frame | ≤ 10 s | 20 s |
+| P-24 | Save file size (zstd), same size | ≤ 60% of raw | 80% |
+
+P-20…P-24 are v2 targets and are re-baselined after the C0 spike (§11).
+
+Design rules that follow from these budgets:
+- **Event-driven only.** No polling loops while idle. The only timer is the memory-pressure check at 2 s, and only while ≥ 1 session is suspended.
+- Agent does **no allocation on the hotkey path** beyond bounded pre-sized buffers.
+- Thumbnail encode runs **after** freeze on a low-priority thread (frame captured before freeze).
+- The overlay is a separate short-lived process, spawned on demand and pre-warmed only if the user enables it.
+
+## 7. Reliability & safety requirements
+
+| ID | Requirement |
+|---|---|
+| R-01 | Every freeze is written to a **journal** (fsync'd) *before* the freeze syscall. Every thaw is written after. |
+| R-02 | On agent start: reconcile the journal against live processes, using a PID + start-time key to defeat PID reuse. Frozen orphans are thawed or re-adopted. |
+| R-03 | A watchdog companion (Windows: service recovery action; Linux: `systemd` `ExecStopPost=qs panic --journal`) runs panic-resume if the agent dies. |
+| R-04 | Never open a game process with memory read/write access. Required rights only: Windows `PROCESS_SUSPEND_RESUME | PROCESS_QUERY_(LIMITED_)INFORMATION | PROCESS_SET_QUOTA | PROCESS_SET_INFORMATION | SYNCHRONIZE`, plus `PROCESS_VM_OPERATION` for prefetch only (required by `PrefetchVirtualMemory`; it cannot read or write memory); Linux cgroup files + `process_madvise` via pidfd. |
+| R-05 | Anti-cheat detection (EAC, BattlEye, Vanguard, FACEIT, nProtect, Ricochet, etc.) via loaded modules, drivers, and a signed blocklist. **Default: suspend refused** for detected titles. |
+| R-06 | Refuse to freeze: system processes, PPL/protected processes, the compositor, audio server, our own processes, the Steam client. |
+| R-07 | No network calls except an optional, off-by-default update check and blocklist fetch. No telemetry by default. |
+
+## 8. Data & configuration
+
+- Config: `%APPDATA%\QuickSwitch\config.toml` / `$XDG_CONFIG_HOME/quickswitch/config.toml`
+- State DB + journal: `%LOCALAPPDATA%\QuickSwitch\` / `$XDG_STATE_HOME/quickswitch/`
+- Thumbnails: WebP, ≤ 480p, ≤ 60 KB each, deleted with their session.
+
+```toml
+[general]
+max_slots          = 4
+auto_evict_after   = "5m"     # T1 → T2 after this long suspended
+on_budget_exceeded = "ask"    # ask | evict | close_oldest
+pause_on_battery   = false
+
+[hotkeys]
+switcher   = "Ctrl+Alt+Q"
+panic      = "Ctrl+Alt+Shift+Q"
+gamepad    = "View+Menu:600ms"
+
+[memory]
+min_free_ram       = "2GiB"
+min_free_vram      = "1GiB"
+max_commit_percent = 90        # Windows commit charge ceiling
+
+[power]
+poweroff_enabled        = true
+freeze_before_os_sleep  = false   # F-23
+
+[capsule]                          # v2, Linux
+slots_per_game   = 3
+disk_quota       = "200GiB"
+save_on_suspend  = true            # auto-slot when switching away
+compression      = "zstd:3"
+save_dir         = "~/.local/share/quickswitch/saves"
+
+[games."eldenring.exe"]
+policy = "never"               # never | allow | always_evict | pinned | capsule
+```
+
+Capsule saves: `$XDG_DATA_HOME/quickswitch/saves/<game>/<slot>/` (see ARCHITECTURE §14.7).
+
+## 9. Compatibility caveats (shown in-app)
+
+| Situation | Behaviour |
+|---|---|
+| Online / multiplayer | Allowed, warns "you'll probably be disconnected". |
+| Kernel anti-cheat | Blocked by default; can't be overridden for titles on the ban-risk list. |
+| Exclusive fullscreen (DX9/11) | Works. The game may re-create its swapchain on resume, which can cause a brief black frame. |
+| Games using wall-clock delta time | May "fast-forward" physics once on resume. Known per-title quirks go in the compatibility DB. |
+| Audio | Session muted before freeze to avoid buzz/loop; the audio stream may reset on resume. |
+| Elevated (admin) games on Windows | Needs the optional elevated broker (§ARCH 6.3). |
+| Wayland GNOME | No layer-shell: overlay is a normal top-level window; global hotkey via GlobalShortcuts portal. |
+| Laptop sleep / hibernate | Fully compatible. Suspended games survive OS sleep and OS hibernate like any process. |
+| Power-off resume with Secure Boot (Linux) | Many distros disable hibernate under kernel lockdown. `qs doctor` explains this; PO is unavailable there. |
+| Power-off resume + Windows Update reboot | The reboot loses all sessions; the UI warns when an update reboot is pending. |
+| Capsule restore after GPU/driver/Proton update | Refused (F-34). Save files are kept so the user can roll back the driver. |
+| Capsule + anti-cheat | Never allowed. |
+| Capsule + game uses OpenGL | Runs through Zink (GL-on-Vulkan) inside the capsule; compat varies per title. |
+| Capsule + NVIDIA | Supported where the proprietary driver exposes the needed Vulkan features (§ARCH 14.4); otherwise falls back to T1/T2. |
+
+## 10. Success metrics (v1 release gate)
+
+- 50 most-played Steam titles from a non-anti-cheat test list: ≥ 90% resume correctly from T1 and ≥ 85% from T2. Correct means the game renders, accepts input and has audio within P-06 / P-07.
+- 0 instances of "game left frozen" across a 1,000-cycle soak test with random agent kills.
+- P-01…P-11 met on the reference Windows and Linux machines in CI perf runs.
+
+## 11. Roadmap
+
+| Milestone | Scope | Exit criteria |
+|---|---|---|
+| **M0 Spike** (2 wk) | `qs` CLI freeze/thaw/evict of a PID tree on both OSes | Manual resume of 5 real games works |
+| **M1 Agent** (4 wk) | Agent daemon, IPC, journal, panic, CLI on IPC | Soak test: 0 stuck processes |
+| **M2 Smarts** (4 wk) | Game detection, store scanners, memory budget, auto-evict, anti-cheat guard | Budget policy unit + integration tests |
+| **M3 Switcher** (4 wk) | Overlay, thumbnails, hotkeys, gamepad, tray, audio mute, focus restore | P-04, P-06 met |
+| **M3.5 Power-off** (1 wk) | F-20…F-24, hibernate capability checks, wake handling | 20 power-off/on cycles, 0 lost sessions |
+| **M4 Hardening** (3 wk) | Compat DB, perf CI, installers (MSI / .deb / .rpm / Flatpak / AUR), docs | Release gate §10 |
+| **v1.x** | gamescope/Steam Deck, per-game launch wrappers, Xbox-app titles | — |
+
+**v2: Capsule (Linux).** These are parallel to v1.x and each has a go/no-go gate.
+
+| Milestone | Scope | Exit criteria |
+|---|---|---|
+| **C0 Spike** (6 wk) | Vulkan sample app (vkcube, then a Godot demo) in a namespace capsule via Venus/vtest. CRIU dump/restore of the capsule plus manual GPU state replay. Measure FPS overhead. Pick the renderer base (§ARCH 14.4). | vkcube restores after reboot; overhead measured on AMD + NVIDIA. **Go/no-go for the program.** |
+| **C1 GPU state** (10 wk) | `qs-vkstate` layer: object tracking, handle wrapping, resource readback, dependency-ordered replay, capture/replay addresses | 3 native Vulkan games restore correctly |
+| **C2 Capsule services** (8 wk) | Capsule compositor + Xwayland, WSI forwarding + presenter, audio bridge, virtual gamepads, network ns, `qs-capsuled` reconnect | Input/audio/display work after restore |
+| **C3 Proton** (8 wk) | DXVK/VKD3D-Proton in capsule, wineserver inside capsule, Steam launch wrapper | 10 Proton titles restore correctly |
+| **C4 Product** (6 wk) | Slots UI, manifests + compat checks, quota, compression, save-on-suspend, perf CI for P-20…P-24 | v2 release gate: 25 titles ≥ 80% restore success |

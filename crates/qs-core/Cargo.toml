@@ -1,0 +1,13 @@
+[package]
+name = "qs-core"
+description = "QuickSwitch domain types: process identity, freeze targets, safety rules. No I/O."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+
+[lints]
+workspace = true
