@@ -53,6 +53,9 @@ pub struct Shell {
     hwnd: AtomicIsize,
     /// The game last seen in front while the launcher was away (to notice it closing or crashing).
     front: Mutex<Option<u64>>,
+    /// While a game starts: the user asked to see the store's window (sign-in, updates), so the
+    /// launcher stops pulling itself back in front until Guide is pressed.
+    launch_aside: AtomicBool,
     repaint: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -90,6 +93,7 @@ impl Shell {
             guide_busy: Mutex::new(()),
             hwnd: AtomicIsize::new(0),
             front: Mutex::new(None),
+            launch_aside: AtomicBool::new(false),
             repaint: Box::new(repaint),
         })
     }
@@ -289,7 +293,12 @@ impl Shell {
         let Ok(_busy) = self.guide_busy.try_lock() else { return };
         match self.mode() {
             Mode::Panel { id } => self.back_to_game(id),
-            Mode::Launching { .. } | Mode::Resuming { .. } => {}
+            // Starting a game: back to the launch screen (from a store window in front).
+            Mode::Launching { .. } => {
+                self.launch_aside.store(false, Ordering::Relaxed);
+                self.place_full(false);
+            }
+            Mode::Resuming { .. } => {}
             // Home is showing but something else is in front (Alt+Tab): same as Away.
             Mode::Home if desktop::foreground().is_some_and(|f| f.0 != std::process::id()) => self.open_panel(),
             Mode::Home => {}
@@ -525,6 +534,7 @@ impl Shell {
                 Err(e) => return self.say(e),
             }
         }
+        self.launch_aside.store(false, Ordering::Relaxed);
         self.set_mode(Mode::Launching { game: game.id.clone(), title: game.title.clone() });
         let me = self.clone();
         let game = game.clone();
@@ -564,11 +574,40 @@ impl Shell {
                 }
                 return;
             }
+            // Stores (Steam, the Rockstar launcher, ...) open their own windows on top while the
+            // game starts; pull the launch screen back in front so the controller keeps working.
+            if !cancelled && !self.launch_aside.load(Ordering::Relaxed) {
+                let ours = std::process::id();
+                if desktop::foreground().is_some_and(|(pid, _, _)| pid != ours) {
+                    self.place_full(false);
+                }
+            }
             std::thread::sleep(Duration::from_millis(500));
         }
         if self.mode() == launching {
             self.say(format!("{} didn't open a window", game.title));
             self.show_home();
+        }
+    }
+
+    /// While starting a game: get out of the way of the store's window (to sign in, accept an
+    /// update...). Guide brings the launch screen back.
+    pub fn show_store(&self) {
+        if matches!(self.mode(), Mode::Launching { .. }) {
+            self.launch_aside.store(true, Ordering::Relaxed);
+            let w = self.hwnd.load(Ordering::Relaxed);
+            if w != 0 {
+                // SAFETY: our own window; position and size unchanged, not activated.
+                unsafe {
+                    SetWindowPos(w as HWND, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+                };
+            }
+            if let Some((window, _)) = desktop::top_windows()
+                .into_iter()
+                .find(|(_, pid)| *pid != std::process::id() && !desktop::visible_windows(&[*pid]).is_empty())
+            {
+                desktop::focus(window);
+            }
         }
     }
 

@@ -579,8 +579,10 @@ impl App {
         match self.mode.clone() {
             Mode::Away | Mode::Resuming { .. } => {}
             Mode::Launching { .. } => {
-                if b == Button::B {
-                    self.shell.cancel_launch();
+                match b {
+                    Button::B => self.shell.cancel_launch(),
+                    Button::X => self.spawn(|s| s.show_store()),
+                    _ => {}
                 }
             }
             Mode::Panel { id } => {
@@ -1491,11 +1493,11 @@ impl App {
         p.text(
             c + vec2(0.0, 170.0 * s),
             Align2::CENTER_CENTER,
-            "QS Launcher steps aside when the game opens",
+            "QS Launcher steps aside when the game opens. Store asking for something? X shows it, Guide comes back.",
             font(16.0 * s, "ui"),
             with_alpha(DIM, k),
         );
-        self.hints(p, r, s, &[(Button::B, "Cancel")], k);
+        self.hints(p, r, s, &[(Button::X, "Show store window"), (Button::B, "Cancel")], k);
     }
 }
 
