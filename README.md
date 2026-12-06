@@ -96,6 +96,8 @@ other, and frozen games stay frozen.
 - **Settings > Start QS Launcher when I sign in** boots into it instead of the tray app.
 - Turn off **Settings > Gaming > Game Bar > Open Game Bar using this button on a controller** in
   Windows, or the Guide button opens Game Bar too.
+- Turn off **Steam > Settings > Controller > Guide Button Focuses Steam**, or the Guide button
+  also opens the Steam overlay over Steam games (Shift+Tab closes it).
 
 ## Docs
 
