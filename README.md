@@ -79,14 +79,20 @@ shortcut starts the game, or resumes it if it's frozen.
 screen. Open it from the Start menu. Use whichever you like: starting one app hands over from the
 other, and frozen games stay frozen.
 
-- **Home** shows a Quick Resume row (running and paused games, with their last frame) and your
-  library: Steam, Epic and GOG games are found automatically, with Steam cover art. Add other games
-  or hide some in `library.toml` (Settings > Add or hide games).
-- **A** plays or resumes, **X** closes a game (press twice), **Y** opens Settings, **B** goes back.
-  Keyboard: arrows, Enter, Esc, Delete, F1. The mouse works too.
+- **Console mode.** The taskbar is hidden while QS Launcher is in charge. **Power** (top right,
+  or B on Home) has **Return to desktop**, which brings the taskbar back; showing Home again
+  hides it. Power also has Sleep, Power off and keep my games, Restart and Shut down.
+- **Home** shows the selected game's key art and logo, a Quick Resume row (running and paused
+  games with their last frame) and your library: Steam, Epic and GOG games are found
+  automatically. Add other games or hide some in `library.toml` (Settings > Add or hide games).
+- **Resuming** zooms from the game's card into its last frame and holds it until the game is
+  running again, so the desktop never shows in between.
+- **A** plays or resumes, **X** closes a game (press twice), **Y** opens Settings, **B** opens
+  Power. Keyboard: arrows, Enter, Esc, Delete, F1, F2. The mouse works too.
 - **Guide button** in a game (or hold **View + Menu**, or press **Alt+F5**) pauses the game and
-  opens a side panel: Resume, Home, Close, switch to another game, Power off. Guide or B returns
-  to the game. Starting another game pauses the one you were playing, like on a console.
+  opens the quick menu beside its last frame: Resume, Home, Close, switch to another game,
+  Power off. Guide or B returns to the game. Starting another game pauses the one you were
+  playing, like on a console.
 - **Settings > Start QS Launcher when I sign in** boots into it instead of the tray app.
 - Turn off **Settings > Gaming > Game Bar > Open Game Bar using this button on a controller** in
   Windows, or the Guide button opens Game Bar too.

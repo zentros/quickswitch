@@ -585,6 +585,9 @@ fn register_key(mgr: &Option<GlobalHotKeyManager>, text: &str, id_store: &Atomic
 
 pub fn run() {
     qs_engine::log_panics();
+    // QS Launcher hides the taskbar in console mode; if it was closed without restoring it, the
+    // desktop app brings it back.
+    desktop::set_taskbar_visible(true);
     let background = std::env::args().any(|a| a == "--background");
     if !instance::single(r"Local\QuickSwitch-app") {
         if !background && let Ok(f) = pipe::connect(&pipe::name(), Duration::from_secs(2)) {

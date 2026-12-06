@@ -288,6 +288,9 @@ other, and frozen games stay frozen across the switch.
 | L-06 | **Controls.** Controller (d-pad or left stick with repeat, A, B, X, Y), keyboard (arrows, Enter, Esc, Delete, F1) and mouse all work. Alt+F6 resumes the last game. |
 | L-07 | **Settings.** Start QS Launcher at sign-in instead of the tray app (one Run value, either app), refresh library, edit `library.toml`, power off and keep my games, exit to desktop (hide; Guide brings it back), switch to the QuickSwitch tray app. |
 | L-08 | **Gets out of the way.** Started while a game is in front (for example from a shortcut), it stays hidden until Guide. Alt+F4 hides it. |
+| L-09 | **Console mode.** While QS Launcher is in charge the taskbar is hidden (on every monitor, re-hidden if Explorer shows it). Power menu (top right, or B): Return to desktop (taskbar back; Home brings console mode back), Sleep, Power off and keep my games, Restart, Shut down. The taskbar comes back on every exit path: handover, crash, restart/shut down, and the tray app shows it at start. |
+| L-10 | **No desktop in between.** Resuming from Home zooms from the card into the game's full last frame; leaving the panel slides it away over the frame. The launcher stays topmost until the engine has thawed the game, shown its windows and given it focus, then hides. The game under the panel is never moved to disk by the memory manager. |
+| L-11 | **Look.** Selected game's Steam hero art and logo behind Home, cross-fading; ambient light in the art's colour; tiles grow, glow in their own colour and catch a light sweep when selected; staggered entrance; console-style button hints; Segoe UI Variable and Segoe Fluent Icons. |
 
 **Known limits.** Windows Game Bar also opens on the Guide button: turn off "Open Game Bar using this
 button on a controller" in Settings > Gaming > Game Bar. Steam Input may take the Guide button in

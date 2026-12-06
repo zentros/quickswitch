@@ -50,6 +50,12 @@ pub struct Game {
     pub cover: Option<PathBuf>,
     /// Wide banner, used when there is no cover.
     pub banner: Option<PathBuf>,
+    /// Large wide key art for the background behind the selected game.
+    #[serde(default)]
+    pub hero: Option<PathBuf>,
+    /// The game's logo (transparent PNG), drawn over the hero art.
+    #[serde(default)]
+    pub logo: Option<PathBuf>,
     /// Unix seconds; 0 = never or unknown.
     pub last_played: u64,
 }
@@ -124,6 +130,8 @@ pub fn scan(user_library: &Path) -> Vec<Game> {
             },
             cover: m.cover.clone(),
             banner: None,
+            hero: None,
+            logo: None,
             last_played: 0,
         });
     }
@@ -247,8 +255,17 @@ pub mod steam {
         default.exists().then_some(default)
     }
 
-    /// The best picture in Steam's library cache: portrait cover and wide banner.
-    pub fn art(steam: &Path, appid: &str) -> (Option<PathBuf>, Option<PathBuf>) {
+    /// Pictures from Steam's library cache.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    pub struct Art {
+        pub cover: Option<PathBuf>,
+        pub banner: Option<PathBuf>,
+        pub hero: Option<PathBuf>,
+        pub logo: Option<PathBuf>,
+    }
+
+    /// The best pictures in Steam's library cache.
+    pub fn art(steam: &Path, appid: &str) -> Art {
         let cache = steam.join("appcache").join("librarycache");
         let mut files = Vec::new();
         let dir = cache.join(appid);
@@ -272,7 +289,9 @@ pub mod steam {
         let old = |suffix: &str| Some(cache.join(format!("{appid}_{suffix}"))).filter(|p| p.exists());
         let cover = find(&["library_600x900.jpg", "library_capsule.jpg"]).or_else(|| old("library_600x900.jpg"));
         let banner = find(&["header.jpg", "library_header.jpg"]).or_else(|| old("header.jpg"));
-        (cover, banner)
+        let hero = find(&["library_hero.jpg"]).or_else(|| old("library_hero.jpg"));
+        let logo = find(&["logo.png"]).or_else(|| old("logo.png"));
+        Art { cover, banner, hero, logo }
     }
 
     fn library_dirs(steam: &Path) -> Vec<PathBuf> {
@@ -304,7 +323,7 @@ pub mod steam {
             return None; // not fully installed, or not a game
         }
         let install_dir = app.str("installdir").map(|d| library.join("steamapps").join("common").join(d));
-        let (cover, banner) = art(steam, &appid);
+        let Art { cover, banner, hero, logo } = art(steam, &appid);
         Some(Game {
             id: format!("steam:{appid}"),
             title: name,
@@ -313,6 +332,8 @@ pub mod steam {
             launch: Launch::Uri(format!("steam://rungameid/{appid}")),
             cover,
             banner,
+            hero,
+            logo,
             last_played: app.str("LastPlayed").and_then(|t| t.parse().ok()).unwrap_or(0),
         })
     }
@@ -378,6 +399,8 @@ pub mod epic {
             launch: Launch::Uri(uri),
             cover: None,
             banner: None,
+            hero: None,
+            logo: None,
             last_played: 0,
         })
     }
@@ -420,6 +443,8 @@ pub mod gog {
                 },
                 cover: None,
                 banner: None,
+                hero: None,
+                logo: None,
                 last_played: 0,
             });
         }
@@ -481,6 +506,8 @@ mod tests {
             launch: Launch::Uri(String::new()),
             cover: None,
             banner: None,
+            hero: None,
+            logo: None,
             last_played: 0,
         };
         let games = vec![g("a", r"D:\Games\A"), g("ab", r"D:\Games\A\B"), g("c", r"D:\Games\C")];

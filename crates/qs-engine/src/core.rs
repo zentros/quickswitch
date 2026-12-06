@@ -141,6 +141,9 @@ pub struct Core {
     seen_game: Option<SeenGame>,
     /// A frozen game the memory manager suggests closing; the window shows it as a banner.
     pub room_offer: Option<RoomOffer>,
+    /// A game paused under QS Launcher's panel: the memory manager leaves it in RAM so going
+    /// back to it is instant.
+    pub on_panel: Option<u64>,
     snooze_until_ms: u64,
     /// Called with the number of frozen games after every change (the tray badge).
     on_change: Option<Box<dyn Fn(usize) + Send>>,
@@ -167,6 +170,7 @@ impl Core {
             memory: system::memory_status(),
             seen_game: None,
             room_offer: None,
+            on_panel: None,
             snooze_until_ms: 0,
             on_change: None,
         };
@@ -443,7 +447,8 @@ impl Core {
         Ok(moved)
     }
 
-    fn shot_for(&mut self, id: u64) -> Option<Arc<Shot>> {
+    /// The last frame of a frozen game, full size.
+    pub fn shot_for(&mut self, id: u64) -> Option<Arc<Shot>> {
         if let Some(s) = self.shots.get(&id) {
             return Some(s.clone());
         }
@@ -454,11 +459,17 @@ impl Core {
 
     /// Thaws a session and brings its window back. Returns a live PID of the game.
     pub fn resume(&mut self, id: u64) -> Res<u32> {
-        self.resume_with(id, true)
+        self.resume_with(id, true, true)
+    }
+
+    /// Like [`Core::resume`], without the fading cover: for a caller that draws the last frame
+    /// itself (QS Launcher's zoom) and stays in front until this returns.
+    pub fn resume_uncovered(&mut self, id: u64) -> Res<u32> {
+        self.resume_with(id, true, false)
     }
 
     /// `focus`: bring the game to the front (not after waking from sleep, where it never left).
-    fn resume_with(&mut self, id: u64, focus: bool) -> Res<u32> {
+    fn resume_with(&mut self, id: u64, focus: bool, with_cover: bool) -> Res<u32> {
         let t0 = Instant::now();
         let idx = self.index_of(id)?;
         let was_frozen = self.sessions[idx].frozen();
@@ -466,7 +477,7 @@ impl Core {
         // Show the last frame over the hidden window while the game wakes up.
         let hidden = self.sessions[idx].rec.windows.first().copied().filter(|&w| w != 0 && !desktop::is_visible(w));
         let cover = match hidden {
-            Some(w) if focus && was_frozen => {
+            Some(w) if focus && was_frozen && with_cover => {
                 self.shot_for(id).zip(system::client_rect_on_screen(w)).and_then(|(shot, r)| cover::show(shot, r))
             }
             _ => None,
@@ -500,7 +511,7 @@ impl Core {
         let ms = t0.elapsed().as_millis();
         self.note(format!("Resumed {title} in {ms} ms"));
         self.save();
-        if focus && hidden.is_some() {
+        if focus && with_cover && hidden.is_some() {
             self.notify(format!("Resumed {title}"), format!("Back in {:.1} s", ms as f64 / 1000.0));
         }
         Ok(pid)
@@ -797,6 +808,7 @@ impl Core {
         if self.memory.load_pct >= RAM_HIGH_PCT
             && let Some(idx) = (0..self.sessions.len())
                 .filter(|&i| self.sessions[i].frozen() && !self.sessions[i].rec.evicted)
+                .filter(|&i| Some(self.sessions[i].rec.id) != self.on_panel)
                 .min_by_key(|&i| self.sessions[i].rec.frozen_at_ms)
         {
             let title = self.sessions[idx].rec.title.clone();
@@ -888,7 +900,7 @@ impl Core {
         let ids: Vec<u64> =
             self.sessions.iter().filter(|s| s.frozen() && s.rec.sleep_frozen).map(|s| s.rec.id).collect();
         for id in &ids {
-            if let Err(e) = self.resume_with(*id, false) {
+            if let Err(e) = self.resume_with(*id, false, false) {
                 self.note(e);
             }
         }

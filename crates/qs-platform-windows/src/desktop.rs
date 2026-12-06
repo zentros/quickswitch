@@ -22,9 +22,9 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{KEYEVENTF_KEYUP, VK_MENU, keybd_event};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetForegroundWindow, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow,
-    ShowWindow, ShowWindowAsync,
+    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetClassNameW, GetForegroundWindow,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SetForegroundWindow, ShowWindow, ShowWindowAsync,
 };
 
 /// A window handle stored as an integer so it can be persisted and sent across threads.
@@ -106,6 +106,31 @@ unsafe extern "system" fn collect_all(hwnd: HWND, lparam: LPARAM) -> i32 {
         out.push((hwnd as WindowId, pid));
     }
     1
+}
+
+unsafe extern "system" fn taskbar_each(hwnd: HWND, show: LPARAM) -> i32 {
+    let mut buf = [0u16; 64];
+    // SAFETY: hwnd comes from the system enumeration; buf is large enough for the class names
+    // compared below.
+    let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    let class = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+    if class == "Shell_TrayWnd" || class == "Shell_SecondaryTrayWnd" {
+        let show = show != 0;
+        // SAFETY: as above.
+        unsafe {
+            if (IsWindowVisible(hwnd) != 0) != show {
+                ShowWindow(hwnd, if show { SW_SHOW } else { SW_HIDE });
+            }
+        }
+    }
+    1
+}
+
+/// Shows or hides the Windows taskbar on every monitor (console mode). Hiding doesn't change any
+/// setting: restarting Explorer, or this with `true`, brings it back.
+pub fn set_taskbar_visible(show: bool) {
+    // SAFETY: the callback only reads the window class and toggles visibility.
+    unsafe { EnumWindows(Some(taskbar_each), show as LPARAM) };
 }
 
 /// Every visible, titled top-level window with its owning process, front to back.

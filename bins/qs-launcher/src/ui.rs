@@ -1,10 +1,15 @@
-//! The QS Launcher window: Home (Quick Resume row + library), the Guide side panel, settings.
-//! Everything can be driven with a controller, the keyboard or the mouse.
+//! The QS Launcher window: Home (hero art, Quick Resume row, library row), the Guide panel over a
+//! paused game, the zoom back into a game, settings and the power menu. Everything is painted
+//! by hand on one full-screen canvas so it can animate, and everything can be driven with a
+//! controller, the keyboard or the mouse.
 
-use crate::art::Art;
+use crate::art::{Art, Pic};
 use crate::pad::{self, Button};
 use crate::shell::{Mode, Shell, library_file};
-use eframe::egui::{self, Align, Align2, Color32, FontId, RichText, Sense, Stroke, Vec2, ViewportCommand};
+use eframe::egui::{
+    self, Align2, Color32, FontFamily, FontId, Id, Mesh, Painter, Pos2, Rect, Sense, Shape, Stroke, StrokeKind,
+    TextureHandle, Vec2, ViewportCommand, epaint, pos2, vec2,
+};
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use qs_engine::server::{self, Hooks};
@@ -12,9 +17,11 @@ use qs_engine::{SessionView, autostart, icon, instance, now_ms, shots};
 use qs_ipc::{Conn, Reply, Request, pipe};
 use qs_library::Game;
 use qs_platform::human_bytes;
+use qs_platform_windows::desktop;
 use qs_platform_windows::system::MemoryStatus;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::collections::HashMap;
+use std::f32::consts::TAU;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, channel};
@@ -25,16 +32,43 @@ static UI_CTX: OnceLock<egui::Context> = OnceLock::new();
 static GUIDE_KEY: AtomicU32 = AtomicU32::new(0);
 static RESUME_KEY: AtomicU32 = AtomicU32::new(0);
 
-const BG: Color32 = Color32::from_rgb(12, 14, 19);
-const TILE_BG: Color32 = Color32::from_rgb(30, 34, 44);
-const ACCENT: Color32 = Color32::from_rgb(38, 110, 235);
-const DIM: Color32 = Color32::from_rgb(150, 156, 170);
-const RED: Color32 = Color32::from_rgb(230, 90, 80);
-const RESUME_TILE: Vec2 = Vec2::new(352.0, 198.0);
-const COVER_TILE: Vec2 = Vec2::new(184.0, 276.0);
-const GAP: f32 = 18.0;
-/// A second press within this time confirms "close game" or "power off".
+// ---- Look ----
+
+const BG: Color32 = Color32::from_rgb(7, 9, 15);
+const CARD: Color32 = Color32::from_rgb(24, 28, 40);
+const GLASS: Color32 = Color32::from_rgba_premultiplied(13, 16, 25, 236);
+const ACCENT: Color32 = Color32::from_rgb(56, 132, 255);
+const TEXT: Color32 = Color32::from_rgb(240, 243, 250);
+const DIM: Color32 = Color32::from_rgb(150, 158, 176);
+const WARN: Color32 = Color32::from_rgb(255, 196, 92);
+const RED: Color32 = Color32::from_rgb(235, 87, 87);
+const PAD_A: Color32 = Color32::from_rgb(108, 190, 69);
+const PAD_B: Color32 = Color32::from_rgb(232, 74, 74);
+const PAD_X: Color32 = Color32::from_rgb(60, 141, 232);
+const PAD_Y: Color32 = Color32::from_rgb(242, 194, 48);
+
+// Segoe Fluent Icons / Segoe MDL2 Assets.
+const I_POWER: &str = "\u{E7E8}";
+const I_SETTINGS: &str = "\u{E713}";
+const I_PLAY: &str = "\u{E768}";
+const I_HOME: &str = "\u{E80F}";
+const I_CLOSE: &str = "\u{E711}";
+const I_SWITCH: &str = "\u{E8AB}";
+const I_DESKTOP: &str = "\u{E7F4}";
+const I_SLEEP: &str = "\u{E708}";
+const I_RESTART: &str = "\u{E72C}";
+const I_EDIT: &str = "\u{E70F}";
+const I_REFRESH: &str = "\u{E895}";
+const I_SAVE: &str = "\u{E74E}";
+const I_BOOT: &str = "\u{E7FC}";
+const I_TRAY: &str = "\u{E8A7}";
+
+/// A second press within this time confirms closing a game, restarting or shutting down.
 const CONFIRM: Duration = Duration::from_secs(4);
+/// Panel slide and dim.
+const PANEL_T: f32 = 0.30;
+/// Zoom from a tile into the game.
+const ZOOM_T: f32 = 0.50;
 
 fn repaint() {
     if let Some(ctx) = UI_CTX.get() {
@@ -42,49 +76,123 @@ fn repaint() {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Zone {
-    Resume,
-    Library,
+fn font(size: f32, family: &str) -> FontId {
+    FontId::new(size, FontFamily::Name(family.into()))
 }
 
-#[derive(Clone, PartialEq, Eq)]
-enum Item {
-    BackToGame(u64),
-    Home(u64),
-    Close(u64),
-    Switch(u64),
-    BootToggle,
-    Refresh,
-    EditLibrary,
-    PowerOff,
-    Desktop,
-    TrayApp,
-    Back,
+fn ease_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
 }
 
-struct App {
-    shell: Arc<Shell>,
-    art: Art,
-    input: Receiver<Button>,
-    _hotkeys: Option<GlobalHotKeyManager>,
-    zone: Zone,
-    sel_resume: usize,
-    sel_lib: usize,
-    sel_menu: usize,
-    settings_open: bool,
-    cols: usize,
-    /// Scroll the focused tile into view on the next frame (after controller/keyboard moves).
-    reveal: bool,
-    armed: Option<(Item, Instant)>,
-    /// Screenshot time last drawn for each session, to reload a picture that changed.
-    shot_seen: HashMap<u64, Option<u64>>,
-    views: Vec<SessionView>,
-    games: Vec<Game>,
-    memory: MemoryStatus,
-    boot_into_launcher: bool,
-    last_mode: Mode,
-    had_focus: bool,
+fn ease_in_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 { 4.0 * t * t * t } else { 1.0 - (-2.0 * t + 2.0).powi(3) / 2.0 }
+}
+
+fn lerp_rect(a: Rect, b: Rect, t: f32) -> Rect {
+    Rect::from_min_max(a.min.lerp(b.min, t), a.max.lerp(b.max, t))
+}
+
+fn with_alpha(c: Color32, a: f32) -> Color32 {
+    c.gamma_multiply(a.clamp(0.0, 1.0))
+}
+
+/// Texture coordinates that crop an image to fill `target` (like CSS `object-fit: cover`).
+fn cover_uv(img: Vec2, target: Vec2, focus_y: f32) -> Rect {
+    let (ia, ta) = (img.x / img.y, target.x / target.y);
+    if ia > ta {
+        let w = ta / ia;
+        Rect::from_min_max(pos2((1.0 - w) / 2.0, 0.0), pos2((1.0 + w) / 2.0, 1.0))
+    } else {
+        let h = ia / ta;
+        let top = (1.0 - h) * focus_y;
+        Rect::from_min_max(pos2(0.0, top), pos2(1.0, top + h))
+    }
+}
+
+fn tex_size(t: &TextureHandle) -> Vec2 {
+    let [w, h] = t.resolution();
+    vec2(w as f32, h as f32)
+}
+
+/// An image filling `rect`, cropped, with rounded corners.
+fn image(p: &Painter, tex: &TextureHandle, rect: Rect, radius: f32, tint: Color32) {
+    let uv = cover_uv(tex_size(tex), rect.size(), 0.3);
+    p.add(epaint::RectShape::filled(rect, radius, tint).with_texture(tex.id(), uv));
+}
+
+/// An image that fades out towards the bottom (alphas at the top, middle and bottom).
+fn image_fading(p: &Painter, tex: &TextureHandle, rect: Rect, alphas: [f32; 3]) {
+    let uv = cover_uv(tex_size(tex), rect.size(), 0.25);
+    let mut mesh = Mesh::with_texture(tex.id());
+    for (i, a) in alphas.iter().enumerate() {
+        let f = i as f32 / 2.0;
+        let y = rect.top() + rect.height() * f;
+        let v = uv.top() + uv.height() * f;
+        let c = with_alpha(Color32::WHITE, *a);
+        mesh.vertices.push(epaint::Vertex { pos: pos2(rect.left(), y), uv: pos2(uv.left(), v), color: c });
+        mesh.vertices.push(epaint::Vertex { pos: pos2(rect.right(), y), uv: pos2(uv.right(), v), color: c });
+    }
+    for i in 0..2u32 {
+        let b = i * 2;
+        mesh.add_triangle(b, b + 1, b + 2);
+        mesh.add_triangle(b + 1, b + 3, b + 2);
+    }
+    p.add(Shape::mesh(mesh));
+}
+
+/// A rectangle shading from one colour to another, left→right or top→bottom.
+fn gradient(p: &Painter, rect: Rect, from: Color32, to: Color32, horizontal: bool) {
+    let mut mesh = Mesh::default();
+    let (tl, tr, bl, br) = if horizontal { (from, to, from, to) } else { (from, from, to, to) };
+    mesh.colored_vertex(rect.left_top(), tl);
+    mesh.colored_vertex(rect.right_top(), tr);
+    mesh.colored_vertex(rect.left_bottom(), bl);
+    mesh.colored_vertex(rect.right_bottom(), br);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 3, 2);
+    p.add(Shape::mesh(mesh));
+}
+
+/// A soft round light: `color` in the middle, nothing at `radius`.
+fn blob(p: &Painter, center: Pos2, radius: Vec2, color: Color32) {
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(center, color);
+    let n = 48;
+    for i in 0..=n {
+        let a = i as f32 / n as f32 * TAU;
+        mesh.colored_vertex(center + vec2(a.cos() * radius.x, a.sin() * radius.y), Color32::TRANSPARENT);
+    }
+    for i in 1..=n as u32 {
+        mesh.add_triangle(0, i, i + 1);
+    }
+    p.add(Shape::mesh(mesh));
+}
+
+/// A coloured glow behind a rounded rectangle.
+fn glow(p: &Painter, rect: Rect, radius: f32, color: Color32, blur: f32) {
+    let shadow = epaint::Shadow {
+        offset: [0, (blur * 0.18) as i8],
+        blur: blur.min(255.0) as u8,
+        spread: (blur * 0.08) as u8,
+        color,
+    };
+    p.add(shadow.as_shape(rect, radius));
+}
+
+/// A spinning arc.
+fn spinner(p: &Painter, center: Pos2, r: f32, t: f32, color: Color32) {
+    let start = t * 5.0;
+    let len = 1.6 + (t * 2.2).sin() * 0.9;
+    let pts: Vec<Pos2> = (0..=32)
+        .map(|i| {
+            let a = start + len * i as f32 / 32.0;
+            center + vec2(a.cos(), a.sin()) * r
+        })
+        .collect();
+    p.circle_stroke(center, r, Stroke::new(r * 0.16, with_alpha(color, 0.15)));
+    p.add(Shape::line(pts, Stroke::new(r * 0.16, color)));
 }
 
 fn ago(ms: u64) -> String {
@@ -108,18 +216,109 @@ fn clock() -> String {
     format!("{:02}:{:02}", t.wHour, t.wMinute)
 }
 
+/// A stable colour for a game without art.
+fn title_color(title: &str) -> Color32 {
+    let h = title.bytes().fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
+    let hue = (h % 360) as f32 / 360.0;
+    egui::ecolor::Hsva::new(hue, 0.55, 0.55, 1.0).into()
+}
+
+// ---- State ----
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Focus {
+    /// 0 = settings, 1 = power.
+    Header(usize),
+    Resume(usize),
+    Library(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Overlay {
+    None,
+    Settings,
+    Power,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Item {
+    BackToGame(u64),
+    Home(u64),
+    Close(u64),
+    Switch(u64),
+    BootToggle,
+    Refresh,
+    EditLibrary,
+    TrayApp,
+    Desktop,
+    Sleep,
+    PowerOff,
+    Restart,
+    ShutDown,
+}
+
+/// Something under the mouse this frame, and what clicking it does.
+enum Click {
+    Focus(Focus),
+    Menu(usize),
+    Backdrop,
+    Dismiss,
+}
+
+struct App {
+    shell: Arc<Shell>,
+    art: Art,
+    input: Receiver<Button>,
+    _hotkeys: Option<GlobalHotKeyManager>,
+    focus: Focus,
+    last_resume: usize,
+    last_library: usize,
+    overlay: Overlay,
+    overlay_since: Instant,
+    sel: usize,
+    armed: Option<(Item, Instant)>,
+    views: Vec<SessionView>,
+    games: Vec<Game>,
+    memory: MemoryStatus,
+    boot_into_launcher: bool,
+    mode: Mode,
+    mode_since: Instant,
+    focus_since: Instant,
+    had_focus: bool,
+    /// Where each tile was drawn last frame (for the zoom and for the mouse).
+    tile_rects: HashMap<Focus, Rect>,
+    /// Where the zoom starts.
+    zoom_from: Option<Rect>,
+    /// Full-size last frames, by session id and freeze time.
+    frames: HashMap<u64, (Option<u64>, TextureHandle)>,
+    shot_seen: HashMap<u64, Option<u64>>,
+    /// Background art cross-fade.
+    hero: Option<Pic>,
+    hero_prev: Option<Pic>,
+    hero_since: Instant,
+    /// The glow colour, easing towards the selected game's.
+    tint: [f32; 3],
+    t0: Instant,
+    finishing: bool,
+}
+
 impl App {
     fn spawn(&self, f: impl FnOnce(&Arc<Shell>) + Send + 'static) {
         let s = self.shell.clone();
         std::thread::spawn(move || f(&s));
     }
 
-    /// Two presses within a few seconds; returns true on the second.
+    fn t(&self) -> f32 {
+        self.t0.elapsed().as_secs_f32()
+    }
+
+    fn is_armed(&self, item: &Item) -> bool {
+        self.armed.as_ref().is_some_and(|(a, t)| a == item && t.elapsed() < CONFIRM)
+    }
+
+    /// Two presses within a few seconds; true on the second.
     fn confirm(&mut self, item: &Item, what: &str) -> bool {
-        if let Some((armed, at)) = &self.armed
-            && armed == item
-            && at.elapsed() < CONFIRM
-        {
+        if self.is_armed(item) {
             self.armed = None;
             return true;
         }
@@ -128,6 +327,16 @@ impl App {
         false
     }
 
+    fn game_of_view(&self, v: &SessionView) -> Option<&Game> {
+        v.game.as_ref().and_then(|g| self.games.iter().find(|x| &x.id == g))
+    }
+
+    fn title_of(&self, id: u64) -> String {
+        self.views.iter().find(|v| v.id == id).map_or_else(|| "game".into(), |v| v.title.clone())
+    }
+
+    // ---- Menus ----
+
     fn panel_items(&self, id: u64) -> Vec<Item> {
         let mut items = vec![Item::BackToGame(id), Item::Home(id), Item::Close(id)];
         items.extend(self.views.iter().filter(|v| v.id != id).map(|v| Item::Switch(v.id)));
@@ -135,37 +344,43 @@ impl App {
         items
     }
 
-    fn settings_items(&self) -> Vec<Item> {
-        vec![
-            Item::BootToggle,
-            Item::Refresh,
-            Item::EditLibrary,
-            Item::PowerOff,
-            Item::Desktop,
-            Item::TrayApp,
-            Item::Back,
-        ]
+    fn overlay_items(&self) -> Vec<Item> {
+        match self.overlay {
+            Overlay::Settings => vec![Item::BootToggle, Item::Refresh, Item::EditLibrary, Item::TrayApp],
+            Overlay::Power => vec![Item::Desktop, Item::Sleep, Item::PowerOff, Item::Restart, Item::ShutDown],
+            Overlay::None => vec![],
+        }
     }
 
-    fn label(&self, item: &Item) -> String {
-        let title = |id: u64| self.views.iter().find(|v| v.id == id).map_or("game".into(), |v| v.title.clone());
-        let armed = |i: &Item| self.armed.as_ref().is_some_and(|(a, t)| a == i && t.elapsed() < CONFIRM);
+    fn item_label(&self, item: &Item) -> (&'static str, String, Option<String>) {
+        let armed = self.is_armed(item);
         match item {
-            Item::BackToGame(id) => format!("Resume {}", title(*id)),
-            Item::Home(_) => "Home".into(),
-            Item::Close(id) if armed(item) => format!("Press again to close {}", title(*id)),
-            Item::Close(id) => format!("Close {}", title(*id)),
-            Item::Switch(id) => format!("Switch to {}", title(*id)),
-            Item::BootToggle => {
-                format!("Start QS Launcher when I sign in: {}", if self.boot_into_launcher { "On" } else { "Off" })
+            Item::BackToGame(id) => (I_PLAY, format!("Resume {}", self.title_of(*id)), None),
+            Item::Home(_) => (I_HOME, "Home".into(), Some("Leave it paused and go to your library".into())),
+            Item::Close(id) if armed => (I_CLOSE, "Press again to close".into(), Some(self.title_of(*id))),
+            Item::Close(id) => (I_CLOSE, format!("Close {}", self.title_of(*id)), None),
+            Item::Switch(id) => (I_SWITCH, format!("Switch to {}", self.title_of(*id)), None),
+            Item::BootToggle => (
+                I_BOOT,
+                "Start QS Launcher when I sign in".into(),
+                Some(if self.boot_into_launcher { "On" } else { "Off" }.into()),
+            ),
+            Item::Refresh => (I_REFRESH, "Refresh library".into(), None),
+            Item::EditLibrary => (I_EDIT, "Add or hide games".into(), Some("Opens library.toml".into())),
+            Item::TrayApp => (I_TRAY, "Switch to the QuickSwitch tray app".into(), None),
+            Item::Desktop => (I_DESKTOP, "Return to desktop".into(), Some("Shows the taskbar again".into())),
+            Item::Sleep => (I_SLEEP, "Sleep".into(), None),
+            Item::PowerOff => {
+                (I_SAVE, "Power off and keep my games".into(), Some("Hibernate with games paused".into()))
             }
-            Item::Refresh => "Refresh library".into(),
-            Item::EditLibrary => "Add or hide games (opens library.toml)".into(),
-            Item::PowerOff if armed(item) => "Press again to power off".into(),
-            Item::PowerOff => "Power off and keep my games".into(),
-            Item::Desktop => "Exit to desktop".into(),
-            Item::TrayApp => "Switch to the QuickSwitch tray app".into(),
-            Item::Back => "Back".into(),
+            Item::Restart if armed => {
+                (I_RESTART, "Press again to restart".into(), Some("Paused games will close".into()))
+            }
+            Item::Restart => (I_RESTART, "Restart".into(), None),
+            Item::ShutDown if armed => {
+                (I_POWER, "Press again to shut down".into(), Some("Paused games will close".into()))
+            }
+            Item::ShutDown => (I_POWER, "Shut down".into(), None),
         }
     }
 
@@ -174,12 +389,15 @@ impl App {
             Item::BackToGame(id) => self.spawn(move |s| s.back_to_game(id)),
             Item::Home(id) => self.spawn(move |s| s.panel_home(id)),
             Item::Close(id) => {
-                let name = self.label(&Item::Close(id)).to_lowercase();
-                if self.confirm(&item, &name) {
+                if self.confirm(&item, &format!("close {}", self.title_of(id))) {
                     self.spawn(move |s| s.close_game(id));
                 }
             }
-            Item::Switch(id) => self.spawn(move |s| s.switch_to(id)),
+            Item::Switch(id) => {
+                self.zoom_from = None;
+                self.load_frame(id);
+                self.spawn(move |s| s.begin_resume(id));
+            }
             Item::BootToggle => {
                 let on = !self.boot_into_launcher;
                 let mut core = self.shell.core.lock().unwrap();
@@ -200,29 +418,16 @@ impl App {
             }),
             Item::EditLibrary => {
                 let _ = std::process::Command::new("notepad.exe").arg(library_file()).spawn();
-                self.shell.say("Save library.toml, then choose Refresh library");
-                self.spawn(|s| s.to_desktop());
-            }
-            Item::PowerOff => {
-                if self.confirm(&item, "power off") {
-                    self.spawn(|s| {
-                        let r = qs_engine::power_off(&s.core, || s.hide());
-                        if let Err(e) = r {
-                            s.say(e);
-                        }
-                        s.show_home();
-                    });
-                }
-            }
-            Item::Desktop => {
-                self.settings_open = false;
-                self.spawn(|s| s.to_desktop());
+                self.shell.say("Save the file, then Refresh library");
+                self.overlay = Overlay::None;
+                self.spawn(|s| s.step_aside());
             }
             Item::TrayApp => {
                 // QuickSwitch claims the engine; we get a handover request and exit.
                 let tray = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("QuickSwitch.exe")));
                 match tray.filter(|p| p.exists()) {
                     Some(p) => {
+                        self.shell.restore_desktop();
                         if let Err(e) = std::process::Command::new(p).spawn() {
                             self.shell.say(format!("Couldn't start QuickSwitch: {e}"));
                         }
@@ -230,108 +435,42 @@ impl App {
                     None => self.shell.say("QuickSwitch.exe isn't installed next to QS Launcher"),
                 }
             }
-            Item::Back => self.settings_open = false,
+            Item::Desktop => {
+                self.overlay = Overlay::None;
+                self.spawn(|s| s.return_to_desktop());
+            }
+            Item::Sleep => {
+                self.overlay = Overlay::None;
+                std::thread::spawn(|| {
+                    use windows_sys::Win32::System::Power::SetSuspendState;
+                    std::thread::sleep(Duration::from_millis(300));
+                    // SAFETY: plain FFI; the engine freezes the game in front on the way down.
+                    unsafe { SetSuspendState(0, 0, 0) };
+                });
+            }
+            Item::PowerOff => {
+                self.overlay = Overlay::None;
+                self.spawn(|s| {
+                    let r = qs_engine::power_off(&s.core, || s.hide());
+                    if let Err(e) = r {
+                        s.say(e);
+                    }
+                    s.show_home();
+                });
+            }
+            Item::Restart | Item::ShutDown => {
+                let restart = item == Item::Restart;
+                if self.confirm(&item, if restart { "restart" } else { "shut down" }) {
+                    self.shell.restore_desktop();
+                    let _ = std::process::Command::new("shutdown.exe")
+                        .args([if restart { "/r" } else { "/s" }, "/t", "0"])
+                        .spawn();
+                }
+            }
         }
     }
 
-    fn on_button(&mut self, b: Button) {
-        if b != Button::X && b != Button::A {
-            self.armed = None;
-        }
-        self.reveal = true;
-        match self.shell.mode() {
-            Mode::Away => {}
-            Mode::Launching { .. } => {
-                if b == Button::B {
-                    self.shell.cancel_launch();
-                }
-            }
-            Mode::Panel { id } => {
-                let items = self.panel_items(id);
-                match b {
-                    Button::Up => self.sel_menu = self.sel_menu.saturating_sub(1),
-                    Button::Down => self.sel_menu = (self.sel_menu + 1).min(items.len() - 1),
-                    Button::A => {
-                        let item = items[self.sel_menu.min(items.len() - 1)].clone();
-                        self.activate(item);
-                    }
-                    Button::B => self.spawn(move |s| s.back_to_game(id)),
-                    _ => {}
-                }
-            }
-            Mode::Home if self.settings_open => {
-                let items = self.settings_items();
-                match b {
-                    Button::Up => self.sel_menu = self.sel_menu.saturating_sub(1),
-                    Button::Down => self.sel_menu = (self.sel_menu + 1).min(items.len() - 1),
-                    Button::A => {
-                        let item = items[self.sel_menu.min(items.len() - 1)].clone();
-                        self.activate(item);
-                    }
-                    Button::B | Button::Y | Button::Menu => self.settings_open = false,
-                    _ => {}
-                }
-            }
-            Mode::Home => self.home_button(b),
-        }
-    }
-
-    fn home_button(&mut self, b: Button) {
-        let (nr, nl, cols) = (self.views.len(), self.games.len(), self.cols.max(1));
-        if self.zone == Zone::Resume && nr == 0 {
-            self.zone = Zone::Library;
-        }
-        match (self.zone, b) {
-            (_, Button::Y | Button::Menu) => {
-                self.settings_open = true;
-                self.sel_menu = 0;
-            }
-            (Zone::Resume, Button::Left) => self.sel_resume = self.sel_resume.saturating_sub(1),
-            (Zone::Resume, Button::Right) => self.sel_resume = (self.sel_resume + 1).min(nr.saturating_sub(1)),
-            (Zone::Resume, Button::Down) if nl > 0 => {
-                self.zone = Zone::Library;
-                self.sel_lib = self.sel_lib.min(cols - 1).min(nl - 1);
-            }
-            (Zone::Resume, Button::A) => {
-                if let Some(v) = self.views.get(self.sel_resume) {
-                    let id = v.id;
-                    self.spawn(move |s| s.switch_to(id));
-                }
-            }
-            (Zone::Resume, Button::X) => {
-                if let Some(v) = self.views.get(self.sel_resume).cloned() {
-                    let item = Item::Close(v.id);
-                    let what = format!("close {}", v.title);
-                    if self.confirm(&item, &what) {
-                        let id = v.id;
-                        self.spawn(move |s| s.close_game(id));
-                    }
-                }
-            }
-            (Zone::Library, Button::Left) => self.sel_lib = self.sel_lib.saturating_sub(1),
-            (Zone::Library, Button::Right) => self.sel_lib = (self.sel_lib + 1).min(nl.saturating_sub(1)),
-            (Zone::Library, Button::Up) => {
-                if self.sel_lib >= cols {
-                    self.sel_lib -= cols;
-                } else if nr > 0 {
-                    self.zone = Zone::Resume;
-                }
-            }
-            (Zone::Library, Button::Down) => {
-                if self.sel_lib + cols < nl {
-                    self.sel_lib += cols;
-                } else if self.sel_lib / cols < (nl.saturating_sub(1)) / cols {
-                    self.sel_lib = nl - 1;
-                }
-            }
-            (Zone::Library, Button::A) => {
-                if let Some(g) = self.games.get(self.sel_lib).cloned() {
-                    self.spawn(move |s| s.play(&g));
-                }
-            }
-            _ => {}
-        }
-    }
+    // ---- Input ----
 
     fn keyboard(&self, ctx: &egui::Context) -> Vec<Button> {
         use egui::Key;
@@ -346,286 +485,953 @@ impl App {
             (Key::Backspace, Button::B),
             (Key::Delete, Button::X),
             (Key::F1, Button::Y),
+            (Key::F2, Button::Menu),
         ];
         ctx.input(|i| map.iter().filter(|(k, _)| i.key_pressed(*k)).map(|(_, b)| *b).collect())
     }
 
-    // ---- Drawing ----
-
-    fn picture(&mut self, path: Option<&std::path::Path>) -> Option<egui::TextureHandle> {
-        self.art.get(path?)
-    }
-
-    /// One tile: picture (or the title on a plain card), focus ring, click.
-    fn tile(
-        &mut self,
-        ui: &mut egui::Ui,
-        size: Vec2,
-        tex: Option<egui::TextureHandle>,
-        title: &str,
-        focused: bool,
-    ) -> egui::Response {
-        let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-        let p = ui.painter_at(rect.expand(6.0));
-        let grow = if focused { 4.0 } else { 0.0 };
-        let r = rect.expand(grow);
-        match tex {
-            Some(t) => {
-                egui::Image::new(&t).corner_radius(8.0).paint_at(ui, r);
-            }
-            None => {
-                p.rect_filled(r, 8.0, TILE_BG);
-                let galley = p.layout(title.to_string(), FontId::proportional(22.0), Color32::WHITE, r.width() - 24.0);
-                p.galley(r.center() - galley.size() / 2.0, galley, Color32::WHITE);
+    fn set_focus(&mut self, f: Focus) {
+        if f != self.focus {
+            self.focus = f;
+            self.focus_since = Instant::now();
+            match f {
+                Focus::Resume(i) => self.last_resume = i,
+                Focus::Library(i) => self.last_library = i,
+                Focus::Header(_) => {}
             }
         }
-        if focused {
-            p.rect_stroke(r, 8.0, Stroke::new(3.0, Color32::WHITE), egui::StrokeKind::Outside);
-        } else if resp.hovered() {
-            p.rect_stroke(r, 8.0, Stroke::new(2.0, DIM), egui::StrokeKind::Outside);
-        }
-        if focused && self.reveal {
-            resp.scroll_to_me(Some(Align::Center));
-        }
-        resp
     }
 
-    fn header(&self, ui: &mut egui::Ui, title: &str) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(title).size(30.0).strong().color(Color32::WHITE));
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(clock()).size(30.0).color(Color32::WHITE));
-                ui.add_space(24.0);
-                if self.memory.total_phys > 0 {
-                    ui.label(
-                        RichText::new(format!(
-                            "{} of {} free",
-                            human_bytes(self.memory.avail_phys),
-                            human_bytes(self.memory.total_phys)
-                        ))
-                        .size(18.0)
-                        .color(DIM),
-                    );
+    fn open_overlay(&mut self, o: Overlay) {
+        self.overlay = o;
+        self.overlay_since = Instant::now();
+        self.sel = 0;
+    }
+
+    fn on_button(&mut self, b: Button) {
+        if !matches!(b, Button::X | Button::A) {
+            self.armed = None;
+        }
+        match self.mode.clone() {
+            Mode::Away | Mode::Resuming { .. } => {}
+            Mode::Launching { .. } => {
+                if b == Button::B {
+                    self.shell.cancel_launch();
                 }
-            });
-        });
-    }
-
-    fn status_line(&self, ui: &mut egui::Ui) {
-        let status = self.shell.status();
-        if !status.is_empty() {
-            ui.label(RichText::new(status).size(18.0).color(Color32::from_rgb(240, 190, 90)));
+            }
+            Mode::Panel { id } => {
+                let items = self.panel_items(id);
+                self.menu_button(b, &items, |me| me.spawn(move |s| s.back_to_game(id)));
+            }
+            Mode::Home if self.overlay != Overlay::None => {
+                let items = self.overlay_items();
+                if matches!(b, Button::Y | Button::Menu) {
+                    self.overlay = Overlay::None;
+                } else {
+                    self.menu_button(b, &items, |me| me.overlay = Overlay::None);
+                }
+            }
+            Mode::Home => self.home_button(b),
         }
     }
 
-    fn footer(ui: &mut egui::Ui, hints: &str) {
-        ui.label(RichText::new(hints).size(17.0).color(DIM));
+    fn menu_button(&mut self, b: Button, items: &[Item], back: impl FnOnce(&mut Self)) {
+        match b {
+            Button::Up => self.sel = self.sel.saturating_sub(1),
+            Button::Down => self.sel = (self.sel + 1).min(items.len().saturating_sub(1)),
+            Button::A => {
+                if let Some(item) = items.get(self.sel).cloned() {
+                    self.activate(item);
+                }
+            }
+            Button::B => back(self),
+            _ => {}
+        }
     }
 
-    fn session_tex(&mut self, v: &SessionView) -> Option<egui::TextureHandle> {
+    fn home_button(&mut self, b: Button) {
+        let (nr, nl) = (self.views.len(), self.games.len());
+        let first_row =
+            if nr > 0 { Focus::Resume(self.last_resume.min(nr - 1)) } else { Focus::Library(self.last_library) };
+        match (self.focus, b) {
+            (_, Button::Y) => self.open_overlay(Overlay::Settings),
+            (_, Button::B | Button::Menu) => self.open_overlay(Overlay::Power),
+            (Focus::Header(i), Button::Left) => self.set_focus(Focus::Header(i.saturating_sub(1))),
+            (Focus::Header(i), Button::Right) => self.set_focus(Focus::Header((i + 1).min(1))),
+            (Focus::Header(_), Button::Down) => self.set_focus(first_row),
+            (Focus::Header(0), Button::A) => self.open_overlay(Overlay::Settings),
+            (Focus::Header(_), Button::A) => self.open_overlay(Overlay::Power),
+            (Focus::Resume(i), Button::Left) => self.set_focus(Focus::Resume(i.saturating_sub(1))),
+            (Focus::Resume(i), Button::Right) => self.set_focus(Focus::Resume((i + 1).min(nr.saturating_sub(1)))),
+            (Focus::Resume(_), Button::Up) => self.set_focus(Focus::Header(1)),
+            (Focus::Resume(_), Button::Down) if nl > 0 => self.set_focus(Focus::Library(self.last_library.min(nl - 1))),
+            (Focus::Resume(i), Button::A) => {
+                if let Some(v) = self.views.get(i) {
+                    let id = v.id;
+                    self.zoom_from = self.tile_rects.get(&Focus::Resume(i)).copied();
+                    self.load_frame(id);
+                    self.spawn(move |s| s.begin_resume(id));
+                }
+            }
+            (Focus::Resume(i), Button::X) => {
+                if let Some(id) = self.views.get(i).map(|v| v.id) {
+                    self.activate(Item::Close(id));
+                }
+            }
+            (Focus::Library(i), Button::Left) => self.set_focus(Focus::Library(i.saturating_sub(1))),
+            (Focus::Library(i), Button::Right) => self.set_focus(Focus::Library((i + 1).min(nl.saturating_sub(1)))),
+            (Focus::Library(_), Button::Up) => {
+                self.set_focus(if nr > 0 { Focus::Resume(self.last_resume.min(nr - 1)) } else { Focus::Header(1) })
+            }
+            (Focus::Library(i), Button::A) => {
+                if let Some(g) = self.games.get(i).cloned() {
+                    if let Some(id) = self.shell.session_of_game(&g) {
+                        self.zoom_from = self.tile_rects.get(&Focus::Library(i)).copied();
+                        self.load_frame(id);
+                    }
+                    self.spawn(move |s| s.play(&g));
+                }
+            }
+            (Focus::Library(i), Button::X) => {
+                let id = self.games.get(i).and_then(|g| self.shell.session_of_game(g));
+                if let Some(id) = id {
+                    self.activate(Item::Close(id));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ---- Pictures ----
+
+    /// Loads a game's full last frame into a texture (while the core is free, before resuming).
+    fn load_frame(&mut self, id: u64) {
+        let Some(ctx) = UI_CTX.get().cloned() else { return };
+        let frozen_at = self.views.iter().find(|v| v.id == id).and_then(|v| v.frozen_at_ms);
+        if self.frames.get(&id).is_some_and(|(t, _)| *t == frozen_at) {
+            return;
+        }
+        let Some(shot) = self.shell.frame(id) else { return };
+        let mut rgba = shot.rgba.clone();
+        for px in rgba.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        let img = egui::ColorImage::from_rgba_unmultiplied([shot.width as usize, shot.height as usize], &rgba);
+        let tex = ctx.load_texture(format!("frame-{id}"), img, egui::TextureOptions::LINEAR);
+        self.frames.insert(id, (frozen_at, tex));
+    }
+
+    fn frame_of(&self, id: u64) -> Option<TextureHandle> {
+        self.frames.get(&id).map(|(_, t)| t.clone())
+    }
+
+    /// The small picture for a session: its last frame, else the game's banner or hero.
+    fn session_pic(&mut self, v: &SessionView) -> Option<Pic> {
         let thumb = shots::thumb_path(v.id);
         let seen = self.shot_seen.entry(v.id).or_insert(v.frozen_at_ms);
         if *seen != v.frozen_at_ms {
             *seen = v.frozen_at_ms;
             self.art.forget(&thumb);
+            self.art.forget(&shots::full_path(v.id));
         }
-        if thumb.exists() {
-            return self.art.get(&thumb);
+        if thumb.exists()
+            && let Some(p) = self.art.get(Some(&thumb))
+        {
+            return Some(p);
         }
-        let banner =
-            v.game.as_ref().and_then(|g| self.games.iter().find(|x| &x.id == g)).and_then(|g| g.banner.clone());
-        self.picture(banner.as_deref())
+        let (banner, hero) = self.game_of_view(v).map_or((None, None), |g| (g.banner.clone(), g.hero.clone()));
+        self.art.get(hero.as_deref()).or_else(|| self.art.get(banner.as_deref()))
     }
 
-    fn home(&mut self, ui: &mut egui::Ui) {
-        self.header(ui, "QS Launcher");
-        self.status_line(ui);
-        ui.add_space(8.0);
-        let footer_h = 40.0;
-        let mut clicked: Option<(Zone, usize)> = None;
-        let mut area = egui::ScrollArea::vertical();
-        if self.reveal && self.zone == Zone::Resume {
-            // The Quick Resume row is at the top.
-            area = area.vertical_scroll_offset(0.0);
-        }
-        area.max_height(ui.available_height() - footer_h).auto_shrink([false, false]).show(ui, |ui| {
-            if !self.views.is_empty() {
-                ui.label(RichText::new("Quick Resume").size(22.0).color(Color32::WHITE));
-                ui.add_space(6.0);
-                egui::ScrollArea::horizontal().id_salt("resume").show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = GAP;
-                        for (i, v) in self.views.clone().iter().enumerate() {
-                            ui.vertical(|ui| {
-                                let tex = self.session_tex(v);
-                                let focused = self.zone == Zone::Resume && self.sel_resume == i;
-                                if self.tile(ui, RESUME_TILE, tex, &v.title, focused).clicked() {
-                                    clicked = Some((Zone::Resume, i));
-                                }
-                                ui.add_space(6.0);
-                                ui.label(RichText::new(&v.title).size(19.0).color(Color32::WHITE));
-                                let state = match v.frozen_at_ms {
-                                    None => RichText::new("Playing").color(ACCENT),
-                                    Some(t) => RichText::new(format!("Paused {}", ago(t))).color(DIM),
-                                };
-                                ui.label(state.size(16.0));
-                            });
-                        }
-                    });
-                });
-                ui.add_space(18.0);
+    /// The background art for whatever is selected.
+    fn wanted_hero(&mut self) -> Option<Pic> {
+        let game = match self.focus {
+            Focus::Library(i) => self.games.get(i).cloned(),
+            Focus::Resume(i) => {
+                let v = self.views.get(i)?.clone();
+                match self.game_of_view(&v).cloned() {
+                    Some(g) => Some(g),
+                    None => {
+                        let full = shots::full_path(v.id);
+                        return full.exists().then(|| self.art.get(Some(&full))).flatten();
+                    }
+                }
             }
-            ui.label(RichText::new("Library").size(22.0).color(Color32::WHITE));
-            ui.add_space(6.0);
-            if self.games.is_empty() {
-                ui.label(
-                    RichText::new("No games found. Install games with Steam, Epic or GOG, or add them in Settings.")
-                        .size(18.0)
-                        .color(DIM),
+            Focus::Header(_) => return self.hero.clone(),
+        }?;
+        if game.hero.is_some() {
+            return self.art.get(game.hero.as_deref());
+        }
+        self.art.blurred(game.cover.as_deref().or(game.banner.as_deref()))
+    }
+
+    fn update_hero(&mut self) {
+        let want = self.wanted_hero();
+        let same = match (&want, &self.hero) {
+            (Some(a), Some(b)) => a.tex.id() == b.tex.id(),
+            (None, _) => true,
+            _ => false,
+        };
+        if !same {
+            self.hero_prev = self.hero.take();
+            self.hero = want;
+            self.hero_since = Instant::now();
+        }
+    }
+
+    fn update_tint(&mut self, dt: f32) {
+        let target = self.hero.as_ref().map_or(ACCENT, |p| p.color);
+        let k = 1.0 - (-dt * 4.0).exp();
+        for (c, t) in self.tint.iter_mut().zip([target.r(), target.g(), target.b()]) {
+            *c += (t as f32 - *c) * k;
+        }
+    }
+
+    fn tint(&self) -> Color32 {
+        Color32::from_rgb(self.tint[0] as u8, self.tint[1] as u8, self.tint[2] as u8)
+    }
+
+    // ---- Painting: shared pieces ----
+
+    /// Deep background with slowly drifting lights in the selected game's colour.
+    fn ambience(&self, p: &Painter, r: Rect, strength: f32) {
+        p.rect_filled(r, 0.0, BG);
+        let t = self.t();
+        let tint = self.tint();
+        let lights = [(0.18, 0.85, 0.55, 0.07, 0.0), (0.82, 0.70, 0.45, 0.05, 2.1), (0.55, 0.20, 0.40, 0.04, 4.2)];
+        for (x, y, size, speed, phase) in lights {
+            let c = pos2(
+                r.left() + r.width() * (x + 0.08 * (t * speed + phase).sin()),
+                r.top() + r.height() * (y + 0.06 * (t * speed * 1.3 + phase).cos()),
+            );
+            let rad = vec2(r.width() * size, r.height() * size * 1.1);
+            blob(p, c, rad, with_alpha(tint, 0.20 * strength));
+        }
+    }
+
+    /// The selected game's art across the top, fading into the background, cross-fading when the
+    /// selection changes.
+    fn hero_art(&self, p: &Painter, r: Rect, alpha: f32) {
+        let area = Rect::from_min_size(r.min, vec2(r.width(), r.height() * 0.78));
+        let x = ease_out(self.hero_since.elapsed().as_secs_f32() / 0.5);
+        if let Some(prev) = &self.hero_prev {
+            let a = alpha * (1.0 - x);
+            image_fading(p, &prev.tex, area, [a, a * 0.85, 0.0]);
+        }
+        if let Some(cur) = &self.hero {
+            let a = alpha * x * cur.fade();
+            image_fading(p, &cur.tex, area, [a, a * 0.85, 0.0]);
+        }
+        // Keep text readable: darker on the left and at the top.
+        gradient(
+            p,
+            Rect::from_min_size(r.min, vec2(r.width() * 0.62, r.height())),
+            with_alpha(BG, 0.82),
+            Color32::TRANSPARENT,
+            true,
+        );
+        gradient(
+            p,
+            Rect::from_min_size(r.min, vec2(r.width(), r.height() * 0.16)),
+            with_alpha(BG, 0.7),
+            Color32::TRANSPARENT,
+            false,
+        );
+    }
+
+    fn header(&mut self, ui: &egui::Ui, p: &Painter, r: Rect, s: f32, clicks: &mut Vec<(Rect, Click)>) {
+        let top = r.top() + 44.0 * s;
+        // Monogram + name.
+        let mono = Rect::from_min_size(pos2(r.left() + 96.0 * s, top), vec2(44.0 * s, 44.0 * s));
+        glow(p, mono, 12.0 * s, with_alpha(self.tint(), 0.5), 30.0 * s);
+        p.rect_filled(mono, 12.0 * s, ACCENT);
+        p.text(mono.center(), Align2::CENTER_CENTER, "QS", font(19.0 * s, "bold"), Color32::WHITE);
+        p.text(
+            pos2(mono.right() + 16.0 * s, mono.center().y),
+            Align2::LEFT_CENTER,
+            "QS Launcher",
+            font(24.0 * s, "semibold"),
+            TEXT,
+        );
+
+        // Right side: memory, clock, settings, power.
+        let mut x = r.right() - 96.0 * s;
+        let size = 52.0 * s;
+        for (i, glyph) in [(1usize, I_POWER), (0usize, I_SETTINGS)] {
+            let rect = Rect::from_min_size(pos2(x - size, top - 4.0 * s), vec2(size, size));
+            let focused = self.focus == Focus::Header(i) && self.overlay == Overlay::None;
+            let hover = ui.rect_contains_pointer(rect);
+            let k = ui.ctx().animate_bool_with_time(Id::unique(("hdr", i)), focused, 0.15);
+            if k > 0.0 {
+                glow(p, rect, size / 2.0, with_alpha(self.tint(), 0.55 * k), 36.0 * s);
+            }
+            let fill = Color32::from_white_alpha(if hover { 34 } else { 18 }).lerp_to_gamma(Color32::WHITE, k);
+            p.circle_filled(rect.center(), size / 2.0, fill);
+            p.text(rect.center(), Align2::CENTER_CENTER, glyph, font(21.0 * s, "icons"), TEXT.lerp_to_gamma(BG, k));
+            clicks.push((rect, Click::Focus(Focus::Header(i))));
+            x -= size + 14.0 * s;
+        }
+        x -= 18.0 * s;
+        let clock_rect = p.text(pos2(x, top + 22.0 * s), Align2::RIGHT_CENTER, clock(), font(34.0 * s, "light"), TEXT);
+        x = clock_rect.left() - 26.0 * s;
+        if self.memory.total_phys > 0 {
+            let free = self.memory.avail_phys as f64 / self.memory.total_phys as f64;
+            let txt = format!("{} free", human_bytes(self.memory.avail_phys));
+            let galley = p.layout_no_wrap(txt, font(16.0 * s, "ui"), DIM);
+            let pill = Rect::from_min_size(
+                pos2(x - galley.size().x - 52.0 * s, top + 22.0 * s - 15.0 * s),
+                vec2(galley.size().x + 52.0 * s, 30.0 * s),
+            );
+            p.rect_filled(pill, 15.0 * s, Color32::from_white_alpha(14));
+            // A small bar showing how full RAM is.
+            let bar = Rect::from_min_size(pill.min + vec2(14.0 * s, 12.0 * s), vec2(22.0 * s, 6.0 * s));
+            p.rect_filled(bar, 3.0 * s, Color32::from_white_alpha(30));
+            let used = 1.0 - free as f32;
+            let color = if used > 0.85 {
+                RED
+            } else if used > 0.7 {
+                WARN
+            } else {
+                PAD_A
+            };
+            p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * used, bar.height())), 3.0 * s, color);
+            p.galley(pos2(bar.right() + 8.0 * s, pill.center().y - galley.size().y / 2.0), galley, DIM);
+        }
+    }
+
+    /// Button hints along the bottom, console style.
+    fn hints(&self, p: &Painter, r: Rect, s: f32, hints: &[(Button, &str)], alpha: f32) {
+        let mut x = r.left() + 96.0 * s;
+        let y = r.bottom() - 52.0 * s;
+        for (b, label) in hints {
+            let (c, l) = match b {
+                Button::A => (PAD_A, "A"),
+                Button::B => (PAD_B, "B"),
+                Button::X => (PAD_X, "X"),
+                Button::Y => (PAD_Y, "Y"),
+                _ => (DIM, "="),
+            };
+            let center = pos2(x + 15.0 * s, y);
+            p.circle_filled(center, 15.0 * s, with_alpha(c, alpha));
+            p.text(center, Align2::CENTER_CENTER, l, font(15.0 * s, "bold"), with_alpha(Color32::BLACK, alpha * 0.85));
+            let tr = p.text(
+                pos2(center.x + 24.0 * s, y),
+                Align2::LEFT_CENTER,
+                *label,
+                font(18.0 * s, "ui"),
+                with_alpha(TEXT, alpha * 0.9),
+            );
+            x = tr.right() + 34.0 * s;
+        }
+    }
+
+    /// The last message, as a pill at the bottom that fades in and out.
+    fn toast(&self, p: &Painter, r: Rect, s: f32) {
+        let Some((msg, age)) = self.shell.status() else { return };
+        let a = (age / 0.2).min(1.0) * ((5.0 - age) / 0.4).clamp(0.0, 1.0);
+        let galley = p.layout_no_wrap(msg, font(19.0 * s, "ui"), TEXT);
+        let size = galley.size() + vec2(48.0 * s, 24.0 * s);
+        let rect = Rect::from_center_size(pos2(r.center().x, r.bottom() - 120.0 * s + (1.0 - a) * 16.0 * s), size);
+        glow(p, rect, size.y / 2.0, with_alpha(Color32::BLACK, 0.6 * a), 30.0 * s);
+        p.rect_filled(rect, size.y / 2.0, with_alpha(Color32::from_rgb(32, 37, 52), a));
+        p.rect_stroke(rect, size.y / 2.0, Stroke::new(1.0, with_alpha(WARN, 0.6 * a)), StrokeKind::Inside);
+        p.galley(rect.center() - galley.size() / 2.0, galley, with_alpha(TEXT, a));
+    }
+
+    // ---- Painting: Home ----
+
+    #[allow(clippy::too_many_arguments)]
+    fn tile(
+        &mut self,
+        ui: &egui::Ui,
+        p: &Painter,
+        key: Focus,
+        rect: Rect,
+        pic: Option<Pic>,
+        title: &str,
+        appear: f32,
+        clicks: &mut Vec<(Rect, Click)>,
+    ) -> Rect {
+        let s = rect.height() / 280.0;
+        let focused = self.focus == key && self.overlay == Overlay::None;
+        let k = ui.ctx().animate_bool_with_time(Id::unique(("tile", format!("{key:?}"))), focused, 0.18);
+        let k = ease_out(k);
+        let rect = rect.translate(vec2(0.0, (1.0 - appear) * 40.0 * s));
+        let r = Rect::from_center_size(rect.center(), rect.size() * (1.0 + 0.07 * k));
+        let radius = 14.0 * s.max(0.7);
+        let color = pic.as_ref().map_or_else(|| title_color(title), |p| p.color);
+        if k > 0.0 {
+            glow(p, r, radius, with_alpha(color, 0.65 * k * appear), 70.0 * s.max(0.7));
+        }
+        // Shadow under every tile.
+        glow(p, r.translate(vec2(0.0, 6.0)), radius, with_alpha(Color32::BLACK, 0.45 * appear), 24.0);
+        match &pic {
+            Some(pic) => {
+                p.rect_filled(r, radius, with_alpha(CARD, appear));
+                image(p, &pic.tex, r, radius, with_alpha(Color32::WHITE, appear * pic.fade()));
+            }
+            None => {
+                let top = with_alpha(color, appear);
+                let bottom = with_alpha(color.lerp_to_gamma(BG, 0.7), appear);
+                p.rect_filled(r, radius, bottom);
+                gradient(p, r.shrink(radius * 0.3), top.gamma_multiply(0.6), Color32::TRANSPARENT, false);
+                let galley = p.layout(title.to_string(), font(24.0 * s.max(0.8), "bold"), TEXT, r.width() - 28.0);
+                p.galley(r.center() - galley.size() / 2.0, galley, with_alpha(TEXT, appear));
+            }
+        }
+        // Unselected tiles sit back a little.
+        if k < 1.0 {
+            p.rect_filled(r, radius, with_alpha(Color32::BLACK, 0.28 * (1.0 - k) * appear));
+        }
+        if k > 0.0 {
+            // A light sweep across the tile right after it is selected.
+            let sweep = self.focus_since.elapsed().as_secs_f32() / 0.7;
+            if focused && sweep < 1.0 {
+                let x = r.left() - r.width() * 0.5 + (r.width() * 2.0) * ease_out(sweep);
+                let band =
+                    Rect::from_min_max(pos2(x - r.width() * 0.25, r.top()), pos2(x + r.width() * 0.25, r.bottom()));
+                let clip = p.with_clip_rect(r.shrink(1.0));
+                gradient(
+                    &clip,
+                    Rect::from_min_max(band.min, pos2(band.center().x, band.bottom())),
+                    Color32::TRANSPARENT,
+                    Color32::from_white_alpha(40),
+                    true,
+                );
+                gradient(
+                    &clip,
+                    Rect::from_min_max(pos2(band.center().x, band.top()), band.max),
+                    Color32::from_white_alpha(40),
+                    Color32::TRANSPARENT,
+                    true,
                 );
             }
-            let width = ui.available_width();
-            self.cols = (((width + GAP) / (COVER_TILE.x + GAP)).floor() as usize).max(1);
-            let games = self.games.clone();
-            for (row, chunk) in games.chunks(self.cols).enumerate() {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = GAP;
-                    for (j, g) in chunk.iter().enumerate() {
-                        let i = row * self.cols + j;
-                        let tex = self.picture(g.cover.as_deref());
-                        let focused = self.zone == Zone::Library && self.sel_lib == i;
-                        let resp = self.tile(ui, COVER_TILE, tex, &g.title, focused).on_hover_text(&g.title);
-                        if resp.clicked() {
-                            clicked = Some((Zone::Library, i));
-                        }
-                    }
-                });
-                ui.add_space(GAP);
-            }
-        });
-        if let Some((zone, i)) = clicked {
-            self.zone = zone;
-            match zone {
-                Zone::Resume => self.sel_resume = i,
-                Zone::Library => self.sel_lib = i,
-            }
-            self.home_button(Button::A);
+            p.rect_stroke(r, radius, Stroke::new(3.0 * s.max(0.8), with_alpha(Color32::WHITE, k)), StrokeKind::Outside);
         }
-        // The focused game's name, under the grid.
-        let name = match self.zone {
-            Zone::Library => self.games.get(self.sel_lib).map(|g| format!("{}  ·  {}", g.title, g.source.label())),
-            Zone::Resume => None,
+        self.tile_rects.insert(key, r);
+        clicks.push((r, Click::Focus(key)));
+        r
+    }
+
+    /// Where a row should scroll so the selected tile stays in view.
+    fn row_offset(ui: &egui::Ui, id: &str, sel: usize, tile_w: f32, gap: f32, view_w: f32, count: usize) -> f32 {
+        let total = count as f32 * (tile_w + gap) - gap;
+        let max = (total - view_w).max(0.0);
+        let target = (sel as f32 * (tile_w + gap) - view_w * 0.25).clamp(0.0, max);
+        ui.ctx().animate_value_with_time(Id::unique(("row", id)), target, 0.25)
+    }
+
+    fn home(&mut self, ui: &egui::Ui, p: &Painter, r: Rect, s: f32, clicks: &mut Vec<(Rect, Click)>) {
+        let appear_t = self.mode_since.elapsed().as_secs_f32();
+        let overlay_k = ui.ctx().animate_bool_with_time(Id::unique("overlay"), self.overlay != Overlay::None, 0.2);
+        self.ambience(p, r, 1.0);
+        self.hero_art(p, r, 1.0 - 0.3 * overlay_k);
+        self.header(ui, p, r, s, clicks);
+
+        let left = r.left() + 96.0 * s;
+        let view_w = r.width() - 2.0 * 96.0 * s;
+        let has_resume = !self.views.is_empty();
+        let (rw, rh, cw, ch, gap) = (360.0 * s, 203.0 * s, 180.0 * s, 270.0 * s, 22.0 * s);
+        let resume_label_y = 530.0 * s;
+        let lib_label_y = if has_resume { 820.0 * s } else { resume_label_y };
+        let lib_bottom = lib_label_y + 36.0 * s + ch;
+        let shift_target =
+            if matches!(self.focus, Focus::Library(_)) { (lib_bottom - 1000.0 * s).max(0.0) } else { 0.0 };
+        let shift = ui.ctx().animate_value_with_time(Id::unique("shift"), shift_target, 0.3);
+        let y0 = r.top() - shift;
+
+        // The selected game: logo or name, and what state it's in.
+        self.info(p, pos2(left, y0 + 220.0 * s), s);
+
+        let row_label = |p: &Painter, y: f32, text: &str, a: f32| {
+            p.text(pos2(left, y0 + y), Align2::LEFT_TOP, text, font(21.0 * s, "semibold"), with_alpha(TEXT, a));
         };
-        ui.horizontal(|ui| {
-            Self::footer(ui, "A  Play     X  Close game     Y  Settings     Guide (in a game)  Quick menu");
-            if let Some(n) = name {
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(n).size(18.0).color(Color32::WHITE));
-                });
-            }
-        });
-    }
 
-    /// A vertical menu (panel and settings); returns the clicked index.
-    fn menu(&mut self, ui: &mut egui::Ui, items: &[Item]) -> Option<usize> {
-        let mut clicked = None;
-        self.sel_menu = self.sel_menu.min(items.len().saturating_sub(1));
-        for (i, item) in items.iter().enumerate() {
-            let focused = i == self.sel_menu;
-            let text = self.label(item);
-            let color = if matches!(item, Item::Close(_) | Item::PowerOff) && self.armed.is_some() && focused {
-                RED
-            } else {
-                Color32::WHITE
+        if has_resume {
+            row_label(p, resume_label_y, "Quick Resume", 1.0);
+            let sel = match self.focus {
+                Focus::Resume(i) => i,
+                _ => self.last_resume,
             };
-            let w = ui.available_width();
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 54.0), Sense::click());
-            let p = ui.painter();
-            if focused {
-                p.rect_filled(rect, 8.0, ACCENT);
-            } else if resp.hovered() {
-                p.rect_filled(rect, 8.0, TILE_BG);
+            let off = Self::row_offset(ui, "resume", sel, rw, gap, view_w, self.views.len());
+            let clip = p.with_clip_rect(Rect::from_min_max(pos2(r.left(), r.top()), pos2(r.right(), r.bottom())));
+            for (i, v) in self.views.clone().iter().enumerate() {
+                let x = left + i as f32 * (rw + gap) - off;
+                if x > r.right() || x + rw < r.left() {
+                    continue;
+                }
+                let appear = ease_out((appear_t - 0.05 - i as f32 * 0.04) / 0.35);
+                let rect = Rect::from_min_size(pos2(x, y0 + resume_label_y + 36.0 * s), vec2(rw, rh));
+                let pic = self.session_pic(v);
+                let tr = self.tile(ui, &clip, Focus::Resume(i), rect, pic, &v.title, appear, clicks);
+                // Title and state over the bottom of the card.
+                let shade = Rect::from_min_max(pos2(tr.left(), tr.bottom() - tr.height() * 0.45), tr.max);
+                gradient(&clip, shade, Color32::TRANSPARENT, with_alpha(Color32::BLACK, 0.75 * appear), false);
+                clip.text(
+                    pos2(tr.left() + 16.0 * s, tr.bottom() - 40.0 * s),
+                    Align2::LEFT_BOTTOM,
+                    &v.title,
+                    font(19.0 * s, "semibold"),
+                    with_alpha(TEXT, appear),
+                );
+                let (label, color) = match v.frozen_at_ms {
+                    None => ("PLAYING".to_string(), PAD_A),
+                    Some(t) => (format!("PAUSED  {}", ago(t).to_uppercase()), WARN),
+                };
+                let dot = pos2(tr.left() + 22.0 * s, tr.bottom() - 22.0 * s);
+                let pulse = 0.6 + 0.4 * (self.t() * 3.0).sin().abs();
+                clip.circle_filled(dot, 4.5 * s, with_alpha(color, appear * pulse));
+                clip.text(
+                    dot + vec2(12.0 * s, 0.0),
+                    Align2::LEFT_CENTER,
+                    label,
+                    font(13.0 * s, "semibold"),
+                    with_alpha(color, appear),
+                );
             }
-            p.text(
-                rect.left_center() + Vec2::new(18.0, 0.0),
-                Align2::LEFT_CENTER,
-                text,
-                FontId::proportional(21.0),
-                color,
-            );
-            if resp.clicked() {
-                self.sel_menu = i;
-                clicked = Some(i);
-            }
-            ui.add_space(4.0);
         }
-        clicked
+
+        row_label(p, lib_label_y, "Library", 1.0);
+        if self.games.is_empty() {
+            p.text(
+                pos2(left, y0 + lib_label_y + 44.0 * s),
+                Align2::LEFT_TOP,
+                "No games found. Install games with Steam, Epic or GOG, or add them in Settings.",
+                font(19.0 * s, "ui"),
+                DIM,
+            );
+        }
+        let sel = match self.focus {
+            Focus::Library(i) => i,
+            _ => self.last_library,
+        };
+        let off = Self::row_offset(ui, "library", sel, cw, gap, view_w, self.games.len());
+        let base = if has_resume { 0.12 } else { 0.05 };
+        for (i, g) in self.games.clone().iter().enumerate() {
+            let x = left + i as f32 * (cw + gap) - off;
+            if x > r.right() || x + cw < r.left() {
+                continue;
+            }
+            let appear = ease_out((appear_t - base - i as f32 * 0.035) / 0.35);
+            let rect = Rect::from_min_size(pos2(x, y0 + lib_label_y + 36.0 * s), vec2(cw, ch));
+            let pic = self.art.get(g.cover.as_deref());
+            self.tile(ui, p, Focus::Library(i), rect, pic, &g.title, appear, clicks);
+        }
+
+        // Bottom: hints.
+        gradient(
+            p,
+            Rect::from_min_max(pos2(r.left(), r.bottom() - 130.0 * s), r.max),
+            Color32::TRANSPARENT,
+            with_alpha(BG, 0.9),
+            false,
+        );
+        let hints: Vec<(Button, &str)> = match self.focus {
+            Focus::Header(_) => vec![(Button::A, "Open"), (Button::B, "Power")],
+            Focus::Resume(_) => {
+                vec![(Button::A, "Resume"), (Button::X, "Close game"), (Button::Y, "Settings"), (Button::B, "Power")]
+            }
+            Focus::Library(i) => {
+                let running = self.games.get(i).and_then(|g| self.shell_session_cached(g)).is_some();
+                if running {
+                    vec![
+                        (Button::A, "Resume"),
+                        (Button::X, "Close game"),
+                        (Button::Y, "Settings"),
+                        (Button::B, "Power"),
+                    ]
+                } else {
+                    vec![(Button::A, "Play"), (Button::Y, "Settings"), (Button::B, "Power")]
+                }
+            }
+        };
+        self.hints(p, r, s, &hints, 1.0 - overlay_k);
+
+        if overlay_k > 0.0 {
+            p.rect_filled(r, 0.0, with_alpha(Color32::BLACK, 0.55 * overlay_k));
+        }
     }
 
-    fn panel(&mut self, ui: &mut egui::Ui, id: u64) {
-        self.header(ui, "");
-        self.status_line(ui);
-        ui.add_space(12.0);
-        if let Some(v) = self.views.iter().find(|v| v.id == id).cloned() {
-            let w = ui.available_width();
-            let tex = self.session_tex(&v);
-            self.tile(ui, Vec2::new(w, w * 9.0 / 16.0), tex, &v.title, false);
-            ui.add_space(8.0);
-            ui.label(RichText::new(&v.title).size(24.0).strong().color(Color32::WHITE));
-            ui.label(RichText::new("Paused").size(17.0).color(DIM));
-            ui.add_space(14.0);
+    /// The session (by library id) without touching the core lock.
+    fn shell_session_cached(&self, g: &Game) -> Option<u64> {
+        self.views.iter().find(|v| v.game.as_deref() == Some(g.id.as_str())).map(|v| v.id)
+    }
+
+    /// Logo (or name) and state of the selected game, over the hero art.
+    fn info(&mut self, p: &Painter, at: Pos2, s: f32) {
+        let (game, view) = match self.focus {
+            Focus::Library(i) => {
+                let g = self.games.get(i).cloned();
+                let v = g
+                    .as_ref()
+                    .and_then(|g| self.views.iter().find(|v| v.game.as_deref() == Some(g.id.as_str())).cloned());
+                (g, v)
+            }
+            Focus::Resume(i) => {
+                let v = self.views.get(i).cloned();
+                (v.as_ref().and_then(|v| self.game_of_view(v).cloned()), v)
+            }
+            Focus::Header(_) => return,
+        };
+        let title = game.as_ref().map(|g| g.title.clone()).or_else(|| view.as_ref().map(|v| v.title.clone()));
+        let Some(title) = title else { return };
+        let k = ease_out(self.focus_since.elapsed().as_secs_f32() / 0.35);
+        let at = at + vec2((1.0 - k) * -24.0 * s, 0.0);
+        let logo = game.as_ref().and_then(|g| self.art.get(g.logo.as_deref()));
+        let mut y = at.y;
+        match logo {
+            Some(logo) => {
+                let size = tex_size(&logo.tex);
+                let scale = (520.0 * s / size.x).min(170.0 * s / size.y);
+                let rect = Rect::from_min_size(pos2(at.x, at.y + 170.0 * s - size.y * scale), size * scale);
+                p.image(
+                    logo.tex.id(),
+                    rect,
+                    Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+                    with_alpha(Color32::WHITE, k * logo.fade()),
+                );
+                y += 186.0 * s;
+            }
+            None => {
+                let galley = p.layout(title.clone(), font(62.0 * s, "bold"), TEXT, 900.0 * s);
+                let h = galley.size().y;
+                p.galley(pos2(at.x, at.y + 170.0 * s - h), galley, with_alpha(TEXT, k));
+                y += 186.0 * s;
+            }
+        }
+        let mut chips: Vec<(String, Color32)> = Vec::new();
+        if let Some(g) = &game {
+            chips.push((g.source.label().to_string(), DIM));
+        }
+        match &view {
+            Some(v) => match v.frozen_at_ms {
+                None => chips.push(("Playing".into(), PAD_A)),
+                Some(t) => {
+                    chips.push((format!("Paused {}", ago(t)), WARN));
+                    if v.evicted && v.bytes_evicted > 0 {
+                        chips.push((format!("{} on disk", human_bytes(v.bytes_evicted)), DIM));
+                    }
+                }
+            },
+            None => chips.push(("Ready to play".into(), DIM)),
+        }
+        let mut x = at.x;
+        for (text, color) in chips {
+            let galley = p.layout_no_wrap(text, font(16.0 * s, "semibold"), color);
+            let rect = Rect::from_min_size(pos2(x, y), galley.size() + vec2(24.0 * s, 12.0 * s));
+            p.rect_filled(rect, rect.height() / 2.0, with_alpha(Color32::from_white_alpha(20), k));
+            p.galley(rect.min + vec2(12.0 * s, 6.0 * s), galley, with_alpha(color, k));
+            x = rect.right() + 10.0 * s;
+        }
+    }
+
+    // ---- Painting: menus ----
+
+    /// A vertical list of items with icons; returns the rows for clicking.
+    #[allow(clippy::too_many_arguments)]
+    fn menu(
+        &self,
+        p: &Painter,
+        top_left: Pos2,
+        width: f32,
+        s: f32,
+        items: &[Item],
+        alpha: f32,
+        clicks: &mut Vec<(Rect, Click)>,
+    ) -> f32 {
+        let mut y = top_left.y;
+        for (i, item) in items.iter().enumerate() {
+            let (glyph, text, sub) = self.item_label(item);
+            let h = if sub.is_some() { 70.0 } else { 58.0 } * s;
+            let row = Rect::from_min_size(pos2(top_left.x, y), vec2(width, h));
+            let selected = i == self.sel;
+            let danger = self.is_armed(item);
+            if selected {
+                let c = if danger { RED } else { ACCENT };
+                glow(p, row, 14.0 * s, with_alpha(c, 0.45 * alpha), 34.0 * s);
+                p.rect_filled(row, 14.0 * s, with_alpha(c, alpha));
+            }
+            let fg = if selected { Color32::WHITE } else { TEXT };
+            p.text(
+                pos2(row.left() + 26.0 * s, row.center().y),
+                Align2::CENTER_CENTER,
+                glyph,
+                font(20.0 * s, "icons"),
+                with_alpha(fg, alpha),
+            );
+            match &sub {
+                Some(sub) => {
+                    p.text(
+                        pos2(row.left() + 54.0 * s, row.center().y - 11.0 * s),
+                        Align2::LEFT_CENTER,
+                        &text,
+                        font(19.0 * s, "semibold"),
+                        with_alpha(fg, alpha),
+                    );
+                    let sc = if selected { Color32::from_white_alpha(200) } else { DIM };
+                    p.text(
+                        pos2(row.left() + 54.0 * s, row.center().y + 13.0 * s),
+                        Align2::LEFT_CENTER,
+                        sub,
+                        font(15.0 * s, "ui"),
+                        with_alpha(sc, alpha),
+                    );
+                }
+                None => {
+                    p.text(
+                        pos2(row.left() + 54.0 * s, row.center().y),
+                        Align2::LEFT_CENTER,
+                        &text,
+                        font(19.0 * s, "semibold"),
+                        with_alpha(fg, alpha),
+                    );
+                }
+            }
+            clicks.push((row, Click::Menu(i)));
+            y += h + 6.0 * s;
+        }
+        y
+    }
+
+    fn overlay_card(&self, ui: &egui::Ui, p: &Painter, r: Rect, s: f32, clicks: &mut Vec<(Rect, Click)>) {
+        if self.overlay == Overlay::None {
+            return;
+        }
+        let k = ease_out(self.overlay_since.elapsed().as_secs_f32() / 0.22);
+        let _ = ui;
+        clicks.push((r, Click::Dismiss));
+        let items = self.overlay_items();
+        let (title, width, anchor) = match self.overlay {
+            Overlay::Power => ("Power", 440.0 * s, pos2(r.right() - 96.0 * s - 440.0 * s, r.top() + 112.0 * s)),
+            _ => ("Settings", 640.0 * s, pos2(r.center().x - 320.0 * s, r.top() + 200.0 * s)),
+        };
+        let rows_h: f32 =
+            items.iter().map(|i| if self.item_label(i).2.is_some() { 76.0 } else { 64.0 }).sum::<f32>() * s;
+        let card = Rect::from_min_size(anchor + vec2(0.0, (1.0 - k) * -14.0 * s), vec2(width, rows_h + 96.0 * s));
+        glow(p, card, 22.0 * s, with_alpha(Color32::BLACK, 0.7 * k), 60.0 * s);
+        glow(p, card, 22.0 * s, with_alpha(self.tint(), 0.25 * k), 80.0 * s);
+        p.rect_filled(card, 22.0 * s, with_alpha(GLASS, k));
+        p.rect_stroke(
+            card,
+            22.0 * s,
+            Stroke::new(1.0, Color32::from_white_alpha((22.0 * k) as u8)),
+            StrokeKind::Inside,
+        );
+        p.text(
+            card.min + vec2(28.0 * s, 26.0 * s),
+            Align2::LEFT_TOP,
+            title,
+            font(26.0 * s, "bold"),
+            with_alpha(TEXT, k),
+        );
+        // The card itself shouldn't dismiss: register it after the full-screen dismiss area.
+        clicks.push((card, Click::Backdrop));
+        self.menu(p, card.min + vec2(16.0 * s, 76.0 * s), width - 32.0 * s, s, &items, k, clicks);
+        self.hints(p, r, s, &[(Button::A, "Select"), (Button::B, "Back")], k);
+    }
+
+    // ---- Painting: panel and resume ----
+
+    #[allow(clippy::too_many_arguments)]
+    fn panel(&mut self, ui: &egui::Ui, p: &Painter, r: Rect, s: f32, id: u64, k: f32, clicks: &mut Vec<(Rect, Click)>) {
+        let panel_w = (r.width() * 0.30).max(480.0 * s);
+        let blur = self.art.blurred(Some(&shots::full_path(id)));
+        p.rect_filled(r, 0.0, BG);
+        if let Some(b) = &blur {
+            image(p, &b.tex, r, 0.0, with_alpha(Color32::WHITE, 0.85 * b.fade()));
+            p.rect_filled(r, 0.0, with_alpha(BG, 0.35));
+        }
+        let fr = {
+            let scale = 1.0 - 0.10 * k;
+            let size = r.size() * scale;
+            let center = r.center() - vec2(panel_w * 0.5 * k, 0.0);
+            Rect::from_center_size(center, size)
+        };
+        let radius = 22.0 * k;
+        glow(p, fr, radius, with_alpha(Color32::BLACK, 0.75 * k), 70.0);
+        match self.frame_of(id) {
+            Some(tex) => image(p, &tex, fr, radius, Color32::WHITE),
+            None => {
+                let v = self.views.iter().find(|v| v.id == id).cloned();
+                match v.and_then(|v| self.session_pic(&v)) {
+                    Some(pic) => image(p, &pic.tex, fr, radius, Color32::WHITE),
+                    None => {
+                        p.rect_filled(fr, radius, CARD);
+                    }
+                }
+            }
+        }
+        p.rect_filled(fr, radius, with_alpha(Color32::BLACK, 0.22 * k));
+        clicks.push((fr, Click::Backdrop));
+
+        // The panel slides in from the right.
+        let x = r.right() - panel_w * k;
+        let pr = Rect::from_min_size(pos2(x, r.top()), vec2(panel_w, r.height()));
+        glow(p, pr, 0.0, with_alpha(Color32::BLACK, 0.6 * k), 50.0);
+        p.rect_filled(pr, 0.0, GLASS);
+        gradient(p, pr, with_alpha(self.tint(), 0.10), Color32::TRANSPARENT, false);
+        p.line_segment([pr.left_top(), pr.left_bottom()], Stroke::new(1.5, with_alpha(self.tint(), 0.7)));
+        clicks.push((pr, Click::Dismiss));
+
+        let pad = 34.0 * s;
+        let mut y = pr.top() + 44.0 * s;
+        // Clock and memory at the top of the panel.
+        p.text(pos2(pr.right() - pad, y + 16.0 * s), Align2::RIGHT_CENTER, clock(), font(30.0 * s, "light"), TEXT);
+        if self.memory.total_phys > 0 {
+            p.text(
+                pos2(pr.left() + pad, y + 16.0 * s),
+                Align2::LEFT_CENTER,
+                format!("{} free", human_bytes(self.memory.avail_phys)),
+                font(16.0 * s, "ui"),
+                DIM,
+            );
+        }
+        y += 72.0 * s;
+        let pulse = 0.55 + 0.45 * (self.t() * 2.5).sin().abs();
+        p.circle_filled(pos2(pr.left() + pad + 5.0 * s, y + 9.0 * s), 5.0 * s, with_alpha(WARN, pulse));
+        p.text(
+            pos2(pr.left() + pad + 18.0 * s, y + 9.0 * s),
+            Align2::LEFT_CENTER,
+            "PAUSED",
+            font(14.0 * s, "bold"),
+            WARN,
+        );
+        y += 30.0 * s;
+        let game = self.views.iter().find(|v| v.id == id).and_then(|v| self.game_of_view(v)).cloned();
+        let logo = game.as_ref().and_then(|g| self.art.get(g.logo.as_deref()));
+        match logo {
+            Some(logo) => {
+                let size = tex_size(&logo.tex);
+                let scale = ((panel_w - 2.0 * pad) / size.x).min(110.0 * s / size.y);
+                let rect = Rect::from_min_size(pos2(pr.left() + pad, y), size * scale);
+                p.image(
+                    logo.tex.id(),
+                    rect,
+                    Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+                    with_alpha(Color32::WHITE, logo.fade()),
+                );
+                y = rect.bottom() + 26.0 * s;
+            }
+            None => {
+                let galley = p.layout(self.title_of(id), font(34.0 * s, "bold"), TEXT, panel_w - 2.0 * pad);
+                let h = galley.size().y;
+                p.galley(pos2(pr.left() + pad, y), galley, TEXT);
+                y += h + 26.0 * s;
+            }
         }
         let items = self.panel_items(id);
-        if let Some(i) = self.menu(ui, &items) {
-            self.activate(items[i].clone());
-        }
-        ui.with_layout(egui::Layout::bottom_up(Align::Min), |ui| {
-            Self::footer(ui, "A  Select     B  Back to game");
-        });
+        self.menu(p, pos2(pr.left() + pad - 12.0 * s, y), panel_w - 2.0 * pad + 24.0 * s, s, &items, 1.0, clicks);
+        let hint_area = Rect::from_min_max(pos2(pr.left() - 62.0 * s, r.top()), r.max);
+        self.hints(p, hint_area, s, &[(Button::A, "Select"), (Button::B, "Back to game")], k);
+        let _ = ui;
     }
 
-    fn settings(&mut self, ui: &mut egui::Ui) {
-        self.header(ui, "Settings");
-        self.status_line(ui);
-        ui.add_space(16.0);
-        let items = self.settings_items();
-        ui.allocate_ui(Vec2::new(ui.available_width().min(720.0), ui.available_height() - 50.0), |ui| {
-            if let Some(i) = self.menu(ui, &items) {
-                self.activate(items[i].clone());
+    /// Zooming from a tile into the game's last frame, held until the game is back.
+    fn resuming(&mut self, p: &Painter, r: Rect, s: f32, id: u64) {
+        let t = self.mode_since.elapsed().as_secs_f32();
+        let z = ease_in_out(t / ZOOM_T);
+        let from = self.zoom_from.unwrap_or_else(|| Rect::from_center_size(r.center(), r.size() * 0.55));
+        let fr = lerp_rect(from, r, z);
+        self.ambience(p, r, 1.0 - z);
+        self.hero_art(p, r, 1.0 - z);
+        p.rect_filled(r, 0.0, with_alpha(BG, z));
+        let radius = 14.0 * s * (1.0 - z);
+        glow(p, fr, radius, with_alpha(self.tint(), 0.6 * (1.0 - z)), 90.0 * s);
+        let tex = self.frame_of(id).or_else(|| {
+            let v = self.views.iter().find(|v| v.id == id).cloned()?;
+            self.session_pic(&v).map(|p| p.tex)
+        });
+        match tex {
+            Some(tex) => image(p, &tex, fr, radius, Color32::WHITE),
+            None => {
+                p.rect_filled(fr, radius, CARD);
             }
-        });
-        ui.with_layout(egui::Layout::bottom_up(Align::Min), |ui| {
-            Self::footer(ui, "A  Select     B  Back");
-        });
+        }
+        // Still waking up after the zoom: say so, quietly.
+        let wait = (t - ZOOM_T - 0.4).max(0.0);
+        if wait > 0.0 && !self.shell.resume_done() {
+            let a = (wait / 0.3).min(1.0);
+            let pill =
+                Rect::from_min_size(pos2(r.right() - 330.0 * s, r.bottom() - 96.0 * s), vec2(270.0 * s, 52.0 * s));
+            p.rect_filled(pill, 26.0 * s, with_alpha(GLASS, a));
+            spinner(p, pos2(pill.left() + 30.0 * s, pill.center().y), 11.0 * s, self.t(), with_alpha(ACCENT, a));
+            p.text(
+                pos2(pill.left() + 54.0 * s, pill.center().y),
+                Align2::LEFT_CENTER,
+                format!("Resuming {}", self.title_of(id)),
+                font(17.0 * s, "semibold"),
+                with_alpha(TEXT, a),
+            );
+        }
     }
 
-    fn launching(&self, ui: &mut egui::Ui, title: &str) {
-        let r = ui.max_rect();
-        let p = ui.painter();
+    fn launching(&mut self, p: &Painter, r: Rect, s: f32, game_id: &str, title: &str) {
+        let game = self.games.iter().find(|g| g.id == game_id).cloned();
+        self.ambience(p, r, 1.0);
+        let hero = game.as_ref().and_then(|g| {
+            if g.hero.is_some() { self.art.get(g.hero.as_deref()) } else { self.art.blurred(g.cover.as_deref()) }
+        });
+        if let Some(h) = hero {
+            image(p, &h.tex, r, 0.0, with_alpha(Color32::WHITE, 0.55 * h.fade()));
+        }
+        gradient(p, r, with_alpha(BG, 0.2), with_alpha(BG, 0.95), false);
+        let t = self.mode_since.elapsed().as_secs_f32();
+        let k = ease_out(t / 0.4);
+        let c = r.center() + vec2(0.0, (1.0 - k) * 20.0 * s);
+        let logo = game.as_ref().and_then(|g| self.art.get(g.logo.as_deref()));
+        match logo {
+            Some(logo) => {
+                let size = tex_size(&logo.tex);
+                let scale = (600.0 * s / size.x).min(220.0 * s / size.y);
+                let rect = Rect::from_center_size(c - vec2(0.0, 60.0 * s), size * scale);
+                p.image(
+                    logo.tex.id(),
+                    rect,
+                    Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+                    with_alpha(Color32::WHITE, k * logo.fade()),
+                );
+            }
+            None => {
+                p.text(
+                    c - vec2(0.0, 60.0 * s),
+                    Align2::CENTER_CENTER,
+                    title,
+                    font(54.0 * s, "bold"),
+                    with_alpha(TEXT, k),
+                );
+            }
+        }
+        spinner(p, c + vec2(0.0, 90.0 * s), 20.0 * s, self.t(), with_alpha(self.tint(), k));
         p.text(
-            r.center(),
+            c + vec2(0.0, 140.0 * s),
             Align2::CENTER_CENTER,
-            format!("Starting {title}"),
-            FontId::proportional(40.0),
-            Color32::WHITE,
+            "Starting",
+            font(20.0 * s, "semibold"),
+            with_alpha(TEXT, k),
         );
         p.text(
-            r.center() + Vec2::new(0.0, 56.0),
+            c + vec2(0.0, 170.0 * s),
             Align2::CENTER_CENTER,
-            "QS Launcher steps aside when the game opens.   B  Cancel",
-            FontId::proportional(19.0),
-            DIM,
+            "QS Launcher steps aside when the game opens",
+            font(16.0 * s, "ui"),
+            with_alpha(DIM, k),
         );
+        self.hints(p, r, s, &[(Button::B, "Cancel")], k);
     }
 }
 
 impl eframe::App for App {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.027, 0.035, 0.059, 1.0]
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let dt = ctx.input(|i| i.stable_dt).min(0.1);
         if ctx.input(|i| i.viewport().close_requested()) {
-            // Alt+F4 hides; quit from the tray app or Task Manager.
+            // Alt+F4 steps aside; the launcher keeps running for Guide.
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.shell.to_desktop();
+            self.shell.step_aside();
         }
         self.art.poll(&ctx);
         if let Ok(core) = self.shell.core.try_lock() {
@@ -657,25 +1463,45 @@ impl eframe::App for App {
                 }
             }
         }
+
         let mode = self.shell.mode();
-        // Left Home for another window (Alt+Tab, taskbar): stop covering it.
-        let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
-        if mode == Mode::Home && self.had_focus && !focused {
-            self.shell.not_topmost();
-        }
-        self.had_focus = focused;
-        if mode != self.last_mode {
-            self.sel_menu = 0;
+        if mode != self.mode {
+            let was = std::mem::replace(&mut self.mode, mode.clone());
+            self.mode_since = Instant::now();
+            self.sel = 0;
             self.armed = None;
-            if mode == Mode::Home {
-                self.zone = if self.views.is_empty() { Zone::Library } else { Zone::Resume };
-                self.sel_resume = 0;
-                self.reveal = true;
+            self.finishing = false;
+            match &mode {
+                Mode::Home => {
+                    self.overlay = Overlay::None;
+                    if !matches!(was, Mode::Home) {
+                        let f = if self.views.is_empty() { Focus::Library(0) } else { Focus::Resume(0) };
+                        self.set_focus(f);
+                        self.focus_since = Instant::now();
+                    }
+                }
+                Mode::Panel { id } => {
+                    let id = *id;
+                    self.load_frame(id);
+                }
+                Mode::Resuming { from_panel: true, .. } => {
+                    // Continue from the open panel: run the panel animation backwards.
+                    self.mode_since = Instant::now();
+                }
+                _ => {}
             }
-            self.last_mode = mode.clone();
         }
-        self.sel_resume = self.sel_resume.min(self.views.len().saturating_sub(1));
-        self.sel_lib = self.sel_lib.min(self.games.len().saturating_sub(1));
+        // Left Home for another window (Alt+Tab): nothing to do but notice.
+        self.had_focus = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+
+        let nr = self.views.len();
+        let nl = self.games.len();
+        match self.focus {
+            Focus::Resume(i) if nr == 0 => self.set_focus(Focus::Library(i.min(nl.saturating_sub(1)))),
+            Focus::Resume(i) if i >= nr => self.set_focus(Focus::Resume(nr - 1)),
+            Focus::Library(i) if nl > 0 && i >= nl => self.set_focus(Focus::Library(nl - 1)),
+            _ => {}
+        }
 
         let mut buttons: Vec<Button> = self.input.try_iter().collect();
         buttons.extend(self.keyboard(&ctx));
@@ -683,18 +1509,82 @@ impl eframe::App for App {
             self.on_button(b);
         }
 
-        let margin = if matches!(mode, Mode::Panel { .. }) { 28.0 } else { 48.0 };
-        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(BG).inner_margin(margin)).show(
-            ui,
-            |ui| match &mode {
-                Mode::Panel { id } => self.panel(ui, *id),
-                Mode::Launching { title, .. } => self.launching(ui, title),
-                Mode::Home if self.settings_open => self.settings(ui),
-                Mode::Home | Mode::Away => self.home(ui),
-            },
-        );
-        self.reveal = false;
-        ctx.request_repaint_after(Duration::from_secs(1));
+        self.update_hero();
+        self.update_tint(dt);
+
+        let r = ui.max_rect();
+        let s = (r.height() / 1080.0).min(r.width() / 1920.0).max(0.5);
+        let p = ui.painter().clone();
+        let mut clicks: Vec<(Rect, Click)> = Vec::new();
+        self.tile_rects.clear();
+        match self.mode.clone() {
+            Mode::Home | Mode::Away => {
+                self.home(ui, &p, r, s, &mut clicks);
+                self.overlay_card(ui, &p, r, s, &mut clicks);
+            }
+            Mode::Panel { id } => {
+                let k = ease_out(self.mode_since.elapsed().as_secs_f32() / PANEL_T);
+                self.panel(ui, &p, r, s, id, k, &mut clicks);
+            }
+            Mode::Resuming { id, from_panel: true } => {
+                let k = 1.0 - ease_out(self.mode_since.elapsed().as_secs_f32() / (PANEL_T * 0.8));
+                let mut ignore = Vec::new();
+                self.panel(ui, &p, r, s, id, k, &mut ignore);
+                if k <= 0.0 && self.shell.resume_done() && !self.finishing {
+                    self.finishing = true;
+                    let sh = self.shell.clone();
+                    std::thread::spawn(move || sh.finish_resume());
+                }
+            }
+            Mode::Resuming { id, from_panel: false } => {
+                self.resuming(&p, r, s, id);
+                let t = self.mode_since.elapsed().as_secs_f32();
+                if t >= ZOOM_T && self.shell.resume_done() && !self.finishing {
+                    self.finishing = true;
+                    let sh = self.shell.clone();
+                    std::thread::spawn(move || sh.finish_resume());
+                }
+            }
+            Mode::Launching { game, title } => self.launching(&p, r, s, &game, &title),
+        }
+        self.toast(&p, r, s);
+
+        // Mouse: the last registered area under the pointer wins.
+        let resp = ui.interact(r, Id::unique("canvas"), Sense::click());
+        if resp.clicked()
+            && let Some(pos) = resp.interact_pointer_pos()
+            && let Some((_, click)) = clicks.iter().rev().find(|(rect, _)| rect.contains(pos))
+        {
+            match click {
+                Click::Focus(f) => {
+                    let f = *f;
+                    if self.focus == f || matches!(f, Focus::Header(_)) {
+                        self.set_focus(f);
+                        self.on_button(Button::A);
+                    } else {
+                        self.set_focus(f);
+                    }
+                }
+                Click::Menu(i) => {
+                    self.sel = *i;
+                    self.on_button(Button::A);
+                }
+                Click::Backdrop => {
+                    if let Mode::Panel { id } = self.mode {
+                        self.spawn(move |s| s.back_to_game(id));
+                    }
+                }
+                Click::Dismiss => {
+                    if self.overlay != Overlay::None {
+                        self.overlay = Overlay::None;
+                    }
+                }
+            }
+        }
+
+        if self.mode != Mode::Away {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
     }
 }
 
@@ -708,19 +1598,60 @@ fn register_key(mgr: &Option<GlobalHotKeyManager>, text: &str, id: &AtomicU32) -
     }
 }
 
-fn style(ctx: &egui::Context) {
-    ctx.set_visuals(egui::Visuals::dark());
-    ctx.all_styles_mut(|s| {
-        s.visuals.panel_fill = BG;
-        s.visuals.window_fill = BG;
-        s.visuals.selection.bg_fill = ACCENT;
-        s.spacing.item_spacing = Vec2::new(10.0, 6.0);
-        s.spacing.scroll.bar_width = 6.0;
-    });
+/// Segoe UI Variable for text, Segoe Fluent Icons for icons (both ship with Windows 11; older
+/// Segoe fonts are the fallback). Every family is defined even if a file is missing.
+fn fonts(ctx: &egui::Context) {
+    let mut defs = egui::FontDefinitions::default();
+    let read = |file: &str| std::fs::read(format!(r"C:\Windows\Fonts\{file}")).ok();
+    let mut add = |name: &str, files: &[&str]| -> bool {
+        match files.iter().find_map(|f| read(f)) {
+            Some(bytes) => {
+                defs.font_data.insert(name.into(), Arc::new(egui::FontData::from_owned(bytes)));
+                true
+            }
+            None => false,
+        }
+    };
+    let has_ui = add("ui", &["SegUIVar.ttf", "segoeui.ttf"]);
+    let has_bold = add("bold", &["segoeuib.ttf"]);
+    let has_semi = add("semibold", &["seguisb.ttf"]);
+    let has_light = add("light", &["segoeuil.ttf", "segoeuisl.ttf"]);
+    let has_icons = add("icons", &["SegoeIcons.ttf", "segmdl2.ttf"]);
+    let base = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    let with = |first: Option<&str>| -> Vec<String> {
+        let mut v: Vec<String> = first.map(|f| vec![f.to_string()]).unwrap_or_default();
+        if has_ui {
+            v.push("ui".into());
+        }
+        v.extend(base.iter().cloned());
+        v
+    };
+    defs.families.insert(FontFamily::Proportional, with(None));
+    defs.families.insert(FontFamily::Name("ui".into()), with(None));
+    defs.families.insert(FontFamily::Name("bold".into()), with(has_bold.then_some("bold")));
+    defs.families.insert(
+        FontFamily::Name("semibold".into()),
+        with(if has_semi {
+            Some("semibold")
+        } else if has_bold {
+            Some("bold")
+        } else {
+            None
+        }),
+    );
+    defs.families.insert(FontFamily::Name("light".into()), with(has_light.then_some("light")));
+    defs.families.insert(FontFamily::Name("icons".into()), with(has_icons.then_some("icons")));
+    ctx.set_fonts(defs);
 }
 
 pub fn run() {
     qs_engine::log_panics();
+    // Never leave the taskbar hidden behind a crash.
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        desktop::set_taskbar_visible(true);
+        prev(info);
+    }));
     if !instance::single(r"Local\QS-Launcher-app") {
         // Already running: bring it up.
         if let Ok(f) = pipe::connect(&pipe::name(), Duration::from_secs(2)) {
@@ -748,11 +1679,30 @@ pub fn run() {
     let shell = Shell::new(core.clone(), repaint);
 
     let s = shell.clone();
+    let s2 = shell.clone();
     server::spawn(
         core.clone(),
-        Hooks { show: Box::new(move || s.show_home()), handover: Box::new(|| std::process::exit(0)) },
+        Hooks {
+            show: Box::new(move || s.show_home()),
+            handover: Box::new(move || {
+                s2.restore_desktop();
+                std::process::exit(0)
+            }),
+        },
     );
     qs_engine::start_background(core.clone(), repaint);
+
+    // Console mode: keep the taskbar hidden (Explorer brings it back now and then).
+    let s = shell.clone();
+    std::thread::Builder::new()
+        .name("console".into())
+        .spawn(move || {
+            loop {
+                s.enforce_console();
+                std::thread::sleep(Duration::from_millis(1500));
+            }
+        })
+        .expect("spawn console thread");
 
     // Controller: Guide is handled right here (the window may be hidden and not drawing);
     // everything else goes to the UI while it is showing.
@@ -787,16 +1737,18 @@ pub fn run() {
         options,
         Box::new(move |cc| {
             let _ = UI_CTX.set(cc.egui_ctx.clone());
-            style(&cc.egui_ctx);
+            fonts(&cc.egui_ctx);
+            cc.egui_ctx.set_visuals(egui::Visuals::dark());
             if let Ok(h) = cc.window_handle()
                 && let RawWindowHandle::Win32(w) = h.as_raw()
             {
                 shell.set_window(w.hwnd.get());
             }
             // Started while a game is being played (e.g. handed over from the tray app): stay out
-            // of the way until Guide. Otherwise open Home.
+            // of the way until Guide. Otherwise open Home. Either way, console mode.
             if shell.game_is_in_front() {
-                shell.to_desktop();
+                shell.enter_console();
+                shell.step_aside();
             } else {
                 shell.show_home();
             }
@@ -825,26 +1777,37 @@ pub fn run() {
                 }
             }));
 
+            let now = Instant::now();
             Ok(Box::new(App {
                 art: Art::new(repaint),
                 shell,
                 input: ui_rx,
                 _hotkeys: hotkeys,
-                zone: Zone::Resume,
-                sel_resume: 0,
-                sel_lib: 0,
-                sel_menu: 0,
-                settings_open: false,
-                cols: 1,
-                reveal: true,
+                focus: Focus::Resume(0),
+                last_resume: 0,
+                last_library: 0,
+                overlay: Overlay::None,
+                overlay_since: now,
+                sel: 0,
                 armed: None,
-                shot_seen: HashMap::new(),
                 views: Vec::new(),
                 games: Vec::new(),
                 memory: MemoryStatus::default(),
                 boot_into_launcher: false,
-                last_mode: Mode::Away,
+                mode: Mode::Away,
+                mode_since: now,
+                focus_since: now,
                 had_focus: true,
+                tile_rects: HashMap::new(),
+                zoom_from: None,
+                frames: HashMap::new(),
+                shot_seen: HashMap::new(),
+                hero: None,
+                hero_prev: None,
+                hero_since: now,
+                tint: [ACCENT.r() as f32, ACCENT.g() as f32, ACCENT.b() as f32],
+                t0: now,
+                finishing: false,
             }))
         }),
     );
