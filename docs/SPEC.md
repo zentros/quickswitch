@@ -74,8 +74,8 @@ QuickSwitch has two answers. For games running normally it freezes them (T1/T2).
 | F-10 | **Panic resume:** a global hotkey and CLI command that thaws every frozen process QuickSwitch has ever frozen, even after a crash (journal-backed). |
 | F-11 | **Freeze hotkey** (default `Alt+F5`, rebindable): freezes the game in the foreground. Memory is moved to disk by default (setting: "Move frozen games' memory to disk"). |
 | F-12 | Frozen games **disappear from the taskbar and screen**: their windows are hidden *before* the freeze (the game's own thread must process the hide) and shown again on resume. |
-| F-13 | **Relaunch = resume.** Starting a frozen game again through `qs-launch` (Steam launch option `"…\qs-launch.exe" %command%`, or a QuickSwitch desktop shortcut) resumes and focuses it instead of starting a second copy. |
-| F-14 | **Launchers see a frozen game as stopped** when they started it through `qs-launch`: the stub stands in for the game and exits when the game is frozen. See §9 for the Steam caveat. |
+| F-13 | **Relaunch = resume.** Double-clicking a QuickSwitch desktop shortcut (which runs `qs-launch`) resumes and focuses a frozen game instead of starting a second copy. |
+| F-14 | ~~Launchers see a frozen game as stopped.~~ **Not achievable on Windows** (M1 testing): launchers such as Steam track the game's own process, which still exists while frozen. Only a true save-and-exit (T3, Linux) can make a launcher see the game as closed. |
 
 ### 5.2 Power-off resume (v1)
 | ID | Requirement |
@@ -224,8 +224,7 @@ Capsule saves: `$XDG_DATA_HOME/quickswitch/saves/<game>/<slot>/` (see ARCHITECTU
 | Audio | Session muted before freeze to avoid buzz/loop; the audio stream may reset on resume. |
 | Elevated (admin) games on Windows | Needs the optional elevated broker (§ARCH 6.3). |
 | Wayland GNOME | No layer-shell: overlay is a normal top-level window; global hotkey via GlobalShortcuts portal. |
-| Steam games that use Steam's API | Steam learns the game's own process from the game itself, so it may keep showing **Running / STOP** while the game is frozen even when launched through `qs-launch` (unconfirmed: Valve doesn't document this). Don't press STOP: it ends the frozen game. Resume from QuickSwitch or a QuickSwitch desktop shortcut instead. |
-| Steam overlay / Steam Input | Kept: `qs-launch` starts the game the way Steam would, so Steam's overlay follows it. |
+| Steam and other launchers | Keep showing a frozen game as **Running** (confirmed with Steam in M1): they track the game's own process. Don't press STOP, as it ends the frozen game. Resume from QuickSwitch instead. |
 | Console-subsystem games via `qs-launch` | May hang at start on systems where Windows Terminal is the default console host (seen in M1 testing). Windowed games are unaffected. |
 | Laptop sleep / hibernate | Fully compatible. Suspended games survive OS sleep and OS hibernate like any process. |
 | Power-off resume with Secure Boot (Linux) | Many distros disable hibernate under kernel lockdown. `qs doctor` explains this; PO is unavailable there. |

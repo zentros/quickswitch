@@ -1,12 +1,13 @@
-//! qs-launch: put it in front of a game's command so relaunching resumes a frozen game.
+//! qs-launch: the target of QuickSwitch desktop shortcuts. Starts a game, or resumes it if frozen.
 //!
-//!   Steam launch options:   "C:\...\qs-launch.exe" %command%
-//!   Desktop shortcut:       qs-launch.exe "C:\Games\Game\game.exe" [args]
+//!   qs-launch.exe "C:\Games\Game\game.exe" [args]
 //!
 //! If QuickSwitch has the game frozen, it is resumed and focused. Otherwise the game is started
-//! normally (inheriting the environment Steam set up) and registered with QuickSwitch. This
-//! process then stays alive exactly as long as the game is "playing": it exits when the game
-//! exits *or is frozen*, so a launcher waiting on it (Steam) sees the game as stopped.
+//! normally and registered with QuickSwitch. This process stays alive while the game is playing
+//! and exits when the game exits or is frozen.
+//!
+//! Note: putting this in front of a launcher's command (e.g. a Steam launch option) does not make
+//! the launcher see a frozen game as closed; Steam tracks the game's own process.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]

@@ -3,11 +3,11 @@
 Xbox-style **Quick Resume for PC games** on Windows and Linux, written in Rust.
 
 Press **Alt+F5** in a game and it freezes in place: no CPU, no GPU work, its memory moves to
-disk, and it disappears from the taskbar. Start it again (from Steam, a desktop shortcut or the
-QuickSwitch window) and it continues from the same frame, with no loading screen.
+disk, and it disappears from the taskbar. Resume it from the QuickSwitch window or its desktop
+shortcut and it continues from the same frame, with no loading screen.
 
 > **Status: M1 on Windows.** Tray app with a freeze hotkey, a small window listing frozen games,
-> settings, relaunch-to-resume through Steam or desktop shortcuts, and a crash-safe journal. On
+> settings, resume-from-desktop-shortcut, and a crash-safe journal. On
 > Linux, the `qs` command-line tool works (freeze / evict / thaw); the app comes later. See the
 > [roadmap](docs/SPEC.md#11-roadmap).
 
@@ -29,24 +29,20 @@ Settings.
 |---|---|
 | Freeze the game you're playing | Press **Alt+F5** |
 | See frozen games, resume or quit one | Click the tray icon (or press Alt+F5 on the desktop) |
-| Resume a game | Start it again from Steam or its QuickSwitch desktop shortcut, or click **Resume** |
+| Resume a game | Click **Resume**, or double-click its QuickSwitch desktop shortcut |
 | Change the shortcut, or keep memory in RAM | Open the window → **Settings** |
 
-### Make relaunching resume the game
+### Resume from a desktop shortcut
 
-- **Steam:** in QuickSwitch → Settings, click **Copy** next to the launch option and paste it into
-  the game's Steam **Properties → Launch Options**. It looks like
-  `"C:\Users\you\AppData\Local\Programs\QuickSwitch\qs-launch.exe" %command%`. Pressing Play then
-  resumes the frozen game instead of starting a new copy.
-- **Other games:** freeze the game once, then click **Desktop shortcut** in QuickSwitch.
-  Double-clicking that shortcut starts the game, or resumes it if it's frozen.
+Freeze the game once, then click **Desktop shortcut** in QuickSwitch. Double-clicking that
+shortcut starts the game, or resumes it if it's frozen.
 
 ### Good to know
 
-- **Steam may still show the game as Running** while it's frozen, for games that use Steam's API
-  (most do): the game registers itself with Steam directly. Games started through `qs-launch` are
-  shown as stopped where Steam relies on the process it launched. **Don't press Steam's STOP** on
-  a frozen game, because that ends it; resume it from QuickSwitch instead.
+- **Steam and other launchers keep showing a frozen game as Running.** The game is still running
+  as far as Windows is concerned (it's paused, not closed), and launchers watch the game's own
+  process. **Don't press Steam's STOP** on a frozen game, because that ends it. Resume it from
+  QuickSwitch instead.
 - **Don't freeze online games or games with anti-cheat** (Valorant, Fortnite, Apex, CoD, anything
   with EasyAntiCheat / BattlEye). Online games will disconnect, and anti-cheat might treat it as
   tampering. Anti-cheat detection arrives in M2.
@@ -84,7 +80,7 @@ crates/qs-store             freeze journal, settings, session list
 crates/qs-ipc               named-pipe protocol between the app and qs-launch
 crates/qs-testkit           fake-game / fake-window-game and end-to-end tests
 bins/quickswitch            QuickSwitch.exe: tray, hotkey, window (Windows)
-bins/qs-launch              launcher stub for Steam and desktop shortcuts (Windows)
+bins/qs-launch              start-or-resume stub behind QuickSwitch desktop shortcuts (Windows)
 bins/qs                     command-line tool (Windows and Linux)
 scripts/                    install.ps1, e2e-windows.ps1
 ```

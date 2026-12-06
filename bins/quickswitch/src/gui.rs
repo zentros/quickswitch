@@ -323,16 +323,6 @@ impl eframe::App for App {
                 if s != self.settings {
                     self.apply_settings(s);
                 }
-                ui.add_space(6.0);
-                ui.label("Steam: paste this into a game's Properties → Launch Options so Play resumes it:");
-                let opt = format!("\"{}\" %command%", qs_launch_path());
-                ui.horizontal(|ui| {
-                    ui.add(egui::Label::new(RichText::new(&opt).monospace().size(11.0)).truncate());
-                    if ui.button("Copy").clicked() {
-                        ctx.copy_text(opt.clone());
-                        self.set_status("Launch option copied");
-                    }
-                });
             });
 
             ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
