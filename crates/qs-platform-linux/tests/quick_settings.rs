@@ -51,12 +51,12 @@ fn silence(secs: u32) -> Vec<u8> {
     w
 }
 
-/// Whether PipeWire node `id` is muted, from `pw-dump`.
+/// Whether PipeWire node `id` is muted: `wpctl get-volume` adds "[MUTED]".
 fn node_muted(id: u64) -> Option<bool> {
-    let out = Command::new("pw-dump").arg(id.to_string()).output().ok()?;
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    let props = v.as_array()?.first()?["info"]["params"]["Props"].as_array()?.clone();
-    props.iter().find_map(|p| p["mute"].as_bool())
+    let out = Command::new("wpctl").args(["get-volume", &id.to_string()]).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    eprintln!("stream {id}: {}", text.trim());
+    text.starts_with("Volume:").then(|| text.contains("[MUTED]"))
 }
 
 fn stream_of(pid: u32) -> Option<u64> {
