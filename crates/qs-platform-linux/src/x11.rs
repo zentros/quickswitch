@@ -4,18 +4,23 @@
 //! could show on the root window (`GAMESCOPE_FOCUSABLE_WINDOWS`: window, app id and pid for each)
 //! and the one it shows (`GAMESCOPE_FOCUSED_WINDOW`), and lets one program steer it, as Steam
 //! does: `GAMESCOPECTRL_BASELAYER_WINDOW` names the window to show and
-//! `GAMESCOPECTRL_BASELAYER_APPID` lists app ids to fall back on, in order. Every window carries
-//! an app id in `STEAM_GAME`: the launcher tags its own windows with [`LAUNCHER_APPID`] and every
-//! other window with its process id, so a game's next window (or, when the game is gone, the
-//! launcher) shows instead of a black screen.
+//! `GAMESCOPECTRL_BASELAYER_APPID` lists app ids to fall back on, in order.
+//!
+//! In this mode (`gamescope -e`) gamescope only considers windows that carry an app id in
+//! `STEAM_GAME` (Steam's in-game library sets it for Steam games). The launcher tags every
+//! top-level window itself, a few times a second: its own with [`LAUNCHER_APPID`], every other
+//! with its process id (asked of the X server through the X-Resource extension), so a game's
+//! next window (or, when the game is gone, the launcher) shows instead of a black screen.
 //!
 //! On a regular X11 desktop the same functions use the window manager's EWMH properties.
 
-use std::sync::OnceLock;
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use x11rb::connection::Connection;
+use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, ConnectionExt as _};
 use x11rb::protocol::xproto::{
-    AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, ImageFormat, MapState, PropMode, Window,
+    AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, ImageFormat, MapState, PropMode, Window, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -43,6 +48,8 @@ pub struct X {
     atoms: Atoms,
     /// Running inside gamescope.
     pub gamescope: bool,
+    /// Windows already tagged (or seen with a tag), so each is looked at once.
+    tagged: Mutex<HashSet<u32>>,
 }
 
 /// One window: (window, app id, pid). The app id is 0 outside gamescope; the pid is 0 when unknown.
@@ -69,7 +76,7 @@ pub fn x() -> Option<&'static X> {
             net_active: intern(&c, false, "_NET_ACTIVE_WINDOW"),
             net_stacking: intern(&c, false, "_NET_CLIENT_LIST_STACKING"),
         };
-        let x = X { c, root, atoms, gamescope };
+        let x = X { c, root, atoms, gamescope, tagged: Mutex::new(HashSet::new()) };
         if gamescope {
             std::thread::Builder::new().name("gamescope tags".into()).spawn(tag_loop).ok()?;
         }
@@ -135,7 +142,18 @@ impl X {
         {
             return Some(p).filter(|p| *p != 0);
         }
-        self.card32(w, self.atoms.net_wm_pid).first().copied().filter(|p| *p != 0)
+        self.client_pid(w)
+    }
+
+    /// The process that made a window: `_NET_WM_PID` if it says, otherwise the X server's own
+    /// record of the client (X-Resource; it works for every local client).
+    fn client_pid(&self, w: u32) -> Option<u32> {
+        if let Some(p) = self.card32(w, self.atoms.net_wm_pid).first().copied().filter(|p| *p != 0) {
+            return Some(p);
+        }
+        let spec = ClientIdSpec { client: w, mask: ClientIdMask::LOCAL_CLIENT_PID };
+        let r = self.c.res_query_client_ids(&[spec]).ok()?.reply().ok()?;
+        r.ids.iter().find_map(|id| id.value.first().copied()).filter(|p| *p != 0)
     }
 
     pub fn title(&self, w: u32) -> String {
@@ -163,7 +181,7 @@ impl X {
         if let Some(id) = self.card32(w, self.atoms.steam_game).first().copied().filter(|id| *id != 0) {
             return id;
         }
-        let pid = self.pid(w).unwrap_or(0);
+        let pid = self.client_pid(w).unwrap_or(0);
         let id = tag_for(pid);
         if id != 0 {
             self.set_card32(w, self.atoms.steam_game, &[id]);
@@ -171,16 +189,32 @@ impl X {
         id
     }
 
+    /// Tags the top-level windows that have no app id yet. gamescope doesn't reparent windows,
+    /// so the root's children are the programs' own windows.
     fn tag_new(&self) {
-        let mut tagged = false;
-        for (w, app, pid) in self.windows() {
-            let id = tag_for(pid);
-            if app == 0 && id != 0 {
+        let Some(tree) = self.c.query_tree(self.root).ok().and_then(|c| c.reply().ok()) else { return };
+        let mut known = self.tagged.lock().unwrap();
+        known.retain(|w| tree.children.contains(w));
+        let mut changed = false;
+        for w in tree.children {
+            if known.contains(&w) {
+                continue;
+            }
+            let Some(a) = self.c.get_window_attributes(w).ok().and_then(|c| c.reply().ok()) else { continue };
+            if a.class == WindowClass::INPUT_ONLY || a.map_state != MapState::VIEWABLE {
+                continue; // looked at again once it is shown
+            }
+            known.insert(w);
+            if self.card32(w, self.atoms.steam_game).first().is_some_and(|id| *id != 0) {
+                continue;
+            }
+            let id = tag_for(self.client_pid(w).unwrap_or(0));
+            if id != 0 {
                 self.set_card32(w, self.atoms.steam_game, &[id]);
-                tagged = true;
+                changed = true;
             }
         }
-        if tagged {
+        if changed {
             let _ = self.c.flush();
         }
     }
