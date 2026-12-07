@@ -75,6 +75,30 @@ fn dump() {
         let tag: Vec<u32> = tag.value32().map(Iterator::collect).unwrap_or_default();
         eprintln!("window {:x} app {:x} pid {} tag {:x?} exe {:?}", t[0], t[1], t[2], tag, exe(t[2]));
     }
+    // Every top-level X window, and the games' processes.
+    let tree = gs.c.query_tree(gs.root).unwrap().reply().unwrap();
+    for w in tree.children {
+        let a = gs.c.get_window_attributes(w).unwrap().reply().unwrap();
+        let g = gs.c.get_geometry(w).unwrap().reply().unwrap();
+        let class = gs.c.get_property(false, w, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 64).unwrap().reply().unwrap();
+        if a.map_state != x11rb::protocol::xproto::MapState::UNMAPPED {
+            eprintln!(
+                "x window {w:x} {:?} {}x{} override {} class {:?}",
+                a.map_state,
+                g.width,
+                g.height,
+                a.override_redirect,
+                String::from_utf8_lossy(&class.value)
+            );
+        }
+    }
+    for p in std::fs::read_dir("/proc").unwrap().flatten() {
+        let Some(pid) = p.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
+        if let Some(e) = exe(pid).filter(|e| e.to_string_lossy().contains("qs-gamescope")) {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            eprintln!("game process {pid} {e:?} frozen {} stat {}", frozen(pid), &stat[..stat.len().min(60)]);
+        }
+    }
     // A picture of what gamescope shows, for the CI artifact (PPM: no image library needed).
     if let (Some(out), Some(&w)) = (std::env::var_os("QS_GAMESCOPE_SHOTS"), gs.card32(gs.focused).first()) {
         let g = gs.c.get_geometry(w).unwrap().reply().unwrap();
