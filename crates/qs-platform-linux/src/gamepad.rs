@@ -1,5 +1,11 @@
-//! Controllers on Linux: SDL3 gamepads, in phase 3. The state uses XInput's layout so the
-//! launcher's controller code is shared with Windows.
+//! Controllers on Linux, through gilrs: evdev devices with SDL's controller database, so Xbox,
+//! PlayStation, Switch and most other pads report the same buttons. The state uses XInput's
+//! layout so the launcher's controller code is shared with Windows.
+//!
+//! The Guide button is `BTN_MODE` (the Xbox, PS or Home button).
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// One controller's state, in XInput's layout.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -31,15 +37,83 @@ pub mod buttons {
 
 pub const SLOTS: u32 = 4;
 
-pub struct Pads(());
+type Slots = [Option<Gamepad>; SLOTS as usize];
+
+/// Reads controllers. gilrs runs on its own thread (it isn't `Send`); `read` returns its latest
+/// snapshot.
+pub struct Pads(Arc<Mutex<Slots>>);
 
 impl Pads {
-    /// `None` until phase 3: the launcher works with the keyboard meanwhile.
+    /// `None` if the input devices can't be read at all.
     pub fn open() -> Option<Self> {
-        None
+        let slots: Arc<Mutex<Slots>> = Arc::default();
+        let (ok_tx, ok_rx) = std::sync::mpsc::channel();
+        let out = slots.clone();
+        std::thread::Builder::new()
+            .name("gilrs".into())
+            .spawn(move || {
+                let mut gilrs = match gilrs::Gilrs::new() {
+                    Ok(g) => g,
+                    Err(gilrs::Error::NotImplemented(g)) => g,
+                    Err(_) => {
+                        let _ = ok_tx.send(false);
+                        return;
+                    }
+                };
+                let _ = ok_tx.send(true);
+                loop {
+                    // Events update gilrs's own state; wait for one, or poll every 8 ms anyway.
+                    while gilrs.next_event_blocking(Some(Duration::from_millis(8))).is_some() {}
+                    let mut now: Slots = Default::default();
+                    for (slot, (_, pad)) in now.iter_mut().zip(gilrs.gamepads()) {
+                        *slot = Some(state(&pad));
+                    }
+                    *out.lock().unwrap() = now;
+                }
+            })
+            .ok()?;
+        ok_rx.recv().unwrap_or(false).then_some(Self(slots))
     }
 
-    pub fn read(&self, _slot: u32) -> Option<Gamepad> {
-        None
+    /// The controller in `slot` (0 to [`SLOTS`] - 1), in connection order.
+    pub fn read(&self, slot: u32) -> Option<Gamepad> {
+        self.0.lock().unwrap().get(slot as usize).copied().flatten()
+    }
+}
+
+fn state(pad: &gilrs::Gamepad<'_>) -> Gamepad {
+    use buttons::*;
+    use gilrs::{Axis, Button};
+    let mut b = 0u16;
+    for (button, bit) in [
+        (Button::DPadUp, UP),
+        (Button::DPadDown, DOWN),
+        (Button::DPadLeft, LEFT),
+        (Button::DPadRight, RIGHT),
+        (Button::Start, MENU),
+        (Button::Select, VIEW),
+        (Button::LeftTrigger, LB),
+        (Button::RightTrigger, RB),
+        (Button::Mode, GUIDE),
+        (Button::South, A),
+        (Button::East, B),
+        (Button::West, X),
+        (Button::North, Y),
+    ] {
+        if pad.is_pressed(button) {
+            b |= bit;
+        }
+    }
+    let stick = |a: Axis| (pad.value(a).clamp(-1.0, 1.0) * 32_767.0) as i16;
+    let trigger = |t: Button| pad.button_data(t).map_or(0, |d| (d.value().clamp(0.0, 1.0) * 255.0) as u8);
+    Gamepad {
+        buttons: b,
+        left_trigger: trigger(Button::LeftTrigger2),
+        right_trigger: trigger(Button::RightTrigger2),
+        // gilrs and XInput both count "up" as positive.
+        lx: stick(Axis::LeftStickX),
+        ly: stick(Axis::LeftStickY),
+        rx: stick(Axis::RightStickX),
+        ry: stick(Axis::RightStickY),
     }
 }

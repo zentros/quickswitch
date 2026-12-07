@@ -42,8 +42,8 @@ Windows-only files (`autostart`, `instance`, `notify`, `cover`) have Linux versi
 | `Windows`       | foreground, focus, top/visible windows, exe of pid, taskbar | gamescope focus via X11 atoms (§3)  |
 | `Audio`         | IPolicyConfig, IAudioEndpointVolume        | PipeWire / `wpctl` (default sink, volume, mute)    |
 | `Display`       | gamma-ramp brightness                      | backlight via `brightnessctl` on a laptop panel; on a TV, a gamma/colour adjustment applied by gamescope (to be confirmed in phase 7) |
-| `Pad`           | XInput                                     | SDL3 gamepad (evdev + hidraw; Xbox, DualSense, Switch) |
-| `Pointer`       | SendInput mouse, touch keyboard            | `uinput` virtual mouse; the launcher's own on-screen keyboard (already drawn by egui) types through `uinput` |
+| `gamepad`       | XInput                                     | gilrs: evdev with SDL's controller database (Xbox, DualSense, Switch...) |
+| `pointer`       | SendInput mouse, touch keyboard            | `uinput` virtual mouse; Onboard as the keyboard on a desktop; inside gamescope the launcher's own keyboard (phase 4) |
 | `Battery`       | Bluetooth device property                  | UPower (`org.freedesktop.UPower`, gaming-input devices) |
 | `Power`         | Modern Standby sleep, power-off resume     | `systemctl suspend`; Wake-on-Bluetooth via BlueZ   |
 | `Notify`        | toast                                      | the launcher's own in-UI toast (gamescope has no notification daemon) |
@@ -128,7 +128,7 @@ Each phase ends with CI green on both systems and something you can try on the b
 |---|-------|-----------|
 | 1 ✅ | Platform layer: move every Windows call in the launcher and engine behind `os`; Windows behaviour unchanged | Windows launcher works exactly as before; workspace builds for Linux with placeholder platform functions |
 | 2 ✅ | Launcher runs on Linux in a desktop window: fonts (§1.2), clock, library from Steam/Lutris/Heroic, art | Home and Library render on Linux and match Windows screenshots pixel-for-pixel with the same fonts (CI screenshot diff) |
-| 3 | Controller: SDL3 gamepad, Guide button, controller mouse and on-screen keyboard through `uinput` | Full navigation with a controller, no mouse |
+| 3 ✅ | Controller: gilrs gamepads (Guide = the Xbox/PS/Home button), controller mouse through `uinput`; on-screen keyboard: Onboard on a desktop, the launcher's own inside gamescope (moved to phase 4, it depends on gamescope's focus rules) | Full navigation with a controller, no mouse; CI drives a virtual Xbox pad and checks every button reaches the launcher |
 | 4 | gamescope session: session files, `STEAM_GAME` focus, overlay panel, launch and switch games | Boot into the launcher; start, switch between and return from games |
 | 5 | Quick Resume on Linux: freeze/evict/thaw inside gamescope, session restore after reboot | Two games frozen, resume either in seconds |
 | 6 | Native Proton/Wine: runner discovery, umu, prefixes, per-game picker, add-a-Windows-game, runner downloads | A non-Steam Windows game installs and runs from the launcher alone |

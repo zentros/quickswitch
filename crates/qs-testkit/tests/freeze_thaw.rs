@@ -112,8 +112,10 @@ fn freeze_evict_thaw_and_panic_recovery() {
         }
     }
     assert!(journal.outstanding().unwrap().is_empty());
+    // Just evicted: without prefetch (Linux needs CAP_SYS_NICE for it) the game first pages its
+    // memory back in, which on a slow CI disk can take well over the usual 300 ms.
     for t in &game.ticks {
-        assert!(is_running(t, Duration::from_millis(300)), "{} did not resume", t.display());
+        assert!(is_running(t, Duration::from_secs(3)), "{} did not resume", t.display());
     }
 
     // Crash recovery: freeze, "lose" the process state, recover purely from the journal file.

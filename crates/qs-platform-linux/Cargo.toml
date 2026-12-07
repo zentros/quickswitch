@@ -10,6 +10,7 @@ publish.workspace = true
 qs-core.workspace = true
 qs-platform.workspace = true
 libc.workspace = true
+gilrs = "0.11"
 
 [lints]
 workspace = true

@@ -124,6 +124,11 @@ its icons come from a small built-in font made from Microsoft's open
 [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) (MIT licence, see
 `bins/qs-launcher/assets/qs-icons.LICENSE.txt`), sized and placed like the Segoe ones.
 
+**Controllers.** Xbox, PlayStation, Switch and most other controllers work, wired or Bluetooth;
+the Xbox/PS/Home button is Guide. The controller mouse needs `/dev/uinput` to be writable, which
+Steam's udev rules (package `steam-devices`) already allow. On a desktop, Y in controller-mouse
+mode shows [Onboard](https://launchpad.net/onboard) if it's installed.
+
 **Preview.** `scripts/preview.sh <QSLauncher> out.png [home|library]` (Linux, needs `xvfb-run`) and
 `scripts\preview.ps1` (Windows) render a screen with a sample library and built-in fonts. CI renders
 the Linux ones on every push (artifact `launcher-preview-linux`) to check both systems draw the
