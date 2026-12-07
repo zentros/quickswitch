@@ -176,6 +176,7 @@ jobs:
           sudo ./install.sh
           ! ldd /usr/local/bin/QSLauncher | grep 'not found'
           getcap /usr/local/bin/QSLauncher | grep cap_sys_nice
+          nm -D --defined-only /usr/local/lib/qs-launcher/libqs_touchpad.so | grep -w libinput_get_event
           grep -x 'Exec=/usr/local/bin/qs-launcher-session' /usr/share/wayland-sessions/qs-launcher.desktop
           # DesktopNames is a session-file key (display managers read it) the validator doesn't know.
           ! desktop-file-validate /usr/share/wayland-sessions/qs-launcher.desktop 2>&1 | grep -v '"DesktopNames"' | grep .
@@ -210,6 +211,7 @@ jobs:
           pacman -U --noconfirm dist/arch/qs-launcher-*.pkg.tar.zst
           pacman -Ql qs-launcher
           getcap /usr/bin/QSLauncher | grep cap_sys_nice
+          nm -D --defined-only /usr/lib/qs-launcher/libqs_touchpad.so | grep -w libinput_get_event
           grep -x 'Exec=/usr/bin/qs-launcher-session' /usr/share/wayland-sessions/qs-launcher.desktop
           sh scripts/linux/test-setup.sh /usr/bin/qs-launcher-setup builder
           qs-launcher-setup --user builder --dm sddm
@@ -234,6 +236,7 @@ jobs:
           dnf install -y -q dist/rpm/RPMS/x86_64/qs-launcher-*.rpm
           rpm -ql qs-launcher
           getcap /usr/bin/QSLauncher | grep cap_sys_nice
+          nm -D --defined-only /usr/lib/qs-launcher/libqs_touchpad.so | grep -w libinput_get_event
           grep -x 'Exec=/usr/bin/qs-launcher-session' /usr/share/wayland-sessions/qs-launcher.desktop
           useradd -m tester
           sh scripts/linux/test-setup.sh /usr/bin/qs-launcher-setup tester

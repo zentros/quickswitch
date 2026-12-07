@@ -1,6 +1,6 @@
 #!/bin/sh
 # Installs QS Launcher and its gamescope session (docs/LINUX.md §3, §9). Run it from the release
-# tarball, or from a checkout after `cargo build --release -p qs-launcher`:
+# tarball, or from a checkout after `cargo build --release -p qs-launcher -p qs-touchpad`:
 #
 #   sudo ./install.sh                 # to /usr/local; then `sudo qs-launcher-setup` to boot into it
 #   sudo ./install.sh --uninstall
@@ -9,18 +9,20 @@
 #   --prefix DIR     where to install (default /usr/local; packages use /usr)
 #   --destdir DIR    stage into DIR instead of the live system (packages); skips setcap and udev
 #   --bin FILE       the QSLauncher binary (default: next to this script, else target/release)
+#   --touchpad FILE  libqs_touchpad.so, tap to click in the session (default: found like --bin)
 #   --no-wake        leave out the udev rule that lets controllers wake the PC
 #   --no-setcap      don't give QSLauncher cap_sys_nice (needed to pause Steam games)
 #   --uninstall      remove what an earlier install put on this system
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
-prefix=/usr/local destdir='' bin='' wake=1 setcap=1 uninstall=0
+prefix=/usr/local destdir='' bin='' touchpad='' wake=1 setcap=1 uninstall=0
 while [ $# -gt 0 ]; do
   case $1 in
     --prefix) prefix=${2%/}; shift ;;
     --destdir) destdir=${2%/}; shift ;;
     --bin) bin=$2; shift ;;
+    --touchpad) touchpad=$2; shift ;;
     --no-wake) wake=0 ;;
     --no-setcap) setcap=0 ;;
     --uninstall) uninstall=1 ;;
@@ -38,7 +40,7 @@ if [ "$uninstall" = 1 ]; then
   [ -x "$prefix/bin/qs-launcher-setup" ] && "$prefix/bin/qs-launcher-setup" --off --quiet || true
   while IFS= read -r f; do rm -f "$f"; done < "$manifest"
   rm -f "$manifest"
-  rmdir "$prefix/share/qs-launcher" "$prefix/share/licenses/qs-launcher" 2>/dev/null || true
+  rmdir "$prefix/share/qs-launcher" "$prefix/share/licenses/qs-launcher" "$prefix/lib/qs-launcher" 2>/dev/null || true
   command -v udevadm > /dev/null && udevadm control --reload-rules 2> /dev/null || true
   echo "QS Launcher removed. Your games, settings and Wine prefixes in your home folder are kept."
   exit 0
@@ -48,6 +50,7 @@ fi
 pick() { for f in "$@"; do [ -e "$f" ] && { echo "$f"; return; }; done; echo "install.sh: can't find $1" >&2; exit 1; }
 src=$(cd "$here/../.." 2> /dev/null && pwd || echo "$here")
 bin=$(pick ${bin:+"$bin"} "$here/QSLauncher" "$src/target/release/QSLauncher")
+touchpad=$(pick ${touchpad:+"$touchpad"} "$here/libqs_touchpad.so" "$src/target/release/libqs_touchpad.so")
 licence=$(pick "$here/qs-icons.LICENSE.txt" "$src/bins/qs-launcher/assets/qs-icons.LICENSE.txt")
 
 # Session files: display managers read /usr/share/wayland-sessions (LightDM reads only that), so
@@ -68,6 +71,8 @@ put() { # mode source target
 }
 put 755 "$bin" "$prefix/bin/QSLauncher"
 put 755 "$(pick "$here/qs-launcher-session")" "$prefix/bin/qs-launcher-session"
+# Preloaded into gamescope by the session script, which looks for it in ../lib/qs-launcher.
+put 755 "$touchpad" "$prefix/lib/qs-launcher/libqs_touchpad.so"
 put 755 "$(pick "$here/qs-launcher-setup")" "$prefix/bin/qs-launcher-setup"
 put 644 "$licence" "$prefix/share/licenses/qs-launcher/qs-icons.LICENSE.txt"
 

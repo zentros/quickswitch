@@ -6,9 +6,13 @@
 # refresh rate, HDR...) go on one line in ~/.config/qs-launcher/gamescope.conf, for example:
 #   -W 3840 -H 2160 -r 120 --hdr-enabled
 #
-# "Return to desktop" in the launcher's power menu ends the session cleanly. If the launcher
-# crashes, it is started again inside the same gamescope (up to 5 times in a row), so paused
-# games keep their display and are still there to resume.
+# "Return to desktop" in the launcher's power menu ends the session: the launcher exits, then this
+# script ends gamescope (on some GPUs gamescope takes half a minute to shut down, or crashes, on
+# a black screen). If the launcher crashes, it is started again inside the same gamescope (up to
+# 5 times in a row), so paused games keep their display and are still there to resume.
+#
+# Tap to click: gamescope reads the touchpad itself and leaves tapping off, so libqs_touchpad.so
+# (installed next to the launcher's files) is preloaded into gamescope to turn it on.
 
 here=$(dirname "$(readlink -f "$0")")
 launcher=${QS_LAUNCHER:-$here/QSLauncher}
@@ -17,16 +21,49 @@ conf=${XDG_CONFIG_HOME:-$HOME/.config}/qs-launcher/gamescope.conf
 opts=
 [ -r "$conf" ] && opts=$(head -n 1 "$conf")
 
-# Runs inside gamescope: the launcher, again after a crash.
+# Tap to click (crates/qs-touchpad), for gamescope only.
+tap=
+for f in "$here/../lib/qs-launcher/libqs_touchpad.so" "$here/libqs_touchpad.so"; do
+  [ -r "$f" ] && { tap=$(readlink -f "$f"); break; }
+done
+
+# Runs inside gamescope: the launcher, again after a crash. It first takes back the environment
+# the session had (no tap library in the launcher or the games). When the launcher exits on
+# purpose it tells this script (USR1), which then ends gamescope.
 supervise='
+if [ -n "${QS_PRELOAD+x}" ]; then export LD_PRELOAD="$QS_PRELOAD"; else unset LD_PRELOAD; fi
+unset QS_PRELOAD
 tries=0
 while [ "$tries" -lt 5 ]; do
-  "$0" && exit 0
+  "$0" && { kill -USR1 "$1" 2> /dev/null; exit 0; }
   tries=$((tries + 1))
   sleep 1
 done
 exit 1'
 
+left=0
+trap 'left=1' USR1
+if [ -n "$tap" ]; then
+  [ -n "${LD_PRELOAD+x}" ] && export QS_PRELOAD="$LD_PRELOAD"
+  preload="$tap${LD_PRELOAD:+:$LD_PRELOAD}"
+else
+  preload=${LD_PRELOAD:-}
+fi
 # -e: Steam's focus protocol, which the launcher speaks (it takes Steam's place).
 # shellcheck disable=SC2086
-exec gamescope -e $opts -- sh -c "$supervise" "$launcher"
+LD_PRELOAD=$preload gamescope -e $opts -- sh -c "$supervise" "$launcher" "$$" &
+gamescope=$!
+status=0
+wait "$gamescope" || status=$?
+if [ "$left" = 1 ]; then
+  # The launcher is gone and nothing else runs in this gamescope: a second for it to exit,
+  # then it is stopped, so the login screen comes up at once.
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    kill -0 "$gamescope" 2> /dev/null || break
+    sleep 0.1
+  done
+  kill -KILL "$gamescope" 2> /dev/null || true
+  wait "$gamescope" 2> /dev/null || true
+  exit 0
+fi
+exit "$status"

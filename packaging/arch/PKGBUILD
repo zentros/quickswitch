@@ -30,10 +30,10 @@ prepare() {
 build() {
   cd "quickswitch-$pkgver"
   export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
-  cargo build --frozen --release -p qs-launcher
+  cargo build --frozen --release -p qs-launcher -p qs-touchpad
 }
 
 package() {
   cd "quickswitch-$pkgver"
-  sh scripts/linux/install.sh --prefix /usr --destdir "$pkgdir" --bin target/release/QSLauncher --no-setcap
+  sh scripts/linux/install.sh --prefix /usr --destdir "$pkgdir" --bin target/release/QSLauncher --touchpad target/release/libqs_touchpad.so --no-setcap
 }

@@ -66,8 +66,16 @@ The launcher takes Steam's place in a gamescope "embedded" session:
 - **Session entry.** `scripts/linux/qs-launcher.desktop` (a session for the display manager) runs
   `scripts/linux/qs-launcher-session`: `gamescope -e -- QSLauncher`, with extra gamescope options
   from `~/.config/qs-launcher/gamescope.conf`. One Xwayland: the launcher and every game share it.
-  Autologin into the session gives a console-like boot. "Return to desktop" ends the session (the
-  display manager then offers the desktop); a crashed launcher is started again.
+  Autologin into the session gives a console-like boot, or a boot menu entry of its own (§9).
+  "Return to desktop" ends the session (the display manager then offers the desktop): the launcher
+  exits and tells the session script, which ends gamescope after a second, since gamescope can
+  take half a minute to shut down, or crash, on a black screen (seen with NVIDIA on a laptop). A
+  crashed launcher is started again.
+- **Tap to click.** Inside the session gamescope reads the touchpad through libinput and never
+  changes its settings, so tapping stays off (libinput's default for a touchpad with buttons).
+  `crates/qs-touchpad` builds `libqs_touchpad.so`, which the session script preloads into
+  gamescope only: it wraps `libinput_get_event` and turns tapping on for every device that can
+  tap (one finger left, two right, three middle, tap and drag), like Windows and the desktops.
 - **Focus.** gamescope lists the windows it can show on the root window
   (`GAMESCOPE_FOCUSABLE_WINDOWS`: window, app id, pid) and the one it shows
   (`GAMESCOPE_FOCUSED_WINDOW`), and takes orders the way Steam gives them:
@@ -315,7 +323,18 @@ QS Launcher session, through the display manager in use. It finds it from
 | greetd | `[initial_session]` in `/etc/greetd/config.toml` (first sign-in after boot only) | the normal greeter |
 | none | autologin on the first console (a `getty@tty1` drop-in) and `/etc/profile.d/qs-launcher.sh`, which starts the session from that console's login shell | a shell on that console |
 
-It remembers what it changed in `/etc/qs-launcher/autologin`. `--off` puts back what was there,
+**Or a boot menu entry.** `sudo qs-launcher-setup --boot-menu` leaves the normal boot as it was
+(the login screen) and adds a "QuickSwitch" entry to the boot menu instead. Limine only for now
+(CachyOS's default): the entry is the system's first kernel (from the entry limine-entry-tool
+marks with the machine id) with `qs.launcher` added to its command line, written last in
+`limine.conf` so the others keep their order. limine-entry-tool writes `limine.conf` again on
+every kernel update, so a post-hook (`/etc/boot/hooks/post.d/80-qs-launcher-entry`) writes the
+entry again after it, before the config is enrolled. `qs-launcher-boot.service` runs before the
+display manager on every boot and signs in to QS Launcher (as above) only when the kernel command
+line has `qs.launcher`; otherwise it turns that autologin off. `--off` takes all of it out and puts
+`limine.conf` back as it was; plain `qs-launcher-setup` switches back to always booting into it.
+
+It remembers what it changed in `/etc/qs-launcher/autologin` (and `boot-menu`). `--off` puts back what was there,
 including the user's previous GDM or Plasma Login session, and switching to another display manager undoes the
 first. It also warns about missing gamescope or `wpctl`, and swap smaller than RAM.
 

@@ -19,11 +19,11 @@ source_archive() {
 
 case ${1:-} in
   tarball)
-    cargo build --release --locked -p qs-launcher
+    cargo build --release --locked -p qs-launcher -p qs-touchpad
     name=qs-launcher-$version-$(uname -m)
     rm -rf "dist/$name"
     mkdir -p "dist/$name"
-    cp target/release/QSLauncher bins/qs-launcher/assets/qs-icons.LICENSE.txt "dist/$name/"
+    cp target/release/QSLauncher target/release/libqs_touchpad.so bins/qs-launcher/assets/qs-icons.LICENSE.txt "dist/$name/"
     for f in install.sh qs-launcher-session qs-launcher-setup qs-launcher.desktop qs-wake-device 99-qs-launcher-wake.rules; do
       cp "scripts/linux/$f" "dist/$name/"
     done
@@ -32,6 +32,8 @@ QS Launcher $version: a console-like controller launcher with Quick Resume, in a
 
   sudo ./install.sh          install to /usr/local (--help for options)
   sudo qs-launcher-setup     boot straight into it (sudo qs-launcher-setup --off to undo)
+  sudo qs-launcher-setup --boot-menu
+                             or: a QuickSwitch entry in the boot menu (Limine)
   sudo ./install.sh --uninstall
 
 Needs gamescope and PipeWire (wireplumber); umu-launcher is recommended for Windows games.
