@@ -1,0 +1,39 @@
+# QS Launcher for Arch Linux and its derivatives. Build it with scripts/linux/package.sh arch
+# (from a checkout), which puts the source archive next to this file.
+pkgname=qs-launcher
+pkgver=0.0.1
+pkgrel=1
+pkgdesc='Console-like controller game launcher with Quick Resume, in a gamescope session'
+arch=('x86_64')
+url='https://github.com/zentros/quickswitch'
+license=('LicenseRef-QuickSwitch' 'MIT')
+depends=('gamescope' 'wireplumber' 'systemd' 'systemd-libs' 'libcap' 'gcc-libs' 'glibc'
+         'libglvnd' 'libxkbcommon' 'wayland' 'libx11' 'libxcursor' 'libxi' 'libxrandr')
+makedepends=('cargo')
+optdepends=('umu-launcher: run Windows games through Proton like Steam does'
+            'gamemode: the GameMode switch in a game'"'"'s compatibility options'
+            'mangohud: the MangoHud switch in a game'"'"'s compatibility options'
+            'steam: Steam games'
+            'game-devices-udev: the controller mouse (/dev/uinput) without Steam installed'
+            'onboard: an on-screen keyboard outside the gamescope session')
+install=qs-launcher.install
+options=('!lto' '!debug')
+source=("quickswitch-$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "quickswitch-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "quickswitch-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+  cargo build --frozen --release -p qs-launcher
+}
+
+package() {
+  cd "quickswitch-$pkgver"
+  sh scripts/linux/install.sh --prefix /usr --destdir "$pkgdir" --bin target/release/QSLauncher --no-setcap
+}

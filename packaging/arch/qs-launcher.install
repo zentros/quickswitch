@@ -1,0 +1,14 @@
+# Pausing Steam games needs cap_sys_nice, which a package can't carry in its files on Arch.
+post_install() {
+  setcap cap_sys_nice+ep /usr/bin/QSLauncher || true
+  udevadm control --reload-rules 2> /dev/null || true
+  echo '  Pick "QS Launcher" on the login screen, or boot straight into it with: sudo qs-launcher-setup'
+}
+
+post_upgrade() {
+  setcap cap_sys_nice+ep /usr/bin/QSLauncher || true
+}
+
+pre_remove() {
+  /usr/bin/qs-launcher-setup --off --quiet || true
+}

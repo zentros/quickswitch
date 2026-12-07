@@ -2,10 +2,7 @@
 # The QS Launcher session: gamescope with QS Launcher as its main app, like a console
 # (docs/LINUX.md §3). The display manager starts it through qs-launcher.desktop.
 #
-# Install (as root):
-#   install -m 755 qs-launcher-session /usr/local/bin/
-#   install -m 644 qs-launcher.desktop /usr/share/wayland-sessions/
-# and put QSLauncher on the PATH (or set QS_LAUNCHER). Extra gamescope options (resolution,
+# install.sh puts it next to QSLauncher (or set QS_LAUNCHER). Extra gamescope options (resolution,
 # refresh rate, HDR...) go on one line in ~/.config/qs-launcher/gamescope.conf, for example:
 #   -W 3840 -H 2160 -r 120 --hdr-enabled
 #
@@ -13,7 +10,9 @@
 # crashes, it is started again inside the same gamescope (up to 5 times in a row), so paused
 # games keep their display and are still there to resume.
 
-launcher=${QS_LAUNCHER:-$(command -v QSLauncher || echo /usr/local/bin/QSLauncher)}
+here=$(dirname "$(readlink -f "$0")")
+launcher=${QS_LAUNCHER:-$here/QSLauncher}
+[ -x "$launcher" ] || launcher=$(command -v QSLauncher || echo /usr/local/bin/QSLauncher)
 conf=${XDG_CONFIG_HOME:-$HOME/.config}/qs-launcher/gamescope.conf
 opts=
 [ -r "$conf" ] && opts=$(head -n 1 "$conf")

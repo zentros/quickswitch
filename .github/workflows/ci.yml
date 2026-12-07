@@ -152,3 +152,95 @@ jobs:
         with:
           name: launcher-preview-linux
           path: preview-linux*.png
+
+  # Packaging (docs/LINUX.md §9): the release tarball, an Arch package and a Fedora package, each
+  # built, installed on its system, checked, and removed again. The packages are uploaded.
+  package-tarball:
+    # The oldest supported Ubuntu, so the tarball's binary runs on older glibc too.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Lint the scripts
+        run: |
+          shellcheck -S warning scripts/linux/install.sh scripts/linux/package.sh scripts/linux/test-setup.sh \
+            scripts/linux/qs-launcher-setup scripts/linux/qs-launcher-session scripts/linux/qs-wake-device
+      - name: Build the tarball
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q libudev-dev desktop-file-utils
+          sh scripts/linux/package.sh tarball
+      - name: Install, set up autologin, uninstall
+        run: |
+          mkdir t && tar -C t -xzf dist/qs-launcher-*-x86_64.tar.gz && cd t/qs-launcher-*
+          sudo ./install.sh
+          ! ldd /usr/local/bin/QSLauncher | grep 'not found'
+          getcap /usr/local/bin/QSLauncher | grep cap_sys_nice
+          grep -x 'Exec=/usr/local/bin/qs-launcher-session' /usr/share/wayland-sessions/qs-launcher.desktop
+          desktop-file-validate /usr/share/wayland-sessions/qs-launcher.desktop
+          grep -F 'RUN+="/usr/local/bin/qs-wake-device' /etc/udev/rules.d/99-qs-launcher-wake.rules
+          sh "$GITHUB_WORKSPACE/scripts/linux/test-setup.sh" /usr/local/bin/qs-launcher-setup "$USER"
+          # For real: no display manager here, so the first console signs in and starts the session.
+          sudo qs-launcher-setup
+          systemctl cat getty@tty1.service | grep -- "--autologin $USER"
+          sudo systemd-analyze verify getty@tty1.service
+          sudo ./install.sh --uninstall
+          [ ! -e /usr/local/bin/QSLauncher ] && [ ! -e /usr/share/wayland-sessions/qs-launcher.desktop ]
+          [ ! -e /etc/profile.d/qs-launcher.sh ] && [ ! -e /etc/udev/rules.d/99-qs-launcher-wake.rules ]
+      - uses: actions/upload-artifact@v7
+        with:
+          name: qs-launcher-linux-tarball
+          path: dist/qs-launcher-*.tar.gz
+
+  package-arch:
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    steps:
+      - name: Build tools
+        run: pacman -Syu --noconfirm --needed base-devel git rust
+      - uses: actions/checkout@v7
+      - name: Build the package
+        run: |
+          useradd -m builder
+          chown -R builder .
+          su builder -c 'sh scripts/linux/package.sh arch --nodeps --noconfirm'
+      - name: Install, check, remove
+        run: |
+          pacman -U --noconfirm dist/arch/qs-launcher-*.pkg.tar.zst
+          pacman -Ql qs-launcher
+          getcap /usr/bin/QSLauncher | grep cap_sys_nice
+          grep -x 'Exec=/usr/bin/qs-launcher-session' /usr/share/wayland-sessions/qs-launcher.desktop
+          sh scripts/linux/test-setup.sh /usr/bin/qs-launcher-setup builder
+          qs-launcher-setup --user builder --dm sddm
+          pacman -R --noconfirm qs-launcher
+          [ ! -e /usr/bin/QSLauncher ] && [ ! -e /etc/sddm.conf.d/zz-qs-launcher.conf ]
+      - uses: actions/upload-artifact@v7
+        with:
+          name: qs-launcher-arch
+          path: dist/arch/qs-launcher-*.pkg.tar.zst
+
+  package-fedora:
+    runs-on: ubuntu-24.04
+    container: fedora:latest
+    steps:
+      - name: Build tools
+        run: dnf install -y -q git rpm-build cargo rust gcc systemd-devel libcap
+      - uses: actions/checkout@v7
+      - name: Build the package
+        run: sh scripts/linux/package.sh rpm
+      - name: Install, check, remove
+        run: |
+          dnf install -y -q dist/rpm/RPMS/x86_64/qs-launcher-*.rpm
+          rpm -ql qs-launcher
+          getcap /usr/bin/QSLauncher | grep cap_sys_nice
+          grep -x 'Exec=/usr/bin/qs-launcher-session' /usr/share/wayland-sessions/qs-launcher.desktop
+          useradd -m tester
+          sh scripts/linux/test-setup.sh /usr/bin/qs-launcher-setup tester
+          qs-launcher-setup --user tester --dm gdm
+          grep AutomaticLoginEnable=True /etc/gdm/custom.conf
+          dnf remove -y -q qs-launcher
+          [ ! -e /usr/bin/QSLauncher ] && grep AutomaticLoginEnable=False /etc/gdm/custom.conf
+      - uses: actions/upload-artifact@v7
+        with:
+          name: qs-launcher-fedora
+          path: dist/rpm/RPMS/x86_64/qs-launcher-*.rpm

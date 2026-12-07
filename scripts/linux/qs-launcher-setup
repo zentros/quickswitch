@@ -1,0 +1,200 @@
+#!/bin/sh
+# Makes the PC boot straight into QS Launcher, like a console (docs/LINUX.md §9): the display
+# manager signs you in automatically to the QS Launcher session. "Return to desktop" in the
+# launcher's power menu then leaves you at the login screen, where you can pick your desktop.
+#
+#   sudo qs-launcher-setup            # boot into QS Launcher as the user running sudo
+#   sudo qs-launcher-setup --off      # back to the normal login screen
+#
+# Options:
+#   --user NAME   the account to sign in (default: the one running sudo)
+#   --dm NAME     sddm, gdm, lightdm, greetd or getty (default: the display manager in use;
+#                 getty, with no display manager, signs in on the first console and starts it)
+#   --off         undo it
+#   --quiet       only print errors
+# Works with SDDM (KDE, Bazzite, CachyOS), GDM (GNOME, Fedora), LightDM, greetd and none.
+set -eu
+
+root=${QS_SETUP_ROOT:-} # tests: a directory standing in for /
+user=${SUDO_USER:-} dm= off=0 quiet=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    --user) user=$2; shift ;;
+    --dm) dm=$2; shift ;;
+    --off) off=1 ;;
+    --quiet) quiet=1 ;;
+    -h | --help) sed -n '2,/^set -eu/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
+    *) echo "qs-launcher-setup: unknown option $1 (see --help)" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+die() { echo "qs-launcher-setup: $*" >&2; exit 1; }
+say() { [ "$quiet" = 1 ] || echo "$@"; }
+[ -n "$root" ] || [ "$(id -u)" = 0 ] || die "run it as root: sudo qs-launcher-setup"
+
+state=$root/etc/qs-launcher/autologin
+
+# Sets key=value in an ini file's [section], adding either if missing. Keeps the file's mode.
+ini_set() { # file section key value
+  mkdir -p "$(dirname "$1")"
+  [ -f "$1" ] || : > "$1"
+  awk -v s="[$2]" -v k="$3" -v v="$4" '
+    function put() { print k "=" v; done = 1 }
+    { t = $0; gsub(/^[ \t]+|[ \t]+$/, "", t) }
+    t ~ /^\[/ { if (in_s && !done) put(); in_s = (t == s); print; next }
+    in_s && index(t, k) == 1 && substr(t, length(k) + 1) ~ /^[ \t]*=/ { if (!done) put(); next }
+    { print }
+    END { if (!done) { if (!in_s) print s; put() } }' "$1" > "$1.qs-tmp"
+  cat "$1.qs-tmp" > "$1"
+  rm -f "$1.qs-tmp"
+}
+ini_del() { # file section key
+  [ -f "$1" ] || return 0
+  awk -v s="[$2]" -v k="$3" '
+    { t = $0; gsub(/^[ \t]+|[ \t]+$/, "", t) }
+    t ~ /^\[/ { in_s = (t == s) }
+    in_s && index(t, k) == 1 && substr(t, length(k) + 1) ~ /^[ \t]*=/ { next }
+    { print }' "$1" > "$1.qs-tmp"
+  cat "$1.qs-tmp" > "$1"
+  rm -f "$1.qs-tmp"
+}
+ini_get() { # file section key
+  [ -f "$1" ] || return 0
+  awk -v s="[$2]" -v k="$3" '
+    { t = $0; gsub(/^[ \t]+|[ \t]+$/, "", t) }
+    t ~ /^\[/ { in_s = (t == s); next }
+    in_s && index(t, k) == 1 && substr(t, length(k) + 1) ~ /^[ \t]*=/ {
+      sub(/^[^=]*=[ \t]*/, "", t); print t; exit }' "$1"
+}
+# A section and everything in it, for greetd's [initial_session].
+ini_drop_section() { # file section
+  [ -f "$1" ] || return 0
+  awk -v s="[$2]" '
+    { t = $0; gsub(/^[ \t]+|[ \t]+$/, "", t) }
+    t ~ /^\[/ { in_s = (t == s) }
+    !in_s { print }' "$1" > "$1.qs-tmp"
+  cat "$1.qs-tmp" > "$1"
+  rm -f "$1.qs-tmp"
+}
+
+gdm_conf() {
+  for d in gdm gdm3; do [ -d "$root/etc/$d" ] && { echo "$root/etc/$d/custom.conf"; return; }; done
+  echo "$root/etc/gdm/custom.conf"
+}
+
+# Undoes what an earlier run set up, from the state file it left.
+undo() {
+  [ -f "$state" ] || return 0
+  old_dm=$(sed -n 's/^dm=//p' "$state")
+  old_user=$(sed -n 's/^user=//p' "$state")
+  old_session=$(sed -n 's/^session=//p' "$state")
+  case $old_dm in
+    sddm) rm -f "$root/etc/sddm.conf.d/zz-qs-launcher.conf" ;;
+    gdm)
+      ini_set "$(gdm_conf)" daemon AutomaticLoginEnable False
+      users=$root/var/lib/AccountsService/users/$old_user
+      if [ -n "$old_session" ]; then ini_set "$users" User Session "$old_session"; else ini_del "$users" User Session; fi
+      ;;
+    lightdm) rm -f "$root/etc/lightdm/lightdm.conf.d/50-qs-launcher.conf" ;;
+    greetd) ini_drop_section "$root/etc/greetd/config.toml" initial_session ;;
+    getty)
+      rm -f "$root/etc/systemd/system/getty@tty1.service.d/qs-launcher.conf" "$root/etc/profile.d/qs-launcher.sh"
+      rmdir "$root/etc/systemd/system/getty@tty1.service.d" 2> /dev/null || true
+      ;;
+  esac
+  rm -f "$state"
+  rmdir "$root/etc/qs-launcher" 2> /dev/null || true
+  [ -n "$root" ] || systemctl daemon-reload 2> /dev/null || true
+  say "Autologin into QS Launcher is off ($old_dm): the PC boots to the normal login screen."
+}
+
+if [ "$off" = 1 ]; then
+  undo
+  exit 0
+fi
+
+# The session install.sh or the package put in place.
+desktop=
+for d in /usr/share/wayland-sessions /usr/local/share/wayland-sessions; do
+  [ -f "$root$d/qs-launcher.desktop" ] && { desktop=$root$d/qs-launcher.desktop; break; }
+done
+[ -n "$desktop" ] || die "QS Launcher isn't installed (no qs-launcher.desktop): run install.sh or install the package first"
+command=$(sed -n 's/^Exec=//p' "$desktop" | head -n 1)
+
+[ -n "$user" ] && [ "$user" != root ] || die "say which account to sign in: sudo qs-launcher-setup --user NAME"
+id "$user" > /dev/null 2>&1 || die "there is no user $user"
+home=$(getent passwd "$user" | cut -d: -f6)
+
+if [ -z "$dm" ]; then
+  unit=$(readlink "$root/etc/systemd/system/display-manager.service" 2> /dev/null || true)
+  dm=$(basename "${unit:-none}" .service)
+  [ "$dm" = none ] && dm=getty
+fi
+case $dm in
+  gdm3) dm=gdm ;;
+  sddm | gdm | lightdm | greetd | getty) ;;
+  *) die "can't set up autologin for the display manager $dm; pick one with --dm (see --help), or choose QS Launcher on its login screen" ;;
+esac
+
+undo > /dev/null
+
+case $dm in
+  sddm)
+    # zz- sorts last, so it wins over a distro's own autologin (Bazzite's gamescope session).
+    mkdir -p "$root/etc/sddm.conf.d"
+    printf '[Autologin]\nUser=%s\nSession=qs-launcher.desktop\nRelogin=false\n' "$user" \
+      > "$root/etc/sddm.conf.d/zz-qs-launcher.conf"
+    ;;
+  gdm)
+    conf=$(gdm_conf)
+    ini_set "$conf" daemon AutomaticLoginEnable True
+    ini_set "$conf" daemon AutomaticLogin "$user"
+    # GDM signs in to the user's last session, kept by AccountsService.
+    users=$root/var/lib/AccountsService/users/$user
+    session=$(ini_get "$users" User Session)
+    [ "$session" = qs-launcher ] && session=
+    ini_set "$users" User Session qs-launcher
+    chmod 600 "$users"
+    ;;
+  lightdm)
+    mkdir -p "$root/etc/lightdm/lightdm.conf.d"
+    printf '[Seat:*]\nautologin-user=%s\nautologin-session=qs-launcher\n' "$user" \
+      > "$root/etc/lightdm/lightdm.conf.d/50-qs-launcher.conf"
+    # Arch and others only let members of the autologin group sign in without a password.
+    if [ -z "$root" ] && getent group autologin > /dev/null 2>&1; then gpasswd -a "$user" autologin > /dev/null; fi
+    ;;
+  greetd)
+    # Only the first sign-in after boot; logging out shows the normal greeter.
+    ini_set "$root/etc/greetd/config.toml" initial_session command "\"$command\""
+    ini_set "$root/etc/greetd/config.toml" initial_session user "\"$user\""
+    ;;
+  getty)
+    agetty=$(command -v agetty || echo /sbin/agetty)
+    mkdir -p "$root/etc/systemd/system/getty@tty1.service.d" "$root/etc/profile.d"
+    printf '[Service]\nExecStart=\nExecStart=-%s -o "-p -f -- \\\\u" --noclear --autologin %s %%I $TERM\n' \
+      "$agetty" "$user" > "$root/etc/systemd/system/getty@tty1.service.d/qs-launcher.conf"
+    # Runs the session once from the first console's login shell; leaving it gives the shell.
+    cat > "$root/etc/profile.d/qs-launcher.sh" << EOF
+# QS Launcher: start the console session on the first console (qs-launcher-setup).
+if [ "\$(id -un)" = "$user" ] && [ "\$(tty)" = /dev/tty1 ] && [ -z "\${DISPLAY:-}\${WAYLAND_DISPLAY:-}" ]; then
+  $command
+fi
+EOF
+    [ -n "$root" ] || systemctl daemon-reload 2> /dev/null || true
+    ;;
+esac
+
+mkdir -p "$root/etc/qs-launcher"
+printf 'dm=%s\nuser=%s\nsession=%s\n' "$dm" "$user" "${session:-}" > "$state"
+say "The PC now boots into QS Launcher as $user ($dm). Undo with: sudo qs-launcher-setup --off"
+
+# What the launcher needs from the system, as reminders.
+missing=
+for tool in gamescope wpctl; do command -v "$tool" > /dev/null 2>&1 || missing="$missing $tool"; done
+[ -z "$missing" ] || say "warning: missing$missing (packages gamescope, wireplumber): the session won't start without gamescope"
+command -v umu-run > /dev/null 2>&1 || say "tip: install umu-launcher so Windows games run through Proton like on Steam"
+mem=$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo 2> /dev/null || echo 0)
+swap=$(awk '/^SwapTotal:/ { print $2 }' /proc/meminfo 2> /dev/null || echo 0)
+[ "${swap:-0}" -ge "${mem:-0}" ] || say "tip: swap is smaller than RAM; paused games are moved to swap, so make it at least $((mem / 1048576)) GB"
+[ -z "$home" ] || [ -d "$home" ] || say "warning: $user has no home folder ($home)"
