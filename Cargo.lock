@@ -2188,6 +2188,7 @@ dependencies = [
  "qs-core",
  "qs-platform",
  "windows",
+ "windows-core",
  "windows-link 0.101.0",
  "windows-sys 0.101.0",
 ]

@@ -83,12 +83,21 @@ other, and frozen games stay frozen.
   or B on Home) has **Return to desktop**, which brings the taskbar back; showing Home again
   hides it. Power also has Sleep, Power off and keep my games, Restart and Shut down.
 - **Home** shows the selected game's key art and logo, a Quick Resume row (running and paused
-  games with their last frame) and your library: Steam, Epic and GOG games are found
-  automatically. Add other games or hide some in `library.toml` (Settings > Add or hide games).
+  games with their last frame) and Quick picks (your most recently played games). The last tile,
+  or **View**, opens the **Library**: every game in a grid, including Steam games you own but
+  haven't installed. LB/RB filter it (Installed, All, Not installed, genres), View sorts it and Y
+  searches with an on-screen keyboard. Steam, Epic and GOG games are found automatically; add
+  other games or hide some in `library.toml` (Settings > Add or hide games).
+- **Installing** a Steam game: press A on it in the Library. Steam's install dialog opens with
+  the controller working as a mouse; pick a drive and Install, and QS Launcher comes back. The
+  download's progress shows on Home, and a message says when the game is ready.
+- **Quick settings** (Settings, and the Guide panel over a game): sound output, volume,
+  brightness and the controller mouse (left stick moves, A clicks, B right-clicks, Y opens a
+  keyboard, Guide turns it off). The controller's battery shows next to the clock.
 - **Resuming** zooms from the game's card into its last frame and holds it until the game is
   running again, so the desktop never shows in between.
 - **A** plays or resumes, **X** closes a game (press twice), **Y** opens Settings, **B** opens
-  Power. Keyboard: arrows, Enter, Esc, Delete, F1, F2. The mouse works too.
+  Power. Keyboard: arrows, Enter, Esc, Delete, F1, F2, Tab (View), Page Up/Down (LB/RB). The mouse works too.
 - **Guide button** in a game (or hold **View + Menu**, or press **Alt+F5**) pauses the game and
   opens the quick menu beside its last frame: Resume, Home, Close, switch to another game,
   Power off. Guide or B returns to the game. Starting another game pauses the one you were

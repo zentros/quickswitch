@@ -4,6 +4,7 @@
 //! library cache), Epic (`.item` manifests), GOG (registry), and `library.toml` in the config
 //! folder for manual entries and hidden games.
 
+pub mod appinfo;
 pub mod vdf;
 
 use serde::{Deserialize, Serialize};
@@ -58,6 +59,16 @@ pub struct Game {
     pub logo: Option<PathBuf>,
     /// Unix seconds; 0 = never or unknown.
     pub last_played: u64,
+    /// False for a game you own but haven't installed (its launch installs it).
+    #[serde(default = "yes")]
+    pub installed: bool,
+    /// Genres, as the store names them ("Action", "Racing"...).
+    #[serde(default)]
+    pub genres: Vec<String>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// `library.toml`: games added by hand, and games to hide.
@@ -133,6 +144,8 @@ pub fn scan(user_library: &Path) -> Vec<Game> {
             hero: None,
             logo: None,
             last_played: 0,
+            installed: true,
+            genres: Vec::new(),
         });
     }
     games.retain(|g| !user.hidden.contains(&g.id));
@@ -335,28 +348,125 @@ pub mod steam {
             hero,
             logo,
             last_played: app.str("LastPlayed").and_then(|t| t.parse().ok()).unwrap_or(0),
+            installed: true,
+            genres: Vec::new(),
         })
     }
 
-    pub fn scan() -> Vec<Game> {
-        let Some(steam) = steam_dir() else { return Vec::new() };
-        let mut games: Vec<Game> = Vec::new();
-        for lib in library_dirs(&steam) {
+    /// Every `appmanifest_*.acf` in every library folder: (library folder, file text).
+    fn manifests(steam: &Path) -> Vec<(PathBuf, String)> {
+        let mut out = Vec::new();
+        for lib in library_dirs(steam) {
             let Ok(entries) = std::fs::read_dir(lib.join("steamapps")) else { continue };
             for e in entries.flatten() {
                 let name = e.file_name().to_string_lossy().into_owned();
-                if !(name.starts_with("appmanifest_") && name.ends_with(".acf")) {
-                    continue;
-                }
-                if let Ok(text) = std::fs::read_to_string(e.path())
-                    && let Some(g) = read_manifest(&steam, &lib, &text)
-                    && !games.iter().any(|x| x.id == g.id)
+                if name.starts_with("appmanifest_")
+                    && name.ends_with(".acf")
+                    && let Ok(text) = std::fs::read_to_string(e.path())
                 {
-                    games.push(g);
+                    out.push((lib.clone(), text));
                 }
             }
         }
+        out
+    }
+
+    fn genres(info: Option<&appinfo::AppInfo>) -> Vec<String> {
+        info.map(|a| a.genres.iter().filter_map(|g| appinfo::genre_name(*g)).map(str::to_string).collect())
+            .unwrap_or_default()
+    }
+
+    /// Installed games, then games in the Steam library that aren't installed (Steam keeps art
+    /// for every game in the library; `appinfo.vdf` says which of those are games).
+    pub fn scan() -> Vec<Game> {
+        let Some(steam) = steam_dir() else { return Vec::new() };
+        let info = appinfo::load(&steam);
+        let mut games: Vec<Game> = Vec::new();
+        let mut known: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (lib, text) in manifests(&steam) {
+            // Anything with a manifest (installed or downloading) isn't offered for install.
+            if let Some(id) = vdf::parse(&text).get("AppState").and_then(|a| a.str("appid")) {
+                known.insert(id.to_string());
+            }
+            if let Some(mut g) = read_manifest(&steam, &lib, &text)
+                && !games.iter().any(|x| x.id == g.id)
+            {
+                let appid = g.id.trim_start_matches("steam:").parse().ok();
+                g.genres = genres(appid.and_then(|a| info.get(&a)));
+                games.push(g);
+            }
+        }
+        let Ok(cache) = std::fs::read_dir(steam.join("appcache").join("librarycache")) else { return games };
+        for e in cache.flatten() {
+            let id = e.file_name().to_string_lossy().into_owned();
+            let Ok(appid) = id.parse::<u32>() else { continue };
+            let Some(app) = info.get(&appid) else { continue };
+            if app.kind != "game" || app.name.is_empty() || known.contains(&id) || is_tool(&app.name) {
+                continue;
+            }
+            let Art { cover, banner, hero, logo } = art(&steam, &id);
+            games.push(Game {
+                id: format!("steam:{id}"),
+                title: app.name.clone(),
+                source: Source::Steam,
+                install_dir: None,
+                launch: Launch::Uri(format!("steam://install/{id}")),
+                cover,
+                banner,
+                hero,
+                logo,
+                last_played: 0,
+                installed: false,
+                genres: genres(Some(app)),
+            });
+        }
         games
+    }
+
+    /// A Steam download or update in progress.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Download {
+        pub id: String,
+        pub title: String,
+        pub done: u64,
+        pub total: u64,
+        pub paused: bool,
+        /// An update to a game that is already installed (it stays playable meanwhile).
+        pub update: bool,
+    }
+
+    /// Reads one manifest's download state, or `None` if nothing is being downloaded.
+    pub fn read_download(text: &str) -> Option<Download> {
+        let v = vdf::parse(text);
+        let app = v.get("AppState")?;
+        let flags: u32 = app.str("StateFlags").and_then(|f| f.parse().ok()).unwrap_or(0);
+        // Update running / started, preallocating, downloading, staging, committing.
+        const ACTIVE: u32 = 256 | 1024 | 524_288 | 1_048_576 | 2_097_152 | 4_194_304;
+        let installed = flags & 4 != 0;
+        // A new install shows even while queued or paused; an update to an installed game only
+        // while Steam is actually working on it (Steam keeps many updates waiting).
+        if installed && (flags & ACTIVE == 0 || flags & 512 != 0) {
+            return None;
+        }
+        let num = |k: &str| app.str(k).and_then(|x| x.parse::<u64>().ok()).unwrap_or(0);
+        let name = app.str("name").unwrap_or("A game").to_string();
+        if is_tool(&name) {
+            return None;
+        }
+        Some(Download {
+            id: format!("steam:{}", app.str("appid")?),
+            title: name,
+            done: num("BytesDownloaded"),
+            total: num("BytesToDownload"),
+            paused: flags & 512 != 0,
+            update: installed,
+        })
+    }
+
+    /// Everything Steam is downloading or has queued.
+    pub fn downloads() -> Vec<Download> {
+        let Some(steam) = steam_dir() else { return Vec::new() };
+        manifests(&steam).iter().filter_map(|(_, t)| read_download(t)).collect()
     }
 }
 
@@ -402,6 +512,8 @@ pub mod epic {
             hero: None,
             logo: None,
             last_played: 0,
+            installed: true,
+            genres: Vec::new(),
         })
     }
 
@@ -446,6 +558,8 @@ pub mod gog {
                 hero: None,
                 logo: None,
                 last_played: 0,
+                installed: true,
+                genres: Vec::new(),
             });
         }
         games
@@ -485,6 +599,23 @@ mod tests {
     }
 
     #[test]
+    fn steam_downloads_are_read() {
+        let m = |flags: &str| {
+            format!(
+                r#""AppState" {{ "appid" "9" "name" "Game" "StateFlags" "{flags}"
+                "BytesToDownload" "1000" "BytesDownloaded" "250" }}"#
+            )
+        };
+        let d = steam::read_download(&m("1026")).unwrap();
+        assert_eq!((d.done, d.total, d.paused, d.update), (250, 1000, false, false));
+        assert!(steam::read_download(&m("4")).is_none());
+        assert!(steam::read_download(&m("1538")).unwrap().paused); // new install, paused
+        assert!(steam::read_download(&m("6")).is_none()); // update waiting
+        assert!(steam::read_download(&m("1542")).is_none()); // update paused
+        assert!(steam::read_download(&m("1030")).unwrap().update); // update downloading
+    }
+
+    #[test]
     fn epic_plugins_are_skipped_games_kept() {
         let plugin = r#"{"DisplayName":"Fab UE Plugin","InstallLocation":"D:\\UE","LaunchExecutable":"",
             "AppName":"FabPlugin","AppCategories":["plugins"]}"#;
@@ -509,6 +640,8 @@ mod tests {
             hero: None,
             logo: None,
             last_played: 0,
+            installed: true,
+            genres: Vec::new(),
         };
         let games = vec![g("a", r"D:\Games\A"), g("ab", r"D:\Games\A\B"), g("c", r"D:\Games\C")];
         let found = |p: &str| game_for_exe(&games, Path::new(p)).map(|g| g.id.as_str());

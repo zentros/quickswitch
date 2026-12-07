@@ -5,7 +5,10 @@
 #![cfg(windows)]
 
 pub mod audio;
+pub mod battery;
 pub mod desktop;
+pub mod display;
+pub mod pointer;
 pub mod system;
 
 use qs_core::deny;

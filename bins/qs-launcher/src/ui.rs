@@ -63,6 +63,30 @@ const I_SAVE: &str = "\u{E74E}";
 const I_BOOT: &str = "\u{E7FC}";
 const I_TRAY: &str = "\u{E8A7}";
 const I_BACKDROP: &str = "\u{E7F8}";
+const I_LIBRARY: &str = "\u{E8F1}";
+const I_SEARCH: &str = "\u{E721}";
+const I_DOWNLOAD: &str = "\u{E896}";
+const I_VOLUME: &str = "\u{E767}";
+const I_MUTE: &str = "\u{E74F}";
+const I_SPEAKER: &str = "\u{E7F5}";
+const I_BRIGHTNESS: &str = "\u{E706}";
+const I_MOUSE: &str = "\u{E962}";
+const I_BACKSPACE: &str = "\u{E750}";
+
+/// Segoe battery glyphs: 0–90 % in tens, then full.
+fn battery_glyph(percent: u8) -> &'static str {
+    const G: [&str; 11] = [
+        "\u{E850}", "\u{E851}", "\u{E852}", "\u{E853}", "\u{E854}", "\u{E855}", "\u{E856}", "\u{E857}", "\u{E858}",
+        "\u{E859}", "\u{E83F}",
+    ];
+    G[(usize::from(percent.min(100)) + 5) / 10]
+}
+
+/// How many games Home offers under Quick picks.
+const PICKS: usize = 10;
+/// The on-screen keyboard: four rows of ten keys, then Space, Delete, Clear and Done.
+const KEYS: [&str; 4] = ["1234567890", "qwertyuiop", "asdfghjkl-", "zxcvbnm'.&"];
+const KEY_ROW: [&str; 4] = ["Space", "Delete", "Clear", "Done"];
 
 /// A second press within this time confirms closing a game, restarting or shutting down.
 /// Controller presses older than this when the UI gets to them are dropped.
@@ -233,7 +257,19 @@ enum Focus {
     /// 0 = settings, 1 = power.
     Header(usize),
     Resume(usize),
-    Library(usize),
+    /// Home's Quick picks; one past the last pick is the "All games" tile.
+    Pick(usize),
+    /// The Library's search box (0) and filters (1...).
+    Tab(usize),
+    /// The Library's grid.
+    Grid(usize),
+}
+
+/// The two full screens shown in `Mode::Home`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Screen {
+    Home,
+    Library,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -241,6 +277,8 @@ enum Overlay {
     None,
     Settings,
     Power,
+    /// The on-screen keyboard, typing into the Library search.
+    Keyboard,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -251,6 +289,13 @@ enum Item {
     Switch(u64),
     BootToggle,
     BackdropToggle,
+    /// Sound output: A or left/right switches.
+    Audio,
+    /// Left/right changes, A mutes.
+    Volume,
+    Brightness,
+    /// The controller drives the mouse.
+    Pointer,
     Refresh,
     EditLibrary,
     TrayApp,
@@ -264,6 +309,8 @@ enum Item {
 /// Something under the mouse this frame, and what clicking it does.
 enum Click {
     Focus(Focus),
+    /// A key of the on-screen keyboard (row, column).
+    Key(usize, usize),
     Menu(usize),
     Backdrop,
     Dismiss,
@@ -275,11 +322,29 @@ struct App {
     input: Receiver<(Button, Instant)>,
     _hotkeys: Option<GlobalHotKeyManager>,
     focus: Focus,
+    screen: Screen,
     last_resume: usize,
-    last_library: usize,
+    last_pick: usize,
+    last_grid: usize,
     /// What the focus is on, so it stays on the same game when the rows reorder.
     focus_session: Option<u64>,
     focus_game: Option<String>,
+    /// Home's Quick picks and the Library's grid, as indices into `games` (rebuilt every frame).
+    picks: Vec<usize>,
+    grid: Vec<usize>,
+    /// Library filters: Installed, All, Not installed, then genres.
+    tabs: Vec<String>,
+    tab_name: String,
+    sort_az: bool,
+    query: String,
+    /// Columns in the Library grid as last drawn (for moving up and down).
+    grid_cols: usize,
+    /// The key the on-screen keyboard's focus is on (row, column).
+    kb: (usize, usize),
+    /// Last brightness set from the menus (the screen keeps it).
+    brightness: f32,
+    devices: crate::shell::Devices,
+    downloads: Vec<qs_library::steam::Download>,
     overlay: Overlay,
     overlay_since: Instant,
     sel: usize,
@@ -354,15 +419,66 @@ impl App {
     fn panel_items(&self, id: u64) -> Vec<Item> {
         let mut items = vec![Item::BackToGame(id), Item::Home(id), Item::Close(id)];
         items.extend(self.views.iter().filter(|v| v.id != id).map(|v| Item::Switch(v.id)));
-        items.push(Item::PowerOff);
+        items.extend([Item::Audio, Item::Volume, Item::Brightness, Item::Pointer, Item::PowerOff]);
         items
     }
 
     fn overlay_items(&self) -> Vec<Item> {
         match self.overlay {
-            Overlay::Settings => vec![Item::BootToggle, Item::BackdropToggle, Item::Refresh, Item::EditLibrary, Item::TrayApp],
+            Overlay::Settings => vec![
+                Item::Audio,
+                Item::Volume,
+                Item::Brightness,
+                Item::Pointer,
+                Item::BootToggle,
+                Item::BackdropToggle,
+                Item::Refresh,
+                Item::EditLibrary,
+                Item::TrayApp,
+            ],
             Overlay::Power => vec![Item::Desktop, Item::Sleep, Item::PowerOff, Item::Restart, Item::ShutDown],
-            Overlay::None => vec![],
+            Overlay::None | Overlay::Keyboard => vec![],
+        }
+    }
+
+    /// The sound output in use, and the next one.
+    fn outputs_now_next(&self) -> (Option<String>, Option<String>) {
+        let o = &self.devices.outputs;
+        let cur = o.iter().position(|x| x.default);
+        let next = match cur {
+            Some(i) if o.len() > 1 => Some(o[(i + 1) % o.len()].id.clone()),
+            None => o.first().map(|x| x.id.clone()),
+            _ => None,
+        };
+        (cur.map(|i| o[i].name.clone()), next)
+    }
+
+    /// Left/right on a menu row that has a value.
+    fn adjust(&mut self, item: &Item, dir: i32) {
+        match item {
+            Item::Audio => self.activate(Item::Audio),
+            Item::Volume => {
+                let v = ((self.devices.volume * 20.0).round() + dir as f32).clamp(0.0, 20.0) / 20.0;
+                self.devices.volume = v;
+                self.devices.muted = false;
+                self.spawn(move |s| {
+                    if let Err(e) = qs_platform_windows::audio::set_volume(v) {
+                        s.say(format!("Couldn't change the volume: {e}"));
+                    }
+                });
+            }
+            Item::Brightness => {
+                let min = qs_platform_windows::display::MIN_BRIGHTNESS;
+                let b = ((self.brightness * 10.0).round() + dir as f32).clamp(min * 10.0, 10.0) / 10.0;
+                self.brightness = b;
+                self.spawn(move |s| {
+                    if let Err(e) = qs_platform_windows::display::set_brightness(s.window(), b) {
+                        s.say(format!("Couldn't change the brightness: {e}"));
+                    }
+                });
+            }
+            Item::Pointer | Item::BootToggle | Item::BackdropToggle => self.activate(item.clone()),
+            _ => {}
         }
     }
 
@@ -383,6 +499,28 @@ impl App {
                 I_BACKDROP,
                 "Stay behind games".into(),
                 Some(if self.backdrop { "On: the desktop never shows" } else { "Off" }.into()),
+            ),
+            Item::Audio => {
+                let (cur, _) = self.outputs_now_next();
+                let n = self.devices.outputs.len();
+                let sub = if n > 1 { "A switches to the next one" } else { "The only sound output" };
+                (I_SPEAKER, format!("Sound: {}", cur.unwrap_or_else(|| "none".into())), Some(sub.into()))
+            }
+            Item::Volume => {
+                let pct = (self.devices.volume * 100.0).round() as u32;
+                let glyph = if self.devices.muted { I_MUTE } else { I_VOLUME };
+                let label = if self.devices.muted { "Volume: muted".to_string() } else { format!("Volume: {pct}%") };
+                (glyph, label, Some("Left and right change it, A mutes".into()))
+            }
+            Item::Brightness => (
+                I_BRIGHTNESS,
+                format!("Brightness: {}%", (self.brightness * 100.0).round() as u32),
+                Some("Left and right change it".into()),
+            ),
+            Item::Pointer => (
+                I_MOUSE,
+                format!("Controller mouse: {}", if self.shell.pointer() { "On" } else { "Off" }),
+                Some("Stick moves, A clicks, B right-clicks, Y keyboard. Guide to stop".into()),
             ),
             Item::Refresh => (I_REFRESH, "Refresh library".into(), None),
             Item::EditLibrary => (I_EDIT, "Add or hide games".into(), Some("Opens library.toml".into())),
@@ -438,6 +576,36 @@ impl App {
                 drop(core);
                 if let Err(e) = saved {
                     self.shell.say(e);
+                }
+            }
+            Item::Audio => {
+                let (_, next) = self.outputs_now_next();
+                if let Some(id) = next {
+                    for o in &mut self.devices.outputs {
+                        o.default = o.id == id;
+                    }
+                    self.spawn(move |s| match qs_platform_windows::audio::set_default_output(&id) {
+                        Ok(()) => s.poll_devices(false),
+                        Err(e) => s.say(format!("Couldn't switch the sound output: {e}")),
+                    });
+                }
+            }
+            Item::Volume => {
+                let muted = !self.devices.muted;
+                self.devices.muted = muted;
+                self.spawn(move |s| {
+                    if let Err(e) = qs_platform_windows::audio::set_output_muted(muted) {
+                        s.say(format!("Couldn't mute: {e}"));
+                    }
+                });
+            }
+            // A: dim to 60 %, or back to full.
+            Item::Brightness => self.adjust(&Item::Brightness, if self.brightness < 1.0 { 10 } else { -4 }),
+            Item::Pointer => {
+                let on = !self.shell.pointer();
+                self.shell.set_pointer(on, false);
+                if on {
+                    self.shell.say("Controller mouse on: Guide turns it off");
                 }
             }
             Item::Refresh => self.spawn(|s| {
@@ -514,6 +682,9 @@ impl App {
             (Key::Delete, Button::X),
             (Key::F1, Button::Y),
             (Key::F2, Button::Menu),
+            (Key::Tab, Button::View),
+            (Key::PageUp, Button::Lb),
+            (Key::PageDown, Button::Rb),
         ];
         ctx.input(|i| map.iter().filter(|(k, _)| i.key_pressed(*k)).map(|(_, b)| *b).collect())
     }
@@ -528,17 +699,25 @@ impl App {
                 self.last_resume = i;
                 self.focus_session = self.views.get(i).map(|v| v.id);
             }
-            Focus::Library(i) => {
-                self.last_library = i;
-                self.focus_game = self.games.get(i).map(|g| g.id.clone());
+            Focus::Pick(i) => {
+                self.last_pick = i;
+                self.focus_game = self.picks.get(i).map(|&g| self.games[g].id.clone());
             }
-            Focus::Header(_) => {}
+            Focus::Grid(i) => {
+                self.last_grid = i;
+                self.focus_game = self.grid.get(i).map(|&g| self.games[g].id.clone());
+            }
+            Focus::Header(_) | Focus::Tab(_) => {}
         }
     }
 
     /// The rows were rebuilt (a game paused, the library refreshed): keep the focus on the same
     /// game rather than the same position.
     fn follow_focus(&mut self) {
+        let want = self.focus_game.clone();
+        let find = |list: &[usize], games: &[Game]| {
+            want.as_deref().and_then(|id| list.iter().position(|&g| games.get(g).is_some_and(|x| x.id == id)))
+        };
         match self.focus {
             Focus::Resume(i) => {
                 if let Some(j) = self.focus_session.and_then(|id| self.views.iter().position(|v| v.id == id))
@@ -548,16 +727,110 @@ impl App {
                     self.last_resume = j;
                 }
             }
-            Focus::Library(i) => {
-                let want = self.focus_game.as_deref();
-                if let Some(j) = want.and_then(|id| self.games.iter().position(|g| g.id == id))
+            Focus::Pick(i) if i < self.picks.len() => {
+                if let Some(j) = find(&self.picks, &self.games)
                     && j != i
                 {
-                    self.focus = Focus::Library(j);
-                    self.last_library = j;
+                    self.focus = Focus::Pick(j);
+                    self.last_pick = j;
                 }
             }
-            Focus::Header(_) => {}
+            Focus::Grid(i) => {
+                if let Some(j) = find(&self.grid, &self.games)
+                    && j != i
+                {
+                    self.focus = Focus::Grid(j);
+                    self.last_grid = j;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Home's Quick picks, the Library's filters and its grid, from the library as it is now.
+    fn rebuild_lists(&mut self) {
+        let games = &self.games;
+        // The library comes most recently played first.
+        self.picks = (0..games.len()).filter(|&i| games[i].installed).take(PICKS).collect();
+        let mut genres: HashMap<&str, usize> = HashMap::new();
+        for g in games {
+            for x in &g.genres {
+                *genres.entry(x.as_str()).or_default() += 1;
+            }
+        }
+        let mut by_count: Vec<(&str, usize)> = genres.into_iter().collect();
+        by_count.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        let mut tabs: Vec<String> = ["Installed", "All", "Not installed"].map(String::from).to_vec();
+        tabs.extend(by_count.into_iter().map(|(g, _)| g.to_string()));
+        if !tabs.contains(&self.tab_name) {
+            self.tab_name = tabs[0].clone();
+        }
+        let words: Vec<String> = self.query.to_lowercase().split_whitespace().map(String::from).collect();
+        let tab = self.tab_name.as_str();
+        let mut grid: Vec<usize> = (0..games.len())
+            .filter(|&i| {
+                let g = &games[i];
+                let shown = match tab {
+                    "Installed" => g.installed,
+                    "All" => true,
+                    "Not installed" => !g.installed,
+                    genre => g.genres.iter().any(|x| x == genre),
+                };
+                let title = g.title.to_lowercase();
+                shown && words.iter().all(|w| title.contains(w.as_str()))
+            })
+            .collect();
+        if self.sort_az {
+            grid.sort_by_cached_key(|&i| games[i].title.to_lowercase());
+        } else {
+            // Installed games first (most recently played first), then the rest by name.
+            grid.sort_by_key(|&i| !games[i].installed);
+        }
+        self.tabs = tabs;
+        self.grid = grid;
+    }
+
+    fn tab_index(&self) -> usize {
+        self.tabs.iter().position(|t| *t == self.tab_name).unwrap_or(0)
+    }
+
+    fn set_tab(&mut self, i: usize) {
+        if let Some(t) = self.tabs.get(i) {
+            self.tab_name = t.clone();
+            self.last_grid = 0;
+            self.rebuild_lists();
+        }
+    }
+
+    fn open_library(&mut self) {
+        self.screen = Screen::Library;
+        self.mode_since = Instant::now();
+        self.rebuild_lists();
+        let f = if self.grid.is_empty() { Focus::Tab(self.tab_index() + 1) } else { Focus::Grid(0) };
+        self.set_focus(f);
+    }
+
+    fn close_library(&mut self) {
+        self.screen = Screen::Home;
+        self.mode_since = Instant::now();
+        let n = self.picks.len();
+        self.set_focus(Focus::Pick(n));
+    }
+
+    /// A on a library game: resume it, play it, or install it.
+    fn play_or_install(&mut self, game: Game, from: Focus) {
+        if let Some(id) = self.session_of(&game) {
+            self.zoom_from = self.tile_rects.get(&from).copied();
+            self.load_frame(id);
+        }
+        if game.installed {
+            self.spawn(move |s| s.play(&game));
+        } else if self.downloads.iter().any(|d| d.id == game.id) {
+            self.shell.say(format!("{} is downloading", game.title));
+        } else if game.source == qs_library::Source::Steam {
+            self.spawn(move |s| s.install(&game));
+        } else {
+            self.shell.say(format!("Install {} from {}", game.title, game.source.label()));
         }
     }
 
@@ -578,17 +851,16 @@ impl App {
         }
         match self.mode.clone() {
             Mode::Away | Mode::Resuming { .. } => {}
-            Mode::Launching { .. } => {
-                match b {
-                    Button::B => self.shell.cancel_launch(),
-                    Button::X => self.spawn(|s| s.show_store()),
-                    _ => {}
-                }
-            }
+            Mode::Launching { .. } => match b {
+                Button::B => self.shell.cancel_launch(),
+                Button::X => self.spawn(|s| s.show_store()),
+                _ => {}
+            },
             Mode::Panel { id } => {
                 let items = self.panel_items(id);
                 self.menu_button(b, &items, |me| me.spawn(move |s| s.back_to_game(id)));
             }
+            Mode::Home if self.overlay == Overlay::Keyboard => self.keyboard_button(b),
             Mode::Home if self.overlay != Overlay::None => {
                 let items = self.overlay_items();
                 if matches!(b, Button::Y | Button::Menu) {
@@ -597,7 +869,115 @@ impl App {
                     self.menu_button(b, &items, |me| me.overlay = Overlay::None);
                 }
             }
+            Mode::Home if self.screen == Screen::Library => self.library_button(b),
             Mode::Home => self.home_button(b),
+        }
+    }
+
+    /// The key under the keyboard's focus.
+    fn key_at(&self) -> &'static str {
+        let (r, c) = self.kb;
+        match KEYS.get(r) {
+            Some(row) => &row[c..=c],
+            None => KEY_ROW[c.min(3)],
+        }
+    }
+
+    fn type_key(&mut self, key: &str) {
+        match key {
+            "Space" => self.query.push(' '),
+            "Delete" => {
+                self.query.pop();
+            }
+            "Clear" => self.query.clear(),
+            "Done" => self.overlay = Overlay::None,
+            k => self.query.push_str(k),
+        }
+        self.last_grid = 0;
+        self.rebuild_lists();
+    }
+
+    fn keyboard_button(&mut self, b: Button) {
+        let (r, c) = self.kb;
+        match b {
+            Button::Up if r > 0 => self.kb = (r - 1, if r == 4 { (c * 10 / 4 + 1).min(9) } else { c }),
+            Button::Down if r < 4 => self.kb = (r + 1, if r == 3 { c * 4 / 10 } else { c }),
+            Button::Left => self.kb.1 = c.saturating_sub(1),
+            Button::Right => self.kb.1 = (c + 1).min(if r == 4 { 3 } else { 9 }),
+            Button::A => {
+                let k = self.key_at();
+                self.type_key(k);
+            }
+            Button::X => self.type_key("Delete"),
+            Button::Y => self.type_key("Space"),
+            Button::B | Button::Menu => self.overlay = Overlay::None,
+            _ => {}
+        }
+    }
+
+    fn library_button(&mut self, b: Button) {
+        let n = self.grid.len();
+        let cols = self.grid_cols.max(1);
+        let ntabs = self.tabs.len();
+        match (self.focus, b) {
+            (_, Button::B) => self.close_library(),
+            (_, Button::Y) => self.open_overlay(Overlay::Keyboard),
+            (_, Button::Menu) => self.open_overlay(Overlay::Settings),
+            (_, Button::View) => {
+                self.sort_az = !self.sort_az;
+                self.last_grid = 0;
+                self.rebuild_lists();
+                self.shell.say(if self.sort_az { "Sorted A to Z" } else { "Sorted by recently played" });
+            }
+            (_, Button::Lb | Button::Rb) => {
+                let i = self.tab_index();
+                let j = if b == Button::Lb { i.saturating_sub(1) } else { (i + 1).min(ntabs.saturating_sub(1)) };
+                self.set_tab(j);
+                if matches!(self.focus, Focus::Tab(_)) {
+                    self.set_focus(Focus::Tab(j + 1));
+                } else if !self.grid.is_empty() {
+                    self.set_focus(Focus::Grid(0));
+                }
+            }
+            (Focus::Tab(0), Button::A) => self.open_overlay(Overlay::Keyboard),
+            (Focus::Tab(i), Button::A) => self.set_tab(i - 1),
+            (Focus::Tab(i), Button::Left) => {
+                let j = i.saturating_sub(1);
+                if j > 0 {
+                    self.set_tab(j - 1);
+                }
+                self.set_focus(Focus::Tab(j));
+            }
+            (Focus::Tab(i), Button::Right) => {
+                let j = (i + 1).min(ntabs);
+                self.set_tab(j - 1);
+                self.set_focus(Focus::Tab(j));
+            }
+            (Focus::Tab(_), Button::Down) if n > 0 => self.set_focus(Focus::Grid(self.last_grid.min(n - 1))),
+            (Focus::Tab(_), Button::Up) => self.set_focus(Focus::Header(1)),
+            (Focus::Header(i), Button::Left) => self.set_focus(Focus::Header(i.saturating_sub(1))),
+            (Focus::Header(i), Button::Right) => self.set_focus(Focus::Header((i + 1).min(1))),
+            (Focus::Header(_), Button::Down) => self.set_focus(Focus::Tab(self.tab_index() + 1)),
+            (Focus::Header(0), Button::A) => self.open_overlay(Overlay::Settings),
+            (Focus::Header(_), Button::A) => self.open_overlay(Overlay::Power),
+            (Focus::Grid(i), Button::Left) if i % cols > 0 => self.set_focus(Focus::Grid(i - 1)),
+            (Focus::Grid(i), Button::Right) if i % cols + 1 < cols && i + 1 < n => self.set_focus(Focus::Grid(i + 1)),
+            (Focus::Grid(i), Button::Up) if i >= cols => self.set_focus(Focus::Grid(i - cols)),
+            (Focus::Grid(_), Button::Up) => self.set_focus(Focus::Tab(self.tab_index() + 1)),
+            (Focus::Grid(i), Button::Down) if i + cols < n => self.set_focus(Focus::Grid(i + cols)),
+            // Last row: down goes to the last game if the row below is short.
+            (Focus::Grid(i), Button::Down) if (i / cols + 1) * cols < n => self.set_focus(Focus::Grid(n - 1)),
+            (Focus::Grid(i), Button::A) => {
+                if let Some(g) = self.grid.get(i).map(|&g| self.games[g].clone()) {
+                    self.play_or_install(g, Focus::Grid(i));
+                }
+            }
+            (Focus::Grid(i), Button::X) => {
+                if let Some(id) = self.grid.get(i).and_then(|&g| self.session_of(&self.games[g])) {
+                    self.activate(Item::Close(id));
+                }
+            }
+            _ => {}
         }
     }
 
@@ -610,18 +990,25 @@ impl App {
                     self.activate(item);
                 }
             }
+            Button::Left | Button::Right => {
+                if let Some(item) = items.get(self.sel).cloned() {
+                    self.adjust(&item, if b == Button::Left { -1 } else { 1 });
+                }
+            }
             Button::B => back(self),
             _ => {}
         }
     }
 
     fn home_button(&mut self, b: Button) {
-        let (nr, nl) = (self.views.len(), self.games.len());
+        // The picks row ends with the "All games" tile.
+        let (nr, nl) = (self.views.len(), self.picks.len() + 1);
         let first_row =
-            if nr > 0 { Focus::Resume(self.last_resume.min(nr - 1)) } else { Focus::Library(self.last_library) };
+            if nr > 0 { Focus::Resume(self.last_resume.min(nr - 1)) } else { Focus::Pick(self.last_pick.min(nl - 1)) };
         match (self.focus, b) {
             (_, Button::Y) => self.open_overlay(Overlay::Settings),
             (_, Button::B | Button::Menu) => self.open_overlay(Overlay::Power),
+            (_, Button::View) => self.open_library(),
             (Focus::Header(i), Button::Left) => self.set_focus(Focus::Header(i.saturating_sub(1))),
             (Focus::Header(i), Button::Right) => self.set_focus(Focus::Header((i + 1).min(1))),
             (Focus::Header(_), Button::Down) => self.set_focus(first_row),
@@ -630,7 +1017,7 @@ impl App {
             (Focus::Resume(i), Button::Left) => self.set_focus(Focus::Resume(i.saturating_sub(1))),
             (Focus::Resume(i), Button::Right) => self.set_focus(Focus::Resume((i + 1).min(nr.saturating_sub(1)))),
             (Focus::Resume(_), Button::Up) => self.set_focus(Focus::Header(1)),
-            (Focus::Resume(_), Button::Down) if nl > 0 => self.set_focus(Focus::Library(self.last_library.min(nl - 1))),
+            (Focus::Resume(_), Button::Down) => self.set_focus(Focus::Pick(self.last_pick.min(nl - 1))),
             (Focus::Resume(i), Button::A) => {
                 if let Some(v) = self.views.get(i) {
                     let id = v.id;
@@ -644,23 +1031,20 @@ impl App {
                     self.activate(Item::Close(id));
                 }
             }
-            (Focus::Library(i), Button::Left) => self.set_focus(Focus::Library(i.saturating_sub(1))),
-            (Focus::Library(i), Button::Right) => self.set_focus(Focus::Library((i + 1).min(nl.saturating_sub(1)))),
-            (Focus::Library(_), Button::Up) => {
+            (Focus::Pick(i), Button::Left) => self.set_focus(Focus::Pick(i.saturating_sub(1))),
+            (Focus::Pick(i), Button::Right) => self.set_focus(Focus::Pick((i + 1).min(nl - 1))),
+            (Focus::Pick(_), Button::Up) => {
                 self.set_focus(if nr > 0 { Focus::Resume(self.last_resume.min(nr - 1)) } else { Focus::Header(1) })
             }
-            (Focus::Library(i), Button::A) => {
-                if let Some(g) = self.games.get(i).cloned() {
-                    if let Some(id) = self.session_of(&g) {
-                        self.zoom_from = self.tile_rects.get(&Focus::Library(i)).copied();
-                        self.load_frame(id);
-                    }
-                    self.spawn(move |s| s.play(&g));
+            (Focus::Pick(i), Button::A) => match self.picks.get(i) {
+                Some(&g) => {
+                    let g = self.games[g].clone();
+                    self.play_or_install(g, Focus::Pick(i));
                 }
-            }
-            (Focus::Library(i), Button::X) => {
-                let id = self.games.get(i).and_then(|g| self.session_of(g));
-                if let Some(id) = id {
+                None => self.open_library(),
+            },
+            (Focus::Pick(i), Button::X) => {
+                if let Some(id) = self.picks.get(i).and_then(|&g| self.session_of(&self.games[g])) {
                     self.activate(Item::Close(id));
                 }
             }
@@ -714,12 +1098,21 @@ impl App {
         self.art.get(hero.as_deref()).or_else(|| self.art.get(banner.as_deref()))
     }
 
-    /// The background art for whatever is selected.
+    /// The library game under the focus (Quick picks or the Library grid).
+    fn focused_game(&self) -> Option<&Game> {
+        let i = match self.focus {
+            Focus::Pick(i) => *self.picks.get(i)?,
+            Focus::Grid(i) => *self.grid.get(i)?,
+            _ => return None,
+        };
+        self.games.get(i)
+    }
+
     /// The background art for the selection: `Some(None)` when it has none (fade to plain),
     /// `None` while it is still loading (keep what is showing).
     fn wanted_hero(&mut self) -> Option<Option<Pic>> {
         let game = match self.focus {
-            Focus::Library(i) => self.games.get(i).cloned(),
+            Focus::Pick(_) | Focus::Grid(_) => Some(self.focused_game()?.clone()),
             Focus::Resume(i) => {
                 let v = self.views.get(i)?.clone();
                 match self.game_of_view(&v).cloned() {
@@ -734,7 +1127,7 @@ impl App {
                     }
                 }
             }
-            Focus::Header(_) => return None,
+            Focus::Header(_) | Focus::Tab(_) => return None,
         };
         let Some(game) = game else { return Some(None) };
         let (path, blur) = match (&game.hero, game.cover.as_ref().or(game.banner.as_ref())) {
@@ -855,6 +1248,24 @@ impl App {
         x -= 18.0 * s;
         let clock_rect = p.text(pos2(x, top + 22.0 * s), Align2::RIGHT_CENTER, clock(), font(34.0 * s, "light"), TEXT);
         x = clock_rect.left() - 26.0 * s;
+        if let Some(b) = &self.devices.battery {
+            let c = if b.percent <= 15 { RED } else { TEXT };
+            let tr = p.text(
+                pos2(x, top + 22.0 * s),
+                Align2::RIGHT_CENTER,
+                format!("{}%", b.percent),
+                font(16.0 * s, "ui"),
+                c,
+            );
+            let ir = p.text(
+                pos2(tr.left() - 8.0 * s, top + 22.0 * s),
+                Align2::RIGHT_CENTER,
+                battery_glyph(b.percent),
+                font(20.0 * s, "icons"),
+                c,
+            );
+            x = ir.left() - 22.0 * s;
+        }
         if self.memory.total_phys > 0 {
             let free = self.memory.avail_phys as f64 / self.memory.total_phys as f64;
             let txt = format!("{} free", human_bytes(self.memory.avail_phys));
@@ -890,13 +1301,21 @@ impl App {
                 Button::B => (PAD_B, "B"),
                 Button::X => (PAD_X, "X"),
                 Button::Y => (PAD_Y, "Y"),
+                Button::View => (DIM, "VIEW"),
+                Button::Menu => (DIM, "MENU"),
+                Button::Lb => (DIM, "LB  RB"),
+                Button::Rb => (DIM, "RB"),
                 _ => (DIM, "="),
             };
-            let center = pos2(x + 15.0 * s, y);
-            p.circle_filled(center, 15.0 * s, with_alpha(c, alpha));
-            p.text(center, Align2::CENTER_CENTER, l, font(15.0 * s, "bold"), with_alpha(Color32::BLACK, alpha * 0.85));
+            // Face buttons are round; the others are labelled pills.
+            let w = if l.len() == 1 { 30.0 * s } else { (16.0 + 10.0 * l.len() as f32) * s };
+            let pill = Rect::from_min_size(pos2(x, y - 15.0 * s), vec2(w, 30.0 * s));
+            let center = pill.center();
+            p.rect_filled(pill, 15.0 * s, with_alpha(c, alpha));
+            let size = if l.len() == 1 { 15.0 } else { 12.0 };
+            p.text(center, Align2::CENTER_CENTER, l, font(size * s, "bold"), with_alpha(Color32::BLACK, alpha * 0.85));
             let tr = p.text(
-                pos2(center.x + 24.0 * s, y),
+                pos2(pill.right() + 9.0 * s, y),
                 Align2::LEFT_CENTER,
                 *label,
                 font(18.0 * s, "ui"),
@@ -1016,8 +1435,7 @@ impl App {
         let resume_label_y = 530.0 * s;
         let lib_label_y = if has_resume { 820.0 * s } else { resume_label_y };
         let lib_bottom = lib_label_y + 36.0 * s + ch;
-        let shift_target =
-            if matches!(self.focus, Focus::Library(_)) { (lib_bottom - 1000.0 * s).max(0.0) } else { 0.0 };
+        let shift_target = if matches!(self.focus, Focus::Pick(_)) { (lib_bottom - 1000.0 * s).max(0.0) } else { 0.0 };
         let shift = ui.ctx().animate_value_with_time(Id::unique("shift"), shift_target, 0.3);
         let y0 = r.top() - shift;
 
@@ -1072,32 +1490,31 @@ impl App {
             }
         }
 
-        row_label(p, lib_label_y, "Library", 1.0);
-        if self.games.is_empty() {
-            p.text(
-                pos2(left, y0 + lib_label_y + 44.0 * s),
-                Align2::LEFT_TOP,
-                "No games found. Install games with Steam, Epic or GOG, or add them in Settings.",
-                font(19.0 * s, "ui"),
-                DIM,
-            );
-        }
+        row_label(p, lib_label_y, "Quick picks", 1.0);
         let sel = match self.focus {
-            Focus::Library(i) => i,
-            _ => self.last_library,
+            Focus::Pick(i) => i,
+            _ => self.last_pick,
         };
-        let off = Self::row_offset(ui, "library", sel, cw, gap, view_w, self.games.len());
+        let count = self.picks.len() + 1;
+        let off = Self::row_offset(ui, "picks", sel, cw, gap, view_w, count);
         let base = if has_resume { 0.12 } else { 0.05 };
-        for (i, g) in self.games.clone().iter().enumerate() {
+        for i in 0..count {
             let x = left + i as f32 * (cw + gap) - off;
             if x > r.right() || x + cw < r.left() {
                 continue;
             }
             let appear = ease_out((appear_t - base - i as f32 * 0.035) / 0.35);
             let rect = Rect::from_min_size(pos2(x, y0 + lib_label_y + 36.0 * s), vec2(cw, ch));
-            let pic = self.art.get(g.cover.as_deref());
-            self.tile(ui, p, Focus::Library(i), rect, pic, &g.title, appear, clicks);
+            match self.picks.get(i).map(|&g| self.games[g].clone()) {
+                Some(g) => {
+                    let pic = self.art.get(g.cover.as_deref());
+                    let tr = self.tile(ui, p, Focus::Pick(i), rect, pic, &g.title, appear, clicks);
+                    self.download_bar(p, tr, &g.id, s, appear);
+                }
+                None => self.all_games_tile(ui, p, Focus::Pick(i), rect, s, appear, clicks),
+            }
         }
+        self.downloads_card(p, r, s, overlay_k);
 
         // Bottom: hints.
         gradient(
@@ -1108,29 +1525,416 @@ impl App {
             false,
         );
         let hints: Vec<(Button, &str)> = match self.focus {
-            Focus::Header(_) => vec![(Button::A, "Open"), (Button::B, "Power")],
             Focus::Resume(_) => {
-                vec![(Button::A, "Resume"), (Button::X, "Close game"), (Button::Y, "Settings"), (Button::B, "Power")]
+                vec![
+                    (Button::A, "Resume"),
+                    (Button::X, "Close game"),
+                    (Button::View, "Library"),
+                    (Button::Y, "Settings"),
+                ]
             }
-            Focus::Library(i) => {
-                let running = self.games.get(i).and_then(|g| self.shell_session_cached(g)).is_some();
+            Focus::Pick(i) if i < self.picks.len() => {
+                let running = self.focused_game().and_then(|g| self.shell_session_cached(g)).is_some();
                 if running {
                     vec![
                         (Button::A, "Resume"),
                         (Button::X, "Close game"),
+                        (Button::View, "Library"),
                         (Button::Y, "Settings"),
-                        (Button::B, "Power"),
                     ]
                 } else {
-                    vec![(Button::A, "Play"), (Button::Y, "Settings"), (Button::B, "Power")]
+                    vec![(Button::A, "Play"), (Button::View, "Library"), (Button::Y, "Settings"), (Button::B, "Power")]
                 }
             }
+            Focus::Pick(_) => vec![(Button::A, "Open library"), (Button::Y, "Settings"), (Button::B, "Power")],
+            _ => vec![(Button::A, "Open"), (Button::View, "Library"), (Button::B, "Power")],
         };
         self.hints(p, r, s, &hints, 1.0 - overlay_k);
 
         if overlay_k > 0.0 {
             p.rect_filled(r, 0.0, with_alpha(Color32::BLACK, 0.55 * overlay_k));
         }
+    }
+
+    /// A download's progress along the bottom of a game's tile.
+    fn download_bar(&self, p: &Painter, tile: Rect, id: &str, s: f32, alpha: f32) {
+        let Some(d) = self.downloads.iter().find(|d| d.id == id) else { return };
+        let frac = if d.total > 0 { (d.done as f32 / d.total as f32).clamp(0.0, 1.0) } else { 0.0 };
+        let band = Rect::from_min_max(pos2(tile.left(), tile.bottom() - 46.0 * s), tile.max);
+        gradient(p, band, Color32::TRANSPARENT, with_alpha(Color32::BLACK, 0.85 * alpha), false);
+        let bar = Rect::from_min_size(
+            pos2(tile.left() + 12.0 * s, tile.bottom() - 16.0 * s),
+            vec2(tile.width() - 24.0 * s, 5.0 * s),
+        );
+        p.rect_filled(bar, 3.0 * s, with_alpha(Color32::from_white_alpha(60), alpha));
+        p.rect_filled(
+            Rect::from_min_size(bar.min, vec2(bar.width() * frac, bar.height())),
+            3.0 * s,
+            with_alpha(ACCENT, alpha),
+        );
+        let label = if d.paused { "Paused".to_string() } else { format!("{}%", (frac * 100.0) as u32) };
+        p.text(
+            pos2(bar.left(), bar.top() - 6.0 * s),
+            Align2::LEFT_BOTTOM,
+            I_DOWNLOAD,
+            font(13.0 * s, "icons"),
+            with_alpha(TEXT, alpha),
+        );
+        p.text(
+            pos2(bar.left() + 20.0 * s, bar.top() - 5.0 * s),
+            Align2::LEFT_BOTTOM,
+            label,
+            font(13.0 * s, "semibold"),
+            with_alpha(TEXT, alpha),
+        );
+    }
+
+    /// The last tile of Quick picks: the whole library.
+    #[allow(clippy::too_many_arguments)]
+    fn all_games_tile(
+        &mut self,
+        ui: &egui::Ui,
+        p: &Painter,
+        key: Focus,
+        rect: Rect,
+        s: f32,
+        appear: f32,
+        clicks: &mut Vec<(Rect, Click)>,
+    ) {
+        let tr = self.tile(ui, p, key, rect, None, "", appear, clicks);
+        p.rect_filled(tr, 14.0 * s, with_alpha(Color32::from_rgb(30, 36, 52), appear));
+        p.text(
+            tr.center() - vec2(0.0, 22.0 * s),
+            Align2::CENTER_CENTER,
+            I_LIBRARY,
+            font(44.0 * s, "icons"),
+            with_alpha(TEXT, appear),
+        );
+        p.text(
+            tr.center() + vec2(0.0, 30.0 * s),
+            Align2::CENTER_CENTER,
+            "All games",
+            font(19.0 * s, "semibold"),
+            with_alpha(TEXT, appear),
+        );
+        p.text(
+            tr.center() + vec2(0.0, 56.0 * s),
+            Align2::CENTER_CENTER,
+            format!("{}", self.games.len()),
+            font(15.0 * s, "ui"),
+            with_alpha(DIM, appear),
+        );
+        if self.focus == key {
+            p.rect_stroke(tr, 14.0 * s, Stroke::new(3.0 * s, with_alpha(Color32::WHITE, appear)), StrokeKind::Outside);
+        }
+    }
+
+    /// Downloads in progress, top right under the clock.
+    fn downloads_card(&self, p: &Painter, r: Rect, s: f32, overlay_k: f32) {
+        if self.downloads.is_empty() {
+            return;
+        }
+        let a = 1.0 - overlay_k;
+        let w = 400.0 * s;
+        let row_h = 58.0 * s;
+        let shown: Vec<_> = self.downloads.iter().take(3).collect();
+        let card = Rect::from_min_size(
+            pos2(r.right() - 96.0 * s - w, r.top() + 118.0 * s),
+            vec2(w, 46.0 * s + row_h * shown.len() as f32),
+        );
+        p.rect_filled(card, 16.0 * s, with_alpha(GLASS, 0.9 * a));
+        p.text(
+            card.min + vec2(18.0 * s, 14.0 * s),
+            Align2::LEFT_TOP,
+            I_DOWNLOAD,
+            font(15.0 * s, "icons"),
+            with_alpha(TEXT, a),
+        );
+        p.text(
+            card.min + vec2(42.0 * s, 12.0 * s),
+            Align2::LEFT_TOP,
+            "Downloads",
+            font(16.0 * s, "semibold"),
+            with_alpha(TEXT, a),
+        );
+        let mut y = card.top() + 44.0 * s;
+        for d in shown {
+            let frac = if d.total > 0 { (d.done as f32 / d.total as f32).clamp(0.0, 1.0) } else { 0.0 };
+            let state = if d.paused {
+                "Paused".to_string()
+            } else if d.total == 0 {
+                "Queued".to_string()
+            } else {
+                format!("{}%  of {}", (frac * 100.0) as u32, human_bytes(d.total))
+            };
+            let title = if d.update { format!("{} (update)", d.title) } else { d.title.clone() };
+            let galley = p.layout(title, font(15.0 * s, "ui"), TEXT, w - 150.0 * s);
+            p.galley(pos2(card.left() + 18.0 * s, y), galley, with_alpha(TEXT, a));
+            p.text(
+                pos2(card.right() - 18.0 * s, y),
+                Align2::RIGHT_TOP,
+                state,
+                font(13.0 * s, "ui"),
+                with_alpha(DIM, a),
+            );
+            let bar = Rect::from_min_size(pos2(card.left() + 18.0 * s, y + 28.0 * s), vec2(w - 36.0 * s, 5.0 * s));
+            p.rect_filled(bar, 3.0 * s, with_alpha(Color32::from_white_alpha(40), a));
+            p.rect_filled(
+                Rect::from_min_size(bar.min, vec2(bar.width() * frac, bar.height())),
+                3.0 * s,
+                with_alpha(ACCENT, a),
+            );
+            y += row_h;
+        }
+    }
+
+    /// The Library: search, filters and every game in a grid.
+    fn library(&mut self, ui: &egui::Ui, p: &Painter, r: Rect, s: f32, clicks: &mut Vec<(Rect, Click)>) {
+        let appear_t = self.mode_since.elapsed().as_secs_f32();
+        let overlay_k = ui.ctx().animate_bool_with_time(Id::unique("overlay"), self.overlay != Overlay::None, 0.2);
+        self.ambience(p, r, 1.0);
+        self.hero_art(p, r, 0.35 * (1.0 - 0.3 * overlay_k));
+        p.rect_filled(r, 0.0, with_alpha(BG, 0.35));
+        self.header(ui, p, r, s, clicks);
+        let left = r.left() + 96.0 * s;
+        let view_w = r.width() - 2.0 * 96.0 * s;
+
+        // Title and count.
+        let installed = self.games.iter().filter(|g| g.installed).count();
+        let title_r =
+            p.text(pos2(left, r.top() + 128.0 * s), Align2::LEFT_TOP, "Library", font(40.0 * s, "bold"), TEXT);
+        p.text(
+            pos2(title_r.right() + 18.0 * s, title_r.bottom() - 8.0 * s),
+            Align2::LEFT_BOTTOM,
+            format!("{} games, {installed} installed", self.games.len()),
+            font(17.0 * s, "ui"),
+            DIM,
+        );
+
+        // Search box, then the filters (scrolling sideways to keep the selected one in view).
+        let y = r.top() + 200.0 * s;
+        let h = 46.0 * s;
+        let search_w = 330.0 * s;
+        let search = Rect::from_min_size(pos2(left, y), vec2(search_w, h));
+        let focused = self.focus == Focus::Tab(0) && self.overlay == Overlay::None;
+        p.rect_filled(search, h / 2.0, Color32::from_white_alpha(if focused { 235 } else { 22 }));
+        let fg = if focused { BG } else { TEXT };
+        p.text(search.left_center() + vec2(20.0 * s, 0.0), Align2::LEFT_CENTER, I_SEARCH, font(17.0 * s, "icons"), fg);
+        let (txt, c) = if self.query.is_empty() {
+            ("Search".to_string(), if focused { BG } else { DIM })
+        } else {
+            (self.query.clone(), fg)
+        };
+        let clip = p.with_clip_rect(search.shrink(4.0));
+        clip.text(search.left_center() + vec2(50.0 * s, 0.0), Align2::LEFT_CENTER, txt, font(18.0 * s, "ui"), c);
+        clicks.push((search, Click::Focus(Focus::Tab(0))));
+
+        let chips_left = search.right() + 18.0 * s;
+        let sel = self.tab_index();
+        let widths: Vec<f32> = self
+            .tabs
+            .iter()
+            .map(|t| p.layout_no_wrap(t.clone(), font(17.0 * s, "semibold"), TEXT).size().x + 40.0 * s)
+            .collect();
+        let before: f32 = widths.iter().take(sel).map(|w| w + 10.0 * s).sum();
+        let room = r.right() - 96.0 * s - chips_left;
+        let target = (before - room * 0.4).max(0.0);
+        let scroll = ui.ctx().animate_value_with_time(Id::unique("tabs"), target, 0.25);
+        let chip_clip = p.with_clip_rect(Rect::from_min_max(
+            pos2(chips_left, y - 10.0 * s),
+            pos2(r.right() - 60.0 * s, y + h + 10.0 * s),
+        ));
+        let mut x = chips_left - scroll;
+        for (i, t) in self.tabs.iter().enumerate() {
+            let rect = Rect::from_min_size(pos2(x, y), vec2(widths[i], h));
+            let chosen = i == sel;
+            let focused = self.focus == Focus::Tab(i + 1) && self.overlay == Overlay::None;
+            let fill = if focused {
+                Color32::WHITE
+            } else if chosen {
+                with_alpha(ACCENT, 0.9)
+            } else {
+                Color32::from_white_alpha(18)
+            };
+            chip_clip.rect_filled(rect, h / 2.0, fill);
+            chip_clip.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                t,
+                font(17.0 * s, "semibold"),
+                if focused { BG } else { TEXT },
+            );
+            clicks.push((rect, Click::Focus(Focus::Tab(i + 1))));
+            x = rect.right() + 10.0 * s;
+        }
+
+        // The grid.
+        let (cw, ch, gap) = (180.0 * s, 270.0 * s, 26.0 * s);
+        let cols = (((view_w + gap) / (cw + gap)).floor() as usize).max(1);
+        self.grid_cols = cols;
+        let top = y + h + 40.0 * s;
+        let row_h = ch + gap;
+        let sel = match self.focus {
+            Focus::Grid(i) => i,
+            _ => 0,
+        };
+        let rows_visible = ((r.bottom() - 110.0 * s - top) / row_h).max(1.0);
+        let row = (sel / cols) as f32;
+        let target = (row - (rows_visible - 1.0) * 0.5).max(0.0) * row_h;
+        let scroll = ui.ctx().animate_value_with_time(Id::unique("grid"), target, 0.25);
+        let grid_clip = p.with_clip_rect(Rect::from_min_max(pos2(r.left(), top - 30.0 * s), r.max));
+        if self.grid.is_empty() {
+            let msg = if self.query.is_empty() { "Nothing here." } else { "No games match your search." };
+            p.text(pos2(left, top + 10.0 * s), Align2::LEFT_TOP, msg, font(20.0 * s, "ui"), DIM);
+        }
+        let first = ((scroll / row_h).floor() as usize).saturating_sub(1) * cols;
+        let last = (first + (rows_visible as usize + 3) * cols).min(self.grid.len());
+        for i in first..last {
+            let g = self.games[self.grid[i]].clone();
+            let (c, rw) = (i % cols, i / cols);
+            let rect =
+                Rect::from_min_size(pos2(left + c as f32 * (cw + gap), top + rw as f32 * row_h - scroll), vec2(cw, ch));
+            let appear = ease_out((appear_t - 0.04 - (i - first) as f32 * 0.012) / 0.3);
+            let pic = self.art.get(g.cover.as_deref());
+            let tr = self.tile(ui, &grid_clip, Focus::Grid(i), rect, pic, &g.title, appear, clicks);
+            if !g.installed && !self.downloads.iter().any(|d| d.id == g.id) {
+                // Not on this PC: a little darker, with a download badge.
+                grid_clip.rect_filled(tr, 14.0 * s, with_alpha(Color32::BLACK, 0.35 * appear));
+                let badge = Rect::from_min_size(tr.right_top() + vec2(-44.0 * s, 10.0 * s), vec2(34.0 * s, 34.0 * s));
+                grid_clip.circle_filled(badge.center(), 17.0 * s, with_alpha(GLASS, appear));
+                grid_clip.text(
+                    badge.center(),
+                    Align2::CENTER_CENTER,
+                    I_DOWNLOAD,
+                    font(16.0 * s, "icons"),
+                    with_alpha(TEXT, appear),
+                );
+            }
+            self.download_bar(&grid_clip, tr, &g.id, s, appear);
+        }
+
+        // Bottom: hints.
+        gradient(
+            p,
+            Rect::from_min_max(pos2(r.left(), r.bottom() - 130.0 * s), r.max),
+            Color32::TRANSPARENT,
+            with_alpha(BG, 0.95),
+            false,
+        );
+        let a_label = match self.focused_game() {
+            Some(g) if self.shell_session_cached(g).is_some() => "Resume",
+            Some(g) if g.installed => "Play",
+            Some(g) if self.downloads.iter().any(|d| d.id == g.id) => "Downloading",
+            Some(_) => "Install",
+            None if self.focus == Focus::Tab(0) => "Search",
+            None => "Choose",
+        };
+        let sort = if self.sort_az { "Sort: A to Z" } else { "Sort: Recent" };
+        let hints = [
+            (Button::A, a_label),
+            (Button::Y, "Search"),
+            (Button::Lb, "Filter"),
+            (Button::View, sort),
+            (Button::B, "Home"),
+        ];
+        self.hints(p, r, s, &hints, 1.0 - overlay_k);
+        self.downloads_card(p, r, s, overlay_k.max(0.0));
+        if overlay_k > 0.0 {
+            p.rect_filled(r, 0.0, with_alpha(Color32::BLACK, 0.55 * overlay_k));
+        }
+    }
+
+    /// The on-screen keyboard for the Library search.
+    fn keyboard_card(&mut self, p: &Painter, r: Rect, s: f32, clicks: &mut Vec<(Rect, Click)>) {
+        if self.overlay != Overlay::Keyboard {
+            return;
+        }
+        let k = ease_out(self.overlay_since.elapsed().as_secs_f32() / 0.22);
+        let key = 72.0 * s;
+        let gap = 8.0 * s;
+        let w = 10.0 * key + 9.0 * gap + 48.0 * s;
+        let h = 5.0 * key + 4.0 * gap + 140.0 * s;
+        let card = Rect::from_min_size(
+            pos2(r.center().x - w / 2.0, r.bottom() - h - 110.0 * s + (1.0 - k) * 30.0 * s),
+            vec2(w, h),
+        );
+        clicks.push((r, Click::Dismiss));
+        glow(p, card, 22.0 * s, with_alpha(Color32::BLACK, 0.7 * k), 60.0 * s);
+        p.rect_filled(card, 22.0 * s, with_alpha(GLASS, k));
+        clicks.push((card, Click::Backdrop));
+        // What's typed so far.
+        let field = Rect::from_min_size(card.min + vec2(24.0 * s, 24.0 * s), vec2(w - 48.0 * s, 56.0 * s));
+        p.rect_filled(field, 14.0 * s, with_alpha(Color32::from_white_alpha(20), k));
+        p.text(
+            field.left_center() + vec2(20.0 * s, 0.0),
+            Align2::LEFT_CENTER,
+            I_SEARCH,
+            font(18.0 * s, "icons"),
+            with_alpha(DIM, k),
+        );
+        let shown = if self.query.is_empty() { "Type a game's name".to_string() } else { format!("{}|", self.query) };
+        let c = if self.query.is_empty() { DIM } else { TEXT };
+        p.text(
+            field.left_center() + vec2(54.0 * s, 0.0),
+            Align2::LEFT_CENTER,
+            shown,
+            font(22.0 * s, "ui"),
+            with_alpha(c, k),
+        );
+        p.text(
+            field.right_center() - vec2(20.0 * s, 0.0),
+            Align2::RIGHT_CENTER,
+            format!("{} found", self.grid.len()),
+            font(15.0 * s, "ui"),
+            with_alpha(DIM, k),
+        );
+        let top = field.bottom() + 24.0 * s;
+        let x0 = card.left() + 24.0 * s;
+        let paint_key =
+            |p: &Painter, rect: Rect, label: &str, glyph: bool, at: (usize, usize), clicks: &mut Vec<(Rect, Click)>| {
+                let focused = self.kb == at;
+                p.rect_filled(
+                    rect,
+                    12.0 * s,
+                    with_alpha(if focused { Color32::WHITE } else { Color32::from_white_alpha(16) }, k),
+                );
+                let fg = if focused { BG } else { TEXT };
+                let f = if glyph {
+                    font(22.0 * s, "icons")
+                } else if label.len() > 1 {
+                    font(18.0 * s, "semibold")
+                } else {
+                    font(26.0 * s, "semibold")
+                };
+                p.text(rect.center(), Align2::CENTER_CENTER, label, f, with_alpha(fg, k));
+                clicks.push((rect, Click::Key(at.0, at.1)));
+            };
+        for (ri, row) in KEYS.iter().enumerate() {
+            for (ci, ch) in row.chars().enumerate() {
+                let rect = Rect::from_min_size(
+                    pos2(x0 + ci as f32 * (key + gap), top + ri as f32 * (key + gap)),
+                    vec2(key, key),
+                );
+                paint_key(p, rect, &ch.to_string(), false, (ri, ci), clicks);
+            }
+        }
+        let wide = (10.0 * key + 9.0 * gap - 3.0 * gap) / 4.0;
+        for (ci, label) in KEY_ROW.iter().enumerate() {
+            let rect =
+                Rect::from_min_size(pos2(x0 + ci as f32 * (wide + gap), top + 4.0 * (key + gap)), vec2(wide, key));
+            let (text, glyph) = match *label {
+                "Delete" => (I_BACKSPACE.to_string(), true),
+                l => (l.to_string(), false),
+            };
+            paint_key(p, rect, &text, glyph, (4, ci), clicks);
+        }
+        self.hints(
+            p,
+            r,
+            s,
+            &[(Button::A, "Type"), (Button::X, "Delete"), (Button::Y, "Space"), (Button::B, "Done")],
+            k,
+        );
     }
 
     /// The session (by library id) without touching the core lock.
@@ -1141,8 +1945,8 @@ impl App {
     /// Logo (or name) and state of the selected game, over the hero art.
     fn info(&mut self, p: &Painter, at: Pos2, s: f32) {
         let (game, view) = match self.focus {
-            Focus::Library(i) => {
-                let g = self.games.get(i).cloned();
+            Focus::Pick(_) | Focus::Grid(_) => {
+                let g = self.focused_game().cloned();
                 let v = g
                     .as_ref()
                     .and_then(|g| self.views.iter().find(|v| v.game.as_deref() == Some(g.id.as_str())).cloned());
@@ -1152,7 +1956,7 @@ impl App {
                 let v = self.views.get(i).cloned();
                 (v.as_ref().and_then(|v| self.game_of_view(v).cloned()), v)
             }
-            Focus::Header(_) => return,
+            Focus::Header(_) | Focus::Tab(_) => return,
         };
         let title = game.as_ref().map(|g| g.title.clone()).or_else(|| view.as_ref().map(|v| v.title.clone()));
         let Some(title) = title else { return };
@@ -1194,7 +1998,11 @@ impl App {
                     }
                 }
             },
-            None => chips.push(("Ready to play".into(), DIM)),
+            None => match &game {
+                Some(g) if self.downloads.iter().any(|d| d.id == g.id) => chips.push(("Downloading".into(), ACCENT)),
+                Some(g) if !g.installed => chips.push(("Not installed".into(), DIM)),
+                _ => chips.push(("Ready to play".into(), DIM)),
+            },
         }
         let mut x = at.x;
         for (text, color) in chips {
@@ -1275,7 +2083,7 @@ impl App {
     }
 
     fn overlay_card(&self, ui: &egui::Ui, p: &Painter, r: Rect, s: f32, clicks: &mut Vec<(Rect, Click)>) {
-        if self.overlay == Overlay::None {
+        if matches!(self.overlay, Overlay::None | Overlay::Keyboard) {
             return;
         }
         let k = ease_out(self.overlay_since.elapsed().as_secs_f32() / 0.22);
@@ -1284,7 +2092,7 @@ impl App {
         let items = self.overlay_items();
         let (title, width, anchor) = match self.overlay {
             Overlay::Power => ("Power", 440.0 * s, pos2(r.right() - 96.0 * s - 440.0 * s, r.top() + 112.0 * s)),
-            _ => ("Settings", 640.0 * s, pos2(r.center().x - 320.0 * s, r.top() + 200.0 * s)),
+            _ => ("Settings", 640.0 * s, pos2(r.center().x - 320.0 * s, r.top() + 110.0 * s)),
         };
         let rows_h: f32 =
             items.iter().map(|i| if self.item_label(i).2.is_some() { 76.0 } else { 64.0 }).sum::<f32>() * s;
@@ -1357,7 +2165,25 @@ impl App {
         let pad = 34.0 * s;
         let mut y = pr.top() + 44.0 * s;
         // Clock and memory at the top of the panel.
-        p.text(pos2(pr.right() - pad, y + 16.0 * s), Align2::RIGHT_CENTER, clock(), font(30.0 * s, "light"), TEXT);
+        let cr =
+            p.text(pos2(pr.right() - pad, y + 16.0 * s), Align2::RIGHT_CENTER, clock(), font(30.0 * s, "light"), TEXT);
+        if let Some(b) = &self.devices.battery {
+            let c = if b.percent <= 15 { RED } else { DIM };
+            let tr = p.text(
+                cr.left_center() - vec2(18.0 * s, 0.0),
+                Align2::RIGHT_CENTER,
+                format!("{}%", b.percent),
+                font(15.0 * s, "ui"),
+                c,
+            );
+            p.text(
+                tr.left_center() - vec2(6.0 * s, 0.0),
+                Align2::RIGHT_CENTER,
+                battery_glyph(b.percent),
+                font(18.0 * s, "icons"),
+                c,
+            );
+        }
         if self.memory.total_phys > 0 {
             p.text(
                 pos2(pr.left() + pad, y + 16.0 * s),
@@ -1493,7 +2319,7 @@ impl App {
         p.text(
             c + vec2(0.0, 170.0 * s),
             Align2::CENTER_CENTER,
-            "QS Launcher steps aside when the game opens. Store asking for something? X shows it, Guide comes back.",
+            "QS Launcher steps aside when the game opens. Store asking for something? X shows it (the controller works as a mouse, Y types), Guide comes back.",
             font(16.0 * s, "ui"),
             with_alpha(DIM, k),
         );
@@ -1525,9 +2351,18 @@ impl eframe::App for App {
             self.boot_into_launcher = core.settings.boot_into_launcher;
             self.backdrop = core.settings.launcher_backdrop;
         }
-        if let Ok(g) = self.shell.games.try_lock() {
+        if let Ok(g) = self.shell.games.try_lock()
+            && *g != self.games
+        {
             self.games = g.clone();
         }
+        if let Ok(d) = self.shell.downloads.try_lock() {
+            self.downloads = d.clone();
+        }
+        if let Ok(d) = self.shell.devices.try_lock() {
+            self.devices = d.clone();
+        }
+        self.rebuild_lists();
         // Library names instead of window titles ("BeamNG.drive", not "BeamNG.drive - 0.40 - ...").
         for v in &mut self.views {
             let known = match &v.game {
@@ -1551,8 +2386,8 @@ impl eframe::App for App {
         // Frames for whatever a press of A would zoom into, ready before it's pressed.
         let pre = match self.focus {
             Focus::Resume(i) => self.views.get(i).map(|v| v.id),
-            Focus::Library(i) => self.games.get(i).and_then(|g| self.session_of(g)),
-            Focus::Header(_) => None,
+            Focus::Pick(_) | Focus::Grid(_) => self.focused_game().and_then(|g| self.session_of(g)),
+            Focus::Header(_) | Focus::Tab(_) => None,
         };
         if let Some(id) = pre
             && self.mode == Mode::Home
@@ -1571,7 +2406,8 @@ impl eframe::App for App {
                 Mode::Home => {
                     self.overlay = Overlay::None;
                     if !matches!(was, Mode::Home) {
-                        let f = if self.views.is_empty() { Focus::Library(0) } else { Focus::Resume(0) };
+                        self.screen = Screen::Home;
+                        let f = if self.views.is_empty() { Focus::Pick(0) } else { Focus::Resume(0) };
                         self.set_focus(f);
                         self.focus_since = Instant::now();
                     }
@@ -1590,12 +2426,21 @@ impl eframe::App for App {
         // Left Home for another window (Alt+Tab): nothing to do but notice.
         self.had_focus = ctx.input(|i| i.viewport().focused).unwrap_or(true);
 
-        let nr = self.views.len();
-        let nl = self.games.len();
+        let (nr, np, ng) = (self.views.len(), self.picks.len(), self.grid.len());
         match self.focus {
-            Focus::Resume(i) if nr == 0 => self.set_focus(Focus::Library(i.min(nl.saturating_sub(1)))),
+            Focus::Resume(_) if nr == 0 => self.set_focus(Focus::Pick(0)),
             Focus::Resume(i) if i >= nr => self.set_focus(Focus::Resume(nr - 1)),
-            Focus::Library(i) if nl > 0 && i >= nl => self.set_focus(Focus::Library(nl - 1)),
+            Focus::Pick(i) if i > np => self.set_focus(Focus::Pick(np)),
+            Focus::Grid(_) if ng == 0 => self.set_focus(Focus::Tab(self.tab_index() + 1)),
+            Focus::Grid(i) if i >= ng => self.set_focus(Focus::Grid(ng - 1)),
+            Focus::Tab(i) if i > self.tabs.len() => self.set_focus(Focus::Tab(self.tabs.len())),
+            // A screen's focus left over on the other screen.
+            Focus::Tab(_) | Focus::Grid(_) if self.screen == Screen::Home => {
+                self.set_focus(Focus::Pick(self.last_pick.min(np)))
+            }
+            Focus::Resume(_) | Focus::Pick(_) if self.screen == Screen::Library => {
+                self.set_focus(Focus::Tab(self.tab_index() + 1))
+            }
             _ => {}
         }
 
@@ -1608,7 +2453,44 @@ impl eframe::App for App {
             .filter(|(_, at)| *at >= since && at.elapsed() < STALE_PRESS)
             .map(|(b, _)| b)
             .collect();
-        buttons.extend(self.keyboard(&ctx));
+        if self.mode == Mode::Home
+            && self.screen == Screen::Library
+            && matches!(self.overlay, Overlay::None | Overlay::Keyboard)
+        {
+            // A real keyboard types into the search directly.
+            let (typed, back, done) = ctx.input(|i| {
+                let typed: String = i
+                    .events
+                    .iter()
+                    .filter_map(|e| if let egui::Event::Text(t) = e { Some(t.as_str()) } else { None })
+                    .collect();
+                (
+                    typed,
+                    i.key_pressed(egui::Key::Backspace),
+                    i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Escape),
+                )
+            });
+            let typing = self.overlay == Overlay::Keyboard;
+            if !typed.is_empty() {
+                if !typing {
+                    self.open_overlay(Overlay::Keyboard);
+                }
+                self.query.push_str(&typed);
+                self.rebuild_lists();
+            }
+            if typing || !typed.is_empty() {
+                if back {
+                    self.type_key("Delete");
+                }
+                if done {
+                    self.overlay = Overlay::None;
+                }
+            } else {
+                buttons.extend(self.keyboard(&ctx));
+            }
+        } else {
+            buttons.extend(self.keyboard(&ctx));
+        }
         // Like a console: no mouse pointer while the controller is in use; moving the mouse brings it back.
         if !buttons.is_empty() {
             self.hide_cursor = true;
@@ -1616,7 +2498,7 @@ impl eframe::App for App {
         if ctx.input(|i| i.pointer.delta() != Vec2::ZERO || i.pointer.any_pressed()) {
             self.hide_cursor = false;
         }
-        if self.hide_cursor {
+        if self.hide_cursor && !self.shell.pointer() {
             ctx.set_cursor_icon(egui::CursorIcon::None);
         }
         for b in buttons {
@@ -1633,8 +2515,12 @@ impl eframe::App for App {
         self.tile_rects.clear();
         match self.mode.clone() {
             Mode::Home | Mode::Away => {
-                self.home(ui, &p, r, s, &mut clicks);
+                match self.screen {
+                    Screen::Home => self.home(ui, &p, r, s, &mut clicks),
+                    Screen::Library => self.library(ui, &p, r, s, &mut clicks),
+                }
                 self.overlay_card(ui, &p, r, s, &mut clicks);
+                self.keyboard_card(&p, r, s, &mut clicks);
             }
             Mode::Panel { id } => {
                 let k = ease_out(self.mode_since.elapsed().as_secs_f32() / PANEL_T);
@@ -1681,6 +2567,10 @@ impl eframe::App for App {
                 }
                 Click::Menu(i) => {
                     self.sel = *i;
+                    self.on_button(Button::A);
+                }
+                Click::Key(row, col) => {
+                    self.kb = (*row, *col);
                     self.on_button(Button::A);
                 }
                 Click::Backdrop => {
@@ -1819,6 +2709,10 @@ pub fn run() {
         })
         .expect("spawn console thread");
 
+    // The library (read again when asked), Steam downloads, sound outputs and the controller's battery.
+    let s = shell.clone();
+    std::thread::Builder::new().name("library".into()).spawn(move || s.library_loop()).expect("spawn library thread");
+
     // Controller: Guide is handled right here (the window may be hidden and not drawing);
     // everything else goes to the UI while it is showing.
     let (pad_tx, pad_rx) = channel();
@@ -1927,10 +2821,23 @@ pub fn run() {
                 input: ui_rx,
                 _hotkeys: hotkeys,
                 focus: Focus::Resume(0),
+                screen: Screen::Home,
                 last_resume: 0,
-                last_library: 0,
+                last_pick: 0,
+                last_grid: 0,
                 focus_session: None,
                 focus_game: None,
+                picks: Vec::new(),
+                grid: Vec::new(),
+                tabs: Vec::new(),
+                tab_name: "Installed".into(),
+                sort_az: false,
+                query: String::new(),
+                grid_cols: 6,
+                kb: (1, 0),
+                brightness: 1.0,
+                devices: Default::default(),
+                downloads: Vec::new(),
                 overlay: Overlay::None,
                 overlay_since: now,
                 sel: 0,

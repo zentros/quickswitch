@@ -5,6 +5,7 @@
 //! Bar using this button on a controller" in Windows settings. Holding View + Menu works as Guide
 //! on any controller.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -66,6 +67,46 @@ const COMBO_HOLD: Duration = Duration::from_millis(600);
 const REPEAT_DELAY: Duration = Duration::from_millis(380);
 const REPEAT_EVERY: Duration = Duration::from_millis(110);
 
+/// Pointer mode: the controller drives the mouse (left stick moves, A clicks, B right-clicks,
+/// right stick scrolls, Y opens the on-screen keyboard). Only Guide still reaches the launcher.
+pub static POINTER: AtomicBool = AtomicBool::new(false);
+/// Pointer speed at full tilt, in pixels per poll (every 16 ms).
+const POINTER_SPEED: f32 = 24.0;
+const POINTER_DEAD: f32 = 7_000.0;
+
+/// How far a stick is pushed past the dead zone, -1.0 to 1.0, curved for fine control.
+fn tilt(v: i16) -> f32 {
+    let v = f32::from(v);
+    let m = ((v.abs() - POINTER_DEAD) / (32_767.0 - POINTER_DEAD)).clamp(0.0, 1.0);
+    m * m * v.signum()
+}
+
+/// Pointer mode for one controller: moves, clicks and scrolls. `acc` keeps the fractions of a
+/// pixel (and of a scroll step) between polls.
+fn drive_pointer(p: &Gamepad, pressed: u16, released: u16, acc: &mut [f32; 3]) {
+    use qs_platform_windows::pointer;
+    acc[0] += tilt(p.lx) * POINTER_SPEED;
+    acc[1] -= tilt(p.ly) * POINTER_SPEED;
+    acc[2] += tilt(p.ry) * 30.0;
+    let (dx, dy, wheel) = (acc[0].trunc(), acc[1].trunc(), acc[2].trunc());
+    acc[0] -= dx;
+    acc[1] -= dy;
+    acc[2] -= wheel;
+    pointer::move_by(dx as i32, dy as i32);
+    pointer::scroll(wheel as i32);
+    for (mask, right) in [(A, false), (B, true)] {
+        if pressed & mask != 0 {
+            pointer::button(right, true);
+        }
+        if released & mask != 0 {
+            pointer::button(right, false);
+        }
+    }
+    if pressed & Y != 0 {
+        pointer::toggle_keyboard();
+    }
+}
+
 fn load() -> Option<GetState> {
     let name: Vec<u16> = "xinput1_4.dll\0".encode_utf16().collect();
     // SAFETY: loading a system DLL; ordinal 100 is XInputGetStateEx, named export is the fallback.
@@ -111,6 +152,7 @@ pub fn spawn(tx: Sender<Button>, wake: impl Fn() + Send + 'static) {
             let mut repeat: Option<(u16, Instant)> = None;
             let mut combo_since: Option<Instant> = None;
             let mut combo_fired = false;
+            let mut acc = [0f32; 3];
             loop {
                 let probe = last_probe.elapsed() > Duration::from_secs(1);
                 if probe {
@@ -128,8 +170,20 @@ pub fn spawn(tx: Sender<Button>, wake: impl Fn() + Send + 'static) {
                     connected[i] = unsafe { get(slot, &mut st) } == 0;
                     let now = if connected[i] { held(&st.pad) } else { 0 };
                     let pressed = now & !prev[i];
+                    let released = prev[i] & !now;
                     prev[i] = now;
                     any |= now;
+                    if POINTER.load(Ordering::Relaxed) {
+                        if connected[i] {
+                            drive_pointer(&st.pad, pressed, released, &mut acc);
+                        }
+                        if pressed & GUIDE != 0 {
+                            let _ = tx.send(Button::Guide);
+                            sent = true;
+                        }
+                        repeat = None;
+                        continue;
+                    }
                     for (mask, b) in [
                         (UP, Button::Up),
                         (DOWN, Button::Down),
