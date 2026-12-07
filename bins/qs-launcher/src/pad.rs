@@ -4,7 +4,7 @@
 //! this button on a controller" in Windows settings. Holding View + Menu works as Guide
 //! on any controller.
 
-use crate::os::gamepad::{Gamepad, Pads, SLOTS, buttons::*};
+use crate::os::gamepad::{Gamepad, Pads, SLOTS, buttons};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
@@ -24,9 +24,29 @@ pub enum Button {
     Guide,
     Lb,
     Rb,
+    Lt,
+    Rt,
 }
 
 const STICK: i16 = 16_000;
+/// Triggers count as pressed past this (0-255); they have no button bits of their own.
+const TRIGGER: u8 = 128;
+/// Above the 16 controller button bits (0x40/0x80 are the stick clicks).
+const LT: u32 = 0x1_0000;
+const RT: u32 = 0x2_0000;
+const UP: u32 = buttons::UP as u32;
+const DOWN: u32 = buttons::DOWN as u32;
+const LEFT: u32 = buttons::LEFT as u32;
+const RIGHT: u32 = buttons::RIGHT as u32;
+const A: u32 = buttons::A as u32;
+const B: u32 = buttons::B as u32;
+const X: u32 = buttons::X as u32;
+const Y: u32 = buttons::Y as u32;
+const MENU: u32 = buttons::MENU as u32;
+const VIEW: u32 = buttons::VIEW as u32;
+const GUIDE: u32 = buttons::GUIDE as u32;
+const LB: u32 = buttons::LB as u32;
+const RB: u32 = buttons::RB as u32;
 /// Holding View + Menu this long counts as Guide.
 const COMBO_HOLD: Duration = Duration::from_millis(600);
 const REPEAT_DELAY: Duration = Duration::from_millis(380);
@@ -49,7 +69,7 @@ fn tilt(v: i16) -> f32 {
 
 /// Pointer mode for one controller: moves, clicks and scrolls. `acc` keeps the fractions of a
 /// pixel (and of a scroll step) between polls.
-fn drive_pointer(p: &Gamepad, pressed: u16, released: u16, acc: &mut [f32; 3]) {
+fn drive_pointer(p: &Gamepad, pressed: u32, released: u32, acc: &mut [f32; 3]) {
     use crate::os::pointer;
     acc[0] += tilt(p.lx) * POINTER_SPEED;
     acc[1] -= tilt(p.ly) * POINTER_SPEED;
@@ -76,9 +96,9 @@ fn drive_pointer(p: &Gamepad, pressed: u16, released: u16, acc: &mut [f32; 3]) {
     }
 }
 
-/// Directions as buttons: d-pad or left stick.
-fn held(p: &Gamepad) -> u16 {
-    let mut b = p.buttons;
+/// Directions as buttons: d-pad or left stick. Triggers as buttons too.
+fn held(p: &Gamepad) -> u32 {
+    let mut b = u32::from(p.buttons);
     if p.ly > STICK {
         b |= UP;
     }
@@ -91,6 +111,12 @@ fn held(p: &Gamepad) -> u16 {
     if p.lx > STICK {
         b |= RIGHT;
     }
+    if p.left_trigger > TRIGGER {
+        b |= LT;
+    }
+    if p.right_trigger > TRIGGER {
+        b |= RT;
+    }
     b
 }
 
@@ -101,12 +127,12 @@ pub fn spawn(tx: Sender<Button>, wake: impl Fn() + Send + 'static) {
     std::thread::Builder::new()
         .name("gamepad".into())
         .spawn(move || {
-            let mut prev = [0u16; SLOTS as usize];
+            let mut prev = [0u32; SLOTS as usize];
             let mut connected = [true; SLOTS as usize];
             // Connected as last logged.
             let mut seen = [false; SLOTS as usize];
             let mut last_probe = Instant::now();
-            let mut repeat: Option<(u16, Instant)> = None;
+            let mut repeat: Option<(u32, Instant)> = None;
             let mut combo_since: Option<Instant> = None;
             let mut combo_fired = false;
             let mut acc = [0f32; 3];
@@ -115,7 +141,7 @@ pub fn spawn(tx: Sender<Button>, wake: impl Fn() + Send + 'static) {
                 if probe {
                     last_probe = Instant::now();
                 }
-                let mut any = 0u16;
+                let mut any = 0u32;
                 let mut sent = false;
                 for slot in 0..SLOTS {
                     let i = slot as usize;
@@ -172,6 +198,8 @@ pub fn spawn(tx: Sender<Button>, wake: impl Fn() + Send + 'static) {
                         (GUIDE, Button::Guide),
                         (LB, Button::Lb),
                         (RB, Button::Rb),
+                        (LT, Button::Lt),
+                        (RT, Button::Rt),
                     ] {
                         if pressed & mask != 0 {
                             let _ = tx.send(b);

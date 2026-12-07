@@ -337,6 +337,8 @@ enum Click {
     Menu(usize),
     Backdrop,
     Dismiss,
+    /// A page tab in the header.
+    Page(Screen),
 }
 
 struct App {
@@ -349,6 +351,9 @@ struct App {
     last_resume: usize,
     last_pick: usize,
     last_grid: usize,
+    /// Each page's focus while the other page is shown.
+    home_focus: Option<Focus>,
+    library_focus: Option<Focus>,
     /// What the focus is on, so it stays on the same game when the rows reorder.
     focus_session: Option<u64>,
     focus_game: Option<String>,
@@ -721,6 +726,8 @@ impl App {
             (Key::F3, Button::View),
             (Key::PageUp, Button::Lb),
             (Key::PageDown, Button::Rb),
+            (Key::Home, Button::Lt),
+            (Key::End, Button::Rt),
         ];
         ctx.input(|i| map.iter().filter(|(k, _)| i.key_pressed(*k)).map(|(_, b)| *b).collect())
     }
@@ -839,18 +846,46 @@ impl App {
     }
 
     fn open_library(&mut self) {
+        if self.screen == Screen::Library {
+            return;
+        }
+        self.home_focus = Some(self.focus);
         self.screen = Screen::Library;
         self.mode_since = Instant::now();
         self.rebuild_lists();
-        let f = if self.grid.is_empty() { Focus::Tab(self.tab_index() + 1) } else { Focus::Grid(0) };
+        // Where it was last time (the per-frame checks keep it in range).
+        let f = self.library_focus.take().unwrap_or(if self.grid.is_empty() {
+            Focus::Tab(self.tab_index() + 1)
+        } else {
+            Focus::Grid(0)
+        });
         self.set_focus(f);
     }
 
     fn close_library(&mut self) {
+        if self.screen == Screen::Home {
+            return;
+        }
+        self.library_focus = Some(self.focus);
         self.screen = Screen::Home;
         self.mode_since = Instant::now();
-        let n = self.picks.len();
-        self.set_focus(Focus::Pick(n));
+        let f = self.home_focus.take().unwrap_or(Focus::Pick(self.picks.len()));
+        self.set_focus(f);
+    }
+
+    /// LB / RB: the page to the left or right, wrapping around.
+    fn next_page(&mut self, right: bool) {
+        const PAGES: [Screen; 2] = [Screen::Home, Screen::Library];
+        let i = PAGES.iter().position(|&p| p == self.screen).unwrap_or(0);
+        let j = if right { (i + 1) % PAGES.len() } else { (i + PAGES.len() - 1) % PAGES.len() };
+        self.go_to_page(PAGES[j]);
+    }
+
+    fn go_to_page(&mut self, page: Screen) {
+        match page {
+            Screen::Home => self.close_library(),
+            Screen::Library => self.open_library(),
+        }
     }
 
     /// A on a library game: resume it, play it, or install it.
@@ -995,9 +1030,10 @@ impl App {
                 self.rebuild_lists();
                 self.shell.say(if self.sort_az { "Sorted A to Z" } else { "Sorted by recently played" });
             }
-            (_, Button::Lb | Button::Rb) => {
+            (_, Button::Lb | Button::Rb) => self.next_page(b == Button::Rb),
+            (_, Button::Lt | Button::Rt) => {
                 let i = self.tab_index();
-                let j = if b == Button::Lb { i.saturating_sub(1) } else { (i + 1).min(ntabs.saturating_sub(1)) };
+                let j = if b == Button::Lt { i.saturating_sub(1) } else { (i + 1).min(ntabs.saturating_sub(1)) };
                 self.set_tab(j);
                 if matches!(self.focus, Focus::Tab(_)) {
                     self.set_focus(Focus::Tab(j + 1));
@@ -1074,7 +1110,7 @@ impl App {
         match (self.focus, b) {
             (_, Button::Y) => self.open_overlay(Overlay::Settings),
             (_, Button::B | Button::Menu) => self.open_overlay(Overlay::Power),
-            (_, Button::View) => self.open_library(),
+            (_, Button::Lb | Button::Rb) => self.next_page(b == Button::Rb),
             (Focus::Header(i), Button::Left) => self.set_focus(Focus::Header(i.saturating_sub(1))),
             (Focus::Header(i), Button::Right) => self.set_focus(Focus::Header((i + 1).min(1))),
             (Focus::Header(_), Button::Down) => self.set_focus(first_row),
@@ -1286,13 +1322,14 @@ impl App {
         glow(p, mono, 12.0 * s, with_alpha(self.tint(), 0.5), 30.0 * s);
         p.rect_filled(mono, 12.0 * s, ACCENT);
         p.text(mono.center(), Align2::CENTER_CENTER, "QS", font(19.0 * s, "bold"), Color32::WHITE);
-        p.text(
+        let name = p.text(
             pos2(mono.right() + 16.0 * s, mono.center().y),
             Align2::LEFT_CENTER,
             "QS Launcher",
             font(24.0 * s, "semibold"),
             TEXT,
         );
+        self.page_tabs(ui, p, pos2(name.right() + 44.0 * s, mono.center().y), s, clicks);
 
         // Right side: memory, clock, settings, power.
         let mut x = r.right() - 96.0 * s;
@@ -1357,6 +1394,36 @@ impl App {
         }
     }
 
+    /// The pages, LB / RB between them: the one shown is bright and underlined.
+    fn page_tabs(&self, ui: &egui::Ui, p: &Painter, at: Pos2, s: f32, clicks: &mut Vec<(Rect, Click)>) {
+        let alpha = if self.overlay == Overlay::None { 1.0 } else { 0.5 };
+        let bumper = |x: f32, l: &str| {
+            let pill = Rect::from_min_size(pos2(x, at.y - 12.0 * s), vec2(34.0 * s, 24.0 * s));
+            p.rect_filled(pill, 12.0 * s, Color32::from_white_alpha(22));
+            p.text(pill.center(), Align2::CENTER_CENTER, l, font(11.0 * s, "bold"), with_alpha(DIM, alpha));
+            pill.right()
+        };
+        let mut x = bumper(at.x, "LB") + 18.0 * s;
+        for (page, label) in [(Screen::Home, "Home"), (Screen::Library, "Library")] {
+            let on = self.screen == page;
+            let galley = p.layout_no_wrap(label.into(), font(20.0 * s, if on { "semibold" } else { "ui" }), TEXT);
+            let rect = Rect::from_min_size(pos2(x, at.y - galley.size().y / 2.0), galley.size());
+            let hit = rect.expand2(vec2(10.0 * s, 10.0 * s));
+            let hover = ui.rect_contains_pointer(hit);
+            let k = ui.ctx().animate_bool_with_time(Id::unique(("page", label)), on, 0.2);
+            let c = DIM.lerp_to_gamma(TEXT, if hover { k.max(0.6) } else { k });
+            p.galley(rect.min, galley, with_alpha(c, alpha));
+            if k > 0.0 {
+                let w = rect.width() * k;
+                let bar = Rect::from_center_size(pos2(rect.center().x, rect.bottom() + 8.0 * s), vec2(w, 3.0 * s));
+                p.rect_filled(bar, 1.5 * s, with_alpha(self.tint(), alpha * k));
+            }
+            clicks.push((hit, Click::Page(page)));
+            x = rect.right() + 22.0 * s;
+        }
+        bumper(x - 4.0 * s, "RB");
+    }
+
     /// A dark band behind the button hints, so nothing shows through under them.
     fn hint_band(p: &Painter, r: Rect, s: f32) {
         let solid = r.bottom() - 92.0 * s;
@@ -1384,6 +1451,8 @@ impl App {
                 Button::Menu => (DIM, "MENU"),
                 Button::Lb => (DIM, "LB  RB"),
                 Button::Rb => (DIM, "RB"),
+                Button::Lt => (DIM, "LT  RT"),
+                Button::Rt => (DIM, "RT"),
                 _ => (DIM, "="),
             };
             // Face buttons are round; the others are labelled pills.
@@ -1604,12 +1673,7 @@ impl App {
         Self::hint_band(p, r, s);
         let hints: Vec<(Button, &str)> = match self.focus {
             Focus::Resume(_) => {
-                vec![
-                    (Button::A, "Resume"),
-                    (Button::X, "Close game"),
-                    (Button::View, "Library"),
-                    (Button::Y, "Settings"),
-                ]
+                vec![(Button::A, "Resume"), (Button::X, "Close game"), (Button::Lb, "Pages"), (Button::Y, "Settings")]
             }
             Focus::Pick(i) if i < self.picks.len() => {
                 let running = self.focused_game().and_then(|g| self.shell_session_cached(g)).is_some();
@@ -1617,15 +1681,17 @@ impl App {
                     vec![
                         (Button::A, "Resume"),
                         (Button::X, "Close game"),
-                        (Button::View, "Library"),
+                        (Button::Lb, "Pages"),
                         (Button::Y, "Settings"),
                     ]
                 } else {
-                    vec![(Button::A, "Play"), (Button::View, "Library"), (Button::Y, "Settings"), (Button::B, "Power")]
+                    vec![(Button::A, "Play"), (Button::Lb, "Pages"), (Button::Y, "Settings"), (Button::B, "Power")]
                 }
             }
-            Focus::Pick(_) => vec![(Button::A, "Open library"), (Button::Y, "Settings"), (Button::B, "Power")],
-            _ => vec![(Button::A, "Open"), (Button::View, "Library"), (Button::B, "Power")],
+            Focus::Pick(_) => {
+                vec![(Button::A, "Open library"), (Button::Lb, "Pages"), (Button::Y, "Settings"), (Button::B, "Power")]
+            }
+            _ => vec![(Button::A, "Open"), (Button::Lb, "Pages"), (Button::B, "Power")],
         };
         self.hints(p, r, s, &hints, 1.0 - overlay_k);
 
@@ -1944,9 +2010,9 @@ impl App {
         let hints = [
             (Button::A, a_label),
             (Button::Y, "Search"),
-            (Button::Lb, "Filter"),
+            (Button::Lt, "Filter"),
             (Button::View, sort),
-            (Button::B, "Home"),
+            (Button::Lb, "Pages"),
         ];
         self.hints(p, r, s, &hints, 1.0 - overlay_k);
         if overlay_k > 0.0 {
@@ -2724,6 +2790,11 @@ impl eframe::App for App {
                         self.spawn(move |s| s.back_to_game(id));
                     }
                 }
+                Click::Page(page) => {
+                    if self.mode == Mode::Home && self.overlay == Overlay::None {
+                        self.go_to_page(*page);
+                    }
+                }
                 Click::Dismiss => {
                     if self.typing() {
                         self.close_keyboard(None);
@@ -3005,6 +3076,8 @@ pub fn run() {
                 last_resume: 0,
                 last_pick: 0,
                 last_grid: 0,
+                home_focus: None,
+                library_focus: None,
                 focus_session: None,
                 focus_game: None,
                 picks: Vec::new(),
