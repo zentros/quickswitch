@@ -84,7 +84,7 @@ other, and frozen games stay frozen.
   hides it. Power also has Sleep, Power off and keep my games, Restart and Shut down.
 - **Home** shows the selected game's key art and logo, a Quick Resume row (running and paused
   games with their last frame) and Quick picks (your most recently played games). The last tile,
-  or **View**, opens the **Library**: every game in a grid, including Steam games you own but
+  or **View**, opens the **Library**: every game in a grid, including Steam games you've played before but
   haven't installed. LB/RB filter it (Installed, All, Not installed, genres), View sorts it and Y
   searches with an on-screen keyboard. Steam, Epic and GOG games are found automatically; add
   other games or hide some in `library.toml` (Settings > Add or hide games).

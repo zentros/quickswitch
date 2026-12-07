@@ -376,8 +376,31 @@ pub mod steam {
             .unwrap_or_default()
     }
 
-    /// Installed games, then games in the Steam library that aren't installed (Steam keeps art
-    /// for every game in the library; `appinfo.vdf` says which of those are games).
+    /// Apps the accounts on this PC have played or set up: everything in `localconfig.vdf`'s app
+    /// list. Steam's license list itself is encrypted, and its other caches (the store's pictures in
+    /// `appcache/librarycache`, library pages in `config/librarycache`) also hold games that were
+    /// only looked at or are shared by family, so they aren't used. A game bought but never started
+    /// shows once it has been started (or installed) once.
+    pub fn owned_ids(steam: &Path) -> std::collections::HashSet<String> {
+        let mut ids = std::collections::HashSet::new();
+        let Ok(users) = std::fs::read_dir(steam.join("userdata")) else { return ids };
+        for user in users.flatten() {
+            let config = user.path().join("config");
+            if let Ok(text) = std::fs::read_to_string(config.join("localconfig.vdf")) {
+                let v = vdf::parse(&text);
+                let apps = ["UserLocalConfigStore", "Software", "Valve", "Steam", "apps"]
+                    .iter()
+                    .try_fold(&v, |node, key| node.get(key));
+                if let Some(apps) = apps.and_then(vdf::Value::map) {
+                    ids.extend(apps.keys().cloned());
+                }
+            }
+        }
+        ids
+    }
+
+    /// Installed games, then games in the Steam library that aren't installed (from
+    /// [`owned_ids`]; `appinfo.vdf` says which of those are games and what they're called).
     pub fn scan() -> Vec<Game> {
         let Some(steam) = steam_dir() else { return Vec::new() };
         let info = appinfo::load(&steam);
@@ -396,12 +419,14 @@ pub mod steam {
                 games.push(g);
             }
         }
-        let Ok(cache) = std::fs::read_dir(steam.join("appcache").join("librarycache")) else { return games };
-        for e in cache.flatten() {
-            let id = e.file_name().to_string_lossy().into_owned();
+        let mut owned: Vec<String> = owned_ids(&steam).into_iter().collect();
+        owned.sort();
+        for id in owned {
             let Ok(appid) = id.parse::<u32>() else { continue };
             let Some(app) = info.get(&appid) else { continue };
-            if app.kind != "game" || app.name.is_empty() || known.contains(&id) || is_tool(&app.name) {
+            // A store page that moved keeps its old app under this name.
+            let moved = app.name.contains("Migrated to Another");
+            if app.kind != "game" || app.name.is_empty() || known.contains(&id) || is_tool(&app.name) || moved {
                 continue;
             }
             let Art { cover, banner, hero, logo } = art(&steam, &id);
@@ -433,6 +458,8 @@ pub mod steam {
         pub paused: bool,
         /// An update to a game that is already installed (it stays playable meanwhile).
         pub update: bool,
+        /// Steam is working on it now (not queued or paused).
+        pub active: bool,
     }
 
     /// Reads one manifest's download state, or `None` if nothing is being downloaded.
@@ -449,6 +476,12 @@ pub mod steam {
             return None;
         }
         let num = |k: &str| app.str(k).and_then(|x| x.parse::<u64>().ok()).unwrap_or(0);
+        // Size on disk (staged) is the honest total; what's downloaded is compressed and smaller.
+        let (done, total) = if num("BytesToStage") > 0 {
+            (num("BytesStaged"), num("BytesToStage"))
+        } else {
+            (num("BytesDownloaded"), num("BytesToDownload"))
+        };
         let name = app.str("name").unwrap_or("A game").to_string();
         if is_tool(&name) {
             return None;
@@ -456,9 +489,11 @@ pub mod steam {
         Some(Download {
             id: format!("steam:{}", app.str("appid")?),
             title: name,
-            done: num("BytesDownloaded"),
-            total: num("BytesToDownload"),
+            done,
+            total,
             paused: flags & 512 != 0,
+            // Downloading, staging or started (Steam is working on it, not just queued).
+            active: flags & 512 == 0 && flags & (1024 | 1_048_576 | 2_097_152) != 0,
             update: installed,
         })
     }
@@ -607,7 +642,7 @@ mod tests {
             )
         };
         let d = steam::read_download(&m("1026")).unwrap();
-        assert_eq!((d.done, d.total, d.paused, d.update), (250, 1000, false, false));
+        assert_eq!((d.done, d.total, d.paused, d.update, d.active), (250, 1000, false, false, true));
         assert!(steam::read_download(&m("4")).is_none());
         assert!(steam::read_download(&m("1538")).unwrap().paused); // new install, paused
         assert!(steam::read_download(&m("6")).is_none()); // update waiting

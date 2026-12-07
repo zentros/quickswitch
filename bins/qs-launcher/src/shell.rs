@@ -74,6 +74,9 @@ pub struct Shell {
     refresh_wanted: AtomicBool,
     /// Steam downloads in progress, newest reading.
     pub downloads: Mutex<Vec<Download>>,
+    /// For the download Steam is working on: what Steam had written to disk, and how far the
+    /// download was, when it was first seen (Steam saves no progress until it finishes).
+    download_base: Mutex<Option<(String, u64, u64)>>,
     /// Pointer mode was turned on by the launcher (for a store's window), not by the user.
     pointer_auto: AtomicBool,
     pub devices: Mutex<Devices>,
@@ -117,6 +120,7 @@ impl Shell {
             launch_aside: AtomicBool::new(false),
             refresh_wanted: AtomicBool::new(false),
             downloads: Mutex::new(Vec::new()),
+            download_base: Mutex::new(None),
             pointer_auto: AtomicBool::new(false),
             devices: Mutex::new(Devices::default()),
             repaint: Box::new(repaint),
@@ -209,6 +213,25 @@ impl Shell {
         }
     }
 
+    /// Steam writes a game's files as it downloads and only saves its progress at the end: count
+    /// what Steam has written since the download was first seen.
+    fn estimate_progress(&self, downloads: &mut [Download]) {
+        let mut base = self.download_base.lock().unwrap();
+        let Some(d) = downloads.iter_mut().find(|d| d.active && d.total > 0) else {
+            *base = None;
+            return;
+        };
+        let Some(written) = qs_platform_windows::system::bytes_written_by("steam.exe") else { return };
+        match &*base {
+            Some((id, w0, done0)) if *id == d.id && written >= *w0 => {
+                let estimate = done0 + (written - w0);
+                // Never 100 % before Steam says it's done.
+                d.done = d.done.max(estimate.min(d.total.saturating_sub(1)));
+            }
+            _ => *base = Some((d.id.clone(), written, d.done)),
+        }
+    }
+
     /// Reads sound outputs and volume (and the battery when `battery`).
     pub fn poll_devices(&self, battery: bool) {
         use qs_platform_windows::audio;
@@ -226,7 +249,8 @@ impl Shell {
     }
 
     fn poll_downloads(&self) {
-        let now = qs_library::steam::downloads();
+        let mut now = qs_library::steam::downloads();
+        self.estimate_progress(&mut now);
         let finished: Vec<Download> = {
             let mut prev = self.downloads.lock().unwrap();
             let gone = prev.iter().filter(|d| !now.iter().any(|n| n.id == d.id)).cloned().collect();

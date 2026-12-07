@@ -211,6 +211,46 @@ pub fn hibernate_available() -> bool {
 }
 
 /// Whether this PC sleeps with Modern Standby (S0 low power idle) instead of S3.
+/// Bytes written so far by every running process with this executable name (e.g. `steam.exe`).
+/// Steam writes a game's files as it downloads them and saves no progress meanwhile, so this is
+/// how far along a download is.
+pub fn bytes_written_by(exe: &str) -> Option<u64> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetProcessIoCounters, IO_COUNTERS, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let mut total = None;
+    // SAFETY: a process snapshot walked and closed here; each process handle is closed after use.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut e: PROCESSENTRY32W = std::mem::zeroed();
+        e.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut ok = Process32FirstW(snap, &mut e) != 0;
+        while ok {
+            let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+            if String::from_utf16_lossy(&e.szExeFile[..len]).eq_ignore_ascii_case(exe) {
+                let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, e.th32ProcessID);
+                if !h.is_null() {
+                    let mut io: IO_COUNTERS = std::mem::zeroed();
+                    if GetProcessIoCounters(h, &mut io) != 0 {
+                        *total.get_or_insert(0) += io.WriteTransferCount;
+                    }
+                    CloseHandle(h);
+                }
+            }
+            ok = Process32NextW(snap, &mut e) != 0;
+        }
+        CloseHandle(snap);
+    }
+    total
+}
+
 pub fn modern_standby() -> bool {
     // SAFETY: plain old data output.
     unsafe {

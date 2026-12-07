@@ -5,6 +5,7 @@ fn main() {
         use qs_platform_windows::{audio, battery};
         println!("outputs: {:?}", audio::outputs());
         println!("volume: {:?}", audio::volume());
+        println!("steam wrote: {:?}", qs_platform_windows::system::bytes_written_by("steam.exe"));
         println!("controller battery: {:?}", battery::controller());
         if std::env::args().any(|a| a == "kbd") {
             println!("keyboard: {:?}", qs_platform_windows::pointer::toggle_keyboard());
