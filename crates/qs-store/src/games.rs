@@ -17,6 +17,32 @@ pub struct GameOptions {
     pub hidden: bool,
     /// Extra arguments for the game.
     pub args: String,
+    /// Linux: how a Windows game runs.
+    pub compat: Compat,
+}
+
+/// Linux: the runner (Proton or Wine) for a Windows game and its switches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Compat {
+    /// A runner id (`proton:GE-Proton10-4`); none = the default runner.
+    pub runner: Option<String>,
+    /// DXVK / VKD3D for Direct3D (off: WineD3D). Proton only.
+    pub dxvk: bool,
+    /// Esync / Fsync.
+    pub sync: bool,
+    /// AMD FSR upscaling when the game runs below the screen's resolution.
+    pub fsr: bool,
+    /// The MangoHud overlay.
+    pub mangohud: bool,
+    /// Feral GameMode (`gamemoderun`).
+    pub gamemode: bool,
+}
+
+impl Default for Compat {
+    fn default() -> Self {
+        Self { runner: None, dxvk: true, sync: true, fsr: false, mangohud: false, gamemode: false }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

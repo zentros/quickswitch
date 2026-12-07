@@ -229,9 +229,18 @@ fn launcher_runs_the_gamescope_session() {
     // The launcher finds the controller through udev.
     std::thread::sleep(Duration::from_secs(3));
 
-    // Home: A on the first Quick pick starts Alpha.
-    press(&mut pad, "A");
-    let alpha = wait_until("Alpha on screen", 60, || gs.shown_pid().filter(|p| is(&one, *p)));
+    // Home: A on the first Quick pick starts Alpha. The controller may not be seen yet on a
+    // slow runner, so press again until it is (A while launching does nothing more).
+    let mut presses = 0;
+    let mut last = Instant::now() - Duration::from_secs(60);
+    let alpha = wait_until("Alpha on screen", 60, || {
+        if presses < 4 && last.elapsed() >= Duration::from_secs(8) {
+            press(&mut pad, "A");
+            presses += 1;
+            last = Instant::now();
+        }
+        gs.shown_pid().filter(|p| is(&one, *p))
+    });
     // Started in its own scope, so its memory can be moved out of RAM.
     let cg = std::fs::read_to_string(format!("/proc/{alpha}/cgroup")).unwrap();
     assert!(cg.contains("/qs-game-"), "Alpha isn't in its own scope: {cg}");

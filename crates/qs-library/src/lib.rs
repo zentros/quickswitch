@@ -7,6 +7,7 @@
 pub mod appinfo;
 pub mod heroic;
 pub mod lutris;
+pub mod runners;
 pub mod vdf;
 
 use serde::{Deserialize, Serialize};
@@ -352,7 +353,7 @@ pub mod steam {
         Art { cover, banner, hero, logo }
     }
 
-    fn library_dirs(steam: &Path) -> Vec<PathBuf> {
+    pub fn library_dirs(steam: &Path) -> Vec<PathBuf> {
         let mut dirs = vec![steam.to_path_buf()];
         if let Ok(text) = std::fs::read_to_string(steam.join("steamapps").join("libraryfolders.vdf")) {
             let v = vdf::parse(&text);

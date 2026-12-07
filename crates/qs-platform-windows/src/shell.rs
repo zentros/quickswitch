@@ -112,6 +112,16 @@ pub fn open_uri(uri: &str) -> Result<(), String> {
     if (r as isize) > 32 { Ok(()) } else { Err(format!("the store didn't open it (error {})", r as isize)) }
 }
 
+/// Linux runs Windows games through Proton or Wine with this; Windows starts them directly.
+pub fn start_command(
+    _argv: &[std::ffi::OsString],
+    _args: &str,
+    _env: &[(String, std::ffi::OsString)],
+    _dir: Option<&std::path::Path>,
+) -> std::io::Result<()> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "Windows games start directly on Windows"))
+}
+
 /// Starts `path` with `args` exactly as written (a Windows command-line tail) in `dir`.
 pub fn start_exe(path: &std::path::Path, args: &str, dir: Option<&std::path::Path>) -> std::io::Result<()> {
     use std::os::windows::process::CommandExt;

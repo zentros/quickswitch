@@ -11,6 +11,8 @@ mod art;
 #[cfg(any(windows, target_os = "linux"))]
 mod pad;
 #[cfg(any(windows, target_os = "linux"))]
+mod runner;
+#[cfg(any(windows, target_os = "linux"))]
 mod shell;
 #[cfg(any(windows, target_os = "linux"))]
 mod ui;

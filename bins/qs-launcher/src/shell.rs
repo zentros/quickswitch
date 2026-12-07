@@ -728,7 +728,7 @@ impl Shell {
         let game = game.clone();
         std::thread::spawn(move || {
             me.freeze_running(None);
-            if let Err(e) = start(&game.launch) {
+            if let Err(e) = start_game(&game) {
                 me.say(format!("Couldn't start {}: {e}", game.title));
                 return me.set_mode(Mode::Home);
             }
@@ -882,6 +882,17 @@ fn running_in(dir: &std::path::Path) -> Option<(WindowId, u32)> {
         .into_iter()
         .filter(|(_, pid)| *pid != me)
         .find(|(_, pid)| desktop::exe_path(*pid).is_some_and(|exe| qs_library::path_in(&exe, dir)))
+}
+
+/// Starts a library game: on Linux a Windows `.exe` runs with its Proton or Wine runner.
+fn start_game(game: &Game) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if let Launch::Exe { path, args, dir } = &game.launch
+        && crate::runner::is_windows_exe(path)
+    {
+        return crate::runner::start(game, path, args, dir.as_deref());
+    }
+    start(&game.launch)
 }
 
 /// Starts a game the way its store wants.

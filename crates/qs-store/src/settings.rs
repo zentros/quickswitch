@@ -53,6 +53,8 @@ pub struct Settings {
     /// QS Launcher stays full screen behind games (like Steam Big Picture), so the desktop never
     /// shows between games or when one crashes.
     pub launcher_backdrop: bool,
+    /// Linux: the runner for Windows games that have none chosen (none: the newest GE-Proton).
+    pub default_runner: Option<String>,
 }
 
 impl Default for Settings {
@@ -69,6 +71,7 @@ impl Default for Settings {
             manage_memory: true,
             boot_into_launcher: false,
             launcher_backdrop: true,
+            default_runner: None,
         }
     }
 }

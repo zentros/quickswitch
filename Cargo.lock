@@ -2555,6 +2555,7 @@ dependencies = [
  "libc",
  "qs-core",
  "qs-platform",
+ "tempfile",
  "x11rb",
 ]
 

@@ -13,5 +13,8 @@ libc.workspace = true
 gilrs = "0.11"
 x11rb = { version = "0.13", features = ["res"] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true

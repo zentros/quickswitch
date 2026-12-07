@@ -7,7 +7,7 @@
 pub mod games;
 pub mod settings;
 
-pub use games::{GameOptions, GamePrefs};
+pub use games::{Compat, GameOptions, GamePrefs};
 pub use settings::{SessionRecord, SessionStore, Settings};
 
 use qs_platform::{FreezeJournal, FreezeTarget, Result};

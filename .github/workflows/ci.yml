@@ -84,6 +84,7 @@ jobs:
           sh scripts/preview.sh target/debug/QSLauncher preview-linux.png home
           sh scripts/preview.sh target/debug/QSLauncher preview-linux-library.png library
           sh scripts/preview.sh target/debug/QSLauncher preview-linux-options.png options
+          sh scripts/preview.sh target/debug/QSLauncher preview-linux-compat.png compat
       # The gamescope session (docs/LINUX.md §3): gamescope runs headless in an Arch Linux
       # container (Ubuntu 24.04 doesn't package it), sharing its X socket and the host's process
       # ids. The launcher and its games run here, in the user session, where freezing works, and a

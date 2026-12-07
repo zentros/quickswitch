@@ -107,6 +107,7 @@ const I_HIDE: &str = "\u{ED1A}";
 const I_SHOW: &str = "\u{E7B3}";
 const I_KEYBOARD: &str = "\u{E765}";
 const I_VERIFY: &str = "\u{E930}";
+const I_WRENCH: &str = "\u{E90F}";
 
 /// Segoe battery glyphs: 0–90 % in tens, then full.
 fn battery_glyph(percent: u8) -> &'static str {
@@ -259,6 +260,26 @@ fn spinner(p: &Painter, center: Pos2, r: f32, t: f32, color: Color32) {
     p.add(Shape::line(pts, Stroke::new(r * 0.16, color)));
 }
 
+fn switch_value(c: &qs_store::Compat, sw: Switch) -> bool {
+    match sw {
+        Switch::Dxvk => c.dxvk,
+        Switch::Sync => c.sync,
+        Switch::Fsr => c.fsr,
+        Switch::MangoHud => c.mangohud,
+        Switch::GameMode => c.gamemode,
+    }
+}
+
+fn set_switch(c: &mut qs_store::Compat, sw: Switch, v: bool) {
+    match sw {
+        Switch::Dxvk => c.dxvk = v,
+        Switch::Sync => c.sync = v,
+        Switch::Fsr => c.fsr = v,
+        Switch::MangoHud => c.mangohud = v,
+        Switch::GameMode => c.gamemode = v,
+    }
+}
+
 /// A Steam game's app id.
 fn steam_appid(g: &Game) -> Option<&str> {
     g.id.strip_prefix("steam:").filter(|_| g.source == qs_library::Source::Steam)
@@ -370,6 +391,8 @@ enum Overlay {
     Keyboard,
     /// A game's options (`opts_game`), from Menu on its tile.
     Game,
+    /// Linux: the game's runner and switches.
+    Compat,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -402,6 +425,20 @@ enum Item {
     GVerify,
     GHide,
     GUninstall,
+    /// Linux: the runner picker.
+    GCompat,
+    CRunner,
+    CToggle(Switch),
+}
+
+/// A compatibility switch.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Switch {
+    Dxvk,
+    Sync,
+    Fsr,
+    MangoHud,
+    GameMode,
 }
 
 /// Something under the mouse this frame, and what clicking it does.
@@ -440,6 +477,9 @@ struct App {
     opts_size: Arc<Mutex<Option<u64>>>,
     /// Typing a game's launch arguments (into `typed`) rather than the Library search.
     args_for: Option<String>,
+    /// Linux: the runners found when Compatibility opened, and the default one from Settings.
+    runners: Vec<qs_library::runners::Runner>,
+    default_runner: Option<String>,
     /// What the focus is on, so it stays on the same game when the rows reorder.
     focus_session: Option<u64>,
     focus_game: Option<String>,
@@ -558,6 +598,7 @@ impl App {
             ],
             Overlay::Power => vec![Item::Desktop, Item::Sleep, Item::PowerOff, Item::Restart, Item::ShutDown],
             Overlay::Game => self.game_items(),
+            Overlay::Compat => self.compat_items(),
             Overlay::None | Overlay::Keyboard => vec![],
         }
     }
@@ -577,6 +618,19 @@ impl App {
     /// Left/right on a menu row that has a value.
     fn adjust(&mut self, item: &Item, dir: i32) {
         match item {
+            Item::CRunner => {
+                // None (the default), then every runner found, wrapping around.
+                let id = self.opts_game.clone();
+                let n = self.runners.len() as i32 + 1;
+                let cur = self.prefs.get(&id).compat.runner;
+                let i = cur.and_then(|c| self.runners.iter().position(|r| r.id == c)).map_or(0, |i| i as i32 + 1);
+                let j = (i + dir).rem_euclid(n);
+                let pick = (j > 0).then(|| self.runners[j as usize - 1].id.clone());
+                self.prefs.update(&id, |o| o.compat.runner = pick);
+                self.save_prefs();
+                // DXVK only applies to Proton: keep the selection on the same row.
+                self.sel = self.sel.min(self.compat_items().len().saturating_sub(1));
+            }
             Item::Audio => self.activate(Item::Audio),
             Item::Volume => {
                 let v = ((self.devices.volume * 20.0).round() + dir as f32).clamp(0.0, 20.0) / 20.0;
@@ -676,6 +730,50 @@ impl App {
             Item::GVerify => (I_VERIFY, "Verify files".into(), Some("Steam checks and repairs the install".into())),
             Item::GHide if self.is_hidden(&self.opts_game) => (I_SHOW, "Show in library".into(), None),
             Item::GHide => (I_HIDE, "Hide from library".into(), Some("The Hidden filter still lists it".into())),
+            Item::GCompat => {
+                let c = self.prefs.get(&self.opts_game).compat;
+                let sub = match self.chosen_runner(&c) {
+                    Some(r) if c.runner.is_some() => r.name.clone(),
+                    Some(r) => format!("Default: {}", r.name),
+                    None => "Proton or Wine".into(),
+                };
+                (I_WRENCH, "Compatibility".into(), Some(sub))
+            }
+            Item::CRunner => {
+                let c = self.prefs.get(&self.opts_game).compat;
+                match self.chosen_runner(&c) {
+                    Some(r) => {
+                        let mut sub = vec![r.from.to_string()];
+                        if c.runner.is_none() {
+                            sub.insert(0, "Default".into());
+                        }
+                        if qs_library::runners::recommended(&self.runners).is_some_and(|x| x.id == r.id) {
+                            sub.push("Recommended".into());
+                        }
+                        sub.push("Left and right change it".into());
+                        (I_WRENCH, format!("Runner: {}", r.name), Some(sub.join("  \u{B7}  ")))
+                    }
+                    None => (
+                        I_WRENCH,
+                        "No Proton or Wine found".into(),
+                        Some("Download one in Settings".into()),
+                    ),
+                }
+            }
+            Item::CToggle(sw) => {
+                let c = self.prefs.get(&self.opts_game).compat;
+                let on = switch_value(&c, *sw);
+                let (name, sub) = match sw {
+                    Switch::Dxvk => ("DXVK and VKD3D", "Direct3D through Vulkan; off uses WineD3D"),
+                    Switch::Sync => ("Esync and Fsync", "Faster threading; turn off if the game hangs"),
+                    Switch::Fsr => {
+                        ("FSR upscaling", "Sharper picture when the game runs below the screen's resolution")
+                    }
+                    Switch::MangoHud => ("MangoHud", "Frame rate and temperatures over the game"),
+                    Switch::GameMode => ("GameMode", "Lets the CPU run at full speed while you play"),
+                };
+                (I_SETTINGS, format!("{name}: {}", if on { "On" } else { "Off" }), Some(sub.into()))
+            }
             Item::GUninstall => {
                 let g = self.opts_game();
                 match g.map(|g| g.source) {
@@ -697,6 +795,21 @@ impl App {
 
     fn activate(&mut self, item: Item) {
         match item {
+            Item::GCompat => {
+                let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
+                self.runners = qs_library::runners::find(&qs_library::runners::Roots::for_home(&home));
+                self.default_runner = self.shell.core.lock().unwrap().settings.default_runner.clone();
+                self.open_overlay(Overlay::Compat);
+            }
+            Item::CRunner => self.adjust(&Item::CRunner, 1),
+            Item::CToggle(sw) => {
+                let id = self.opts_game.clone();
+                self.prefs.update(&id, |o| {
+                    let v = !switch_value(&o.compat, sw);
+                    set_switch(&mut o.compat, sw, v);
+                });
+                self.save_prefs();
+            }
             Item::GPlay => {
                 self.overlay = Overlay::None;
                 if let Some(g) = self.opts_game().cloned() {
@@ -1148,6 +1261,8 @@ impl App {
                 let items = self.overlay_items();
                 if matches!(b, Button::Y | Button::Menu) {
                     self.overlay = Overlay::None;
+                } else if self.overlay == Overlay::Compat {
+                    self.menu_button(b, &items, |me| me.back_to_options(Item::GCompat));
                 } else {
                     self.menu_button(b, &items, |me| me.overlay = Overlay::None);
                 }
@@ -1172,6 +1287,13 @@ impl App {
 
     /// Leaves the keyboard: for the search, or (typing into another window) back to it, typing
     /// `text` there.
+    /// From a game's sub-page back to its options, on the item that opened it.
+    fn back_to_options(&mut self, on: Item) {
+        self.overlay = Overlay::Game;
+        self.overlay_since = Instant::now();
+        self.sel = self.game_items().iter().position(|i| *i == on).unwrap_or(0);
+    }
+
     fn close_keyboard(&mut self, text: Option<String>) {
         if self.typing() {
             self.spawn(move |s| s.finish_typing(text));
@@ -1182,9 +1304,7 @@ impl App {
                 self.save_prefs();
             }
             self.typed.clear();
-            self.overlay = Overlay::Game;
-            self.overlay_since = Instant::now();
-            self.sel = self.game_items().iter().position(|i| *i == Item::GArgs).unwrap_or(0);
+            self.back_to_options(Item::GArgs);
         } else {
             self.overlay = Overlay::None;
         }
@@ -1485,6 +1605,12 @@ impl App {
         if g.installed && (matches!(g.launch, Launch::Exe { .. }) || steam_appid(g).is_some()) {
             v.push(Item::GArgs);
         }
+        if cfg!(target_os = "linux")
+            && g.installed
+            && matches!(&g.launch, Launch::Exe { path, .. } if crate::runner::is_windows_exe(path))
+        {
+            v.push(Item::GCompat);
+        }
         if g.installed && steam_appid(g).is_some() {
             v.push(Item::GVerify);
         }
@@ -1492,6 +1618,22 @@ impl App {
         if g.installed {
             v.push(Item::GUninstall);
         }
+        v
+    }
+
+    /// The runner a game would run with now.
+    fn chosen_runner(&self, c: &qs_store::Compat) -> Option<&qs_library::runners::Runner> {
+        crate::runner::pick(&self.runners, c, self.default_runner.as_deref())
+    }
+
+    fn compat_items(&self) -> Vec<Item> {
+        let c = self.prefs.get(&self.opts_game).compat;
+        let proton = self.chosen_runner(&c).is_none_or(|r| r.kind == qs_library::runners::Kind::Proton);
+        let mut v = vec![Item::CRunner];
+        if proton {
+            v.push(Item::CToggle(Switch::Dxvk));
+        }
+        v.extend([Switch::Sync, Switch::Fsr, Switch::MangoHud, Switch::GameMode].map(Item::CToggle));
         v
     }
 
@@ -2619,9 +2761,15 @@ impl App {
         let _ = ui;
         clicks.push((r, Click::Dismiss));
         let items = self.overlay_items();
-        let game = if self.overlay == Overlay::Game { self.opts_game() } else { None };
-        let details = game.map(|g| self.game_details(g));
+        let game = if matches!(self.overlay, Overlay::Game | Overlay::Compat) { self.opts_game() } else { None };
+        let details = match self.overlay {
+            Overlay::Compat => game.map(|g| g.title.clone()),
+            _ => game.map(|g| self.game_details(g)),
+        };
         let (title, width, anchor) = match (self.overlay, game) {
+            (Overlay::Compat, Some(_)) => {
+                ("Compatibility".to_string(), 640.0 * s, pos2(r.center().x - 320.0 * s, r.top() + 130.0 * s))
+            }
             (Overlay::Power, _) => {
                 ("Power".to_string(), 440.0 * s, pos2(r.right() - 96.0 * s - 440.0 * s, r.top() + 112.0 * s))
             }
@@ -2913,6 +3061,17 @@ impl eframe::App for App {
             && std::env::var("QS_PREVIEW_SCREEN").is_ok_and(|v| v == "library")
         {
             PREVIEW_LIBRARY.call_once(|| self.open_library());
+        }
+        // QS_PREVIEW_SCREEN=compat: the Compatibility page (Linux), for the first game.
+        if preview().is_some()
+            && self.mode == Mode::Home
+            && !self.picks.is_empty()
+            && std::env::var("QS_PREVIEW_SCREEN").is_ok_and(|v| v == "compat")
+        {
+            PREVIEW_LIBRARY.call_once(|| {
+                self.open_options(Focus::Pick(0));
+                self.activate(Item::GCompat);
+            });
         }
         // QS_PREVIEW_SCREEN=options: a favourite game's options (the favourite isn't saved).
         if preview().is_some()
@@ -3494,6 +3653,8 @@ pub fn run() {
                 opts_from: Focus::Pick(0),
                 opts_size: Arc::default(),
                 args_for: None,
+                runners: Vec::new(),
+                default_runner: None,
                 focus_session: None,
                 focus_game: None,
                 picks: Vec::new(),

@@ -1,0 +1,196 @@
+//! Linux: Windows games run with Proton or Wine, picked per game (docs/LINUX.md §5). Proton goes
+//! through umu-run when it is installed (the Steam Linux Runtime and protonfixes without the Steam
+//! client), otherwise through Proton's own script; Wine runs directly. Each game gets its own
+//! prefix. Building the command is plain code, tested on every system.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
+use qs_library::runners::{self, Kind, Runner};
+use qs_store::Compat;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+/// Helpers found on this PC.
+#[derive(Debug, Clone, Default)]
+pub struct Tools {
+    pub umu: Option<PathBuf>,
+    pub gamemoderun: Option<PathBuf>,
+    /// Steam's folder (Proton's script wants one even without the client running).
+    pub steam: Option<PathBuf>,
+}
+
+impl Tools {
+    /// Looks next to the launcher (a bundled umu-run), then on PATH.
+    pub fn find() -> Self {
+        let mut dirs: Vec<PathBuf> =
+            std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)).into_iter().collect();
+        if let Some(p) = std::env::var_os("PATH") {
+            dirs.extend(std::env::split_paths(&p));
+        }
+        let find = |name: &str| dirs.iter().map(|d| d.join(name)).find(|p| p.is_file());
+        Self { umu: find("umu-run"), gamemoderun: find("gamemoderun"), steam: qs_library::steam::steam_dir() }
+    }
+}
+
+/// Whether a file is a Windows program, which runs through a runner on Linux.
+pub fn is_windows_exe(p: &Path) -> bool {
+    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+}
+
+/// The game's chosen runner, or the default one.
+pub fn pick<'a>(all: &'a [Runner], c: &Compat, default: Option<&str>) -> Option<&'a Runner> {
+    let by_id = |id: &str| all.iter().find(|r| r.id == id);
+    c.runner.as_deref().and_then(by_id).or_else(|| default.and_then(by_id)).or_else(|| runners::recommended(all))
+}
+
+/// What to run: the program and its arguments (the game's own launch arguments go after), and
+/// the environment to add.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    pub argv: Vec<OsString>,
+    pub env: Vec<(String, OsString)>,
+}
+
+pub fn plan(runner: &Runner, exe: &Path, prefix: &Path, steam_app: Option<&str>, c: &Compat, t: &Tools) -> Plan {
+    let mut argv: Vec<OsString> = Vec::new();
+    let mut env: Vec<(String, OsString)> = vec![("WINEPREFIX".into(), prefix.into())];
+    if c.gamemode
+        && let Some(g) = &t.gamemoderun
+    {
+        argv.push(g.into());
+    }
+    if c.fsr {
+        set(&mut env, "WINE_FULLSCREEN_FSR", "1");
+    }
+    if c.mangohud {
+        set(&mut env, "MANGOHUD", "1");
+    }
+    match runner.kind {
+        Kind::Proton => {
+            if !c.dxvk {
+                set(&mut env, "PROTON_USE_WINED3D", "1");
+            }
+            if !c.sync {
+                set(&mut env, "PROTON_NO_ESYNC", "1");
+                set(&mut env, "PROTON_NO_FSYNC", "1");
+            }
+            match &t.umu {
+                Some(umu) => {
+                    set(&mut env, "GAMEID", steam_app.map_or("umu-0".into(), |a| format!("umu-{a}")));
+                    set(&mut env, "PROTONPATH", &runner.path);
+                    argv.push(umu.into());
+                }
+                None => {
+                    // Proton keeps the prefix in `<data>/pfx`; `prepare` links that to the
+                    // prefix itself, so both ways share one prefix.
+                    set(&mut env, "STEAM_COMPAT_DATA_PATH", prefix);
+                    let client = t.steam.clone().unwrap_or_else(|| prefix.to_path_buf());
+                    set(&mut env, "STEAM_COMPAT_CLIENT_INSTALL_PATH", &client);
+                    let id = steam_app.unwrap_or("0");
+                    set(&mut env, "SteamAppId", id);
+                    set(&mut env, "SteamGameId", id);
+                    argv.push(runner.path.join("proton").into());
+                    argv.push("run".into());
+                }
+            }
+        }
+        Kind::Wine => {
+            if c.sync {
+                set(&mut env, "WINEESYNC", "1");
+                set(&mut env, "WINEFSYNC", "1");
+            }
+            argv.push(runner.path.clone().into());
+        }
+    }
+    argv.push(exe.into());
+    Plan { argv, env }
+}
+
+fn set(env: &mut Vec<(String, OsString)>, k: &str, v: impl AsRef<std::ffi::OsStr>) {
+    env.push((k.into(), v.as_ref().to_owned()));
+}
+
+/// Starts a Windows game with its runner, in its own prefix.
+#[cfg(target_os = "linux")]
+pub fn start(game: &qs_library::Game, exe: &Path, args: &str, dir: Option<&Path>) -> Result<(), String> {
+    let home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME isn't set")?);
+    let c = qs_store::GamePrefs::load().get(&game.id).compat;
+    let all = runners::find(&runners::Roots::for_home(&home));
+    let default = qs_store::Settings::load().default_runner;
+    let r = pick(&all, &c, default.as_deref()).ok_or("no Proton or Wine found: download one in Settings")?;
+    let prefix = runners::prefix_dir(&home, &game.id);
+    prepare(&prefix).map_err(|e| format!("couldn't make its Wine prefix: {e}"))?;
+    let steam_app = game.id.strip_prefix("steam:");
+    let p = plan(r, exe, &prefix, steam_app, &c, &Tools::find());
+    eprintln!("QS Launcher: {} with {}", game.title, r.name);
+    crate::os::shell::start_command(&p.argv, args, &p.env, dir).map_err(|e| e.to_string())
+}
+
+/// Makes the prefix folder, with `pfx` pointing at itself for Proton's script.
+#[cfg(target_os = "linux")]
+fn prepare(prefix: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(prefix)?;
+    let pfx = prefix.join("pfx");
+    if std::fs::symlink_metadata(&pfx).is_err() {
+        std::os::unix::fs::symlink(".", &pfx)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn runner(kind: Kind) -> Runner {
+        Runner { id: "x".into(), name: "x".into(), kind, path: "/r".into(), from: "Custom" }
+    }
+
+    fn has(p: &Plan, k: &str, v: &str) -> bool {
+        p.env.iter().any(|(a, b)| a == k && b == v)
+    }
+
+    #[test]
+    fn proton_through_umu() {
+        let t = Tools { umu: Some("/u/umu-run".into()), gamemoderun: Some("/u/gamemoderun".into()), steam: None };
+        let c = Compat { dxvk: false, sync: false, fsr: true, mangohud: true, gamemode: true, ..Compat::default() };
+        let p = plan(&runner(Kind::Proton), Path::new("/g/game.exe"), Path::new("/pfx"), Some("730"), &c, &t);
+        assert_eq!(p.argv, ["/u/gamemoderun", "/u/umu-run", "/g/game.exe"].map(OsString::from));
+        for (k, v) in [
+            ("WINEPREFIX", "/pfx"),
+            ("GAMEID", "umu-730"),
+            ("PROTONPATH", "/r"),
+            ("PROTON_USE_WINED3D", "1"),
+            ("PROTON_NO_FSYNC", "1"),
+            ("WINE_FULLSCREEN_FSR", "1"),
+            ("MANGOHUD", "1"),
+        ] {
+            assert!(has(&p, k, v), "{k}={v}");
+        }
+    }
+
+    #[test]
+    fn proton_script_and_wine() {
+        let t = Tools::default();
+        let c = Compat::default();
+        let p = plan(&runner(Kind::Proton), Path::new("/g/game.exe"), Path::new("/pfx"), None, &c, &t);
+        let script = Path::new("/r").join("proton");
+        assert_eq!(p.argv, [script.as_os_str(), "run".as_ref(), "/g/game.exe".as_ref()]);
+        assert!(has(&p, "STEAM_COMPAT_DATA_PATH", "/pfx") && has(&p, "SteamAppId", "0"));
+        assert!(!has(&p, "PROTON_USE_WINED3D", "1"));
+        let w = plan(&runner(Kind::Wine), Path::new("/g/game.exe"), Path::new("/pfx"), None, &c, &t);
+        assert_eq!(w.argv, ["/r", "/g/game.exe"].map(OsString::from));
+        assert!(has(&w, "WINEESYNC", "1") && has(&w, "WINEPREFIX", "/pfx"));
+    }
+
+    #[test]
+    fn picks_the_chosen_runner_then_the_default() {
+        let mk = |id: &str| Runner { id: id.into(), ..runner(Kind::Proton) };
+        let all = [mk("proton:A"), mk("proton:GE-Proton10-4"), mk("wine:system")];
+        let mut c = Compat::default();
+        assert_eq!(pick(&all, &c, Some("wine:system")).unwrap().id, "wine:system");
+        c.runner = Some("proton:A".into());
+        assert_eq!(pick(&all, &c, Some("wine:system")).unwrap().id, "proton:A");
+        c.runner = Some("gone".into());
+        assert_eq!(pick(&all, &c, None).unwrap().id, "proton:A");
+        assert!(is_windows_exe(Path::new("/g/Game.EXE")) && !is_windows_exe(Path::new("/g/game.sh")));
+    }
+}

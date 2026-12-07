@@ -162,14 +162,17 @@ else (the power menu on Home's header, Settings from the Library header); the hi
 | Favourite / Remove from favourites | A star on the tile; favourites come first in Quick picks, and the Library gets a **Favourites** filter |
 | Close game | When the game is running or paused (same as X today) |
 | Compatibility (**Linux only**) | The runner picker and switches above |
-| Launch arguments | Extra arguments for the game's exe, typed with the on-screen keyboard. For Steam games they're written to Steam's own launch options (while Steam is closed, like the runner) |
-| Verify files | Steam (`steam://validate/<id>`) and Heroic games: the store checks and repairs the install |
+| Launch arguments | Extra arguments for the game, typed with the on-screen keyboard (or a real one). Added after the exe's own; Steam games start through `steam://run/<id>//<args>/`, so Steam's own launch options aren't touched |
+| Verify files | Steam games (`steam://validate/<id>`): Steam checks and repairs the install, with the controller driving the mouse until Guide |
 | Hide from library | Takes it off Home and the Library; the Library's **Hidden** filter lists hidden games to unhide them |
-| Uninstall | Store games: the store's own uninstaller (Steam's dialog, Heroic/Lutris uninstall), with the controller driving the mouse as for installs; nothing is deleted by the launcher itself. Games the launcher installed (phase 6) and games added by hand: the launcher removes them after a second press to confirm, and asks separately whether to delete the Proton prefix (saves can live there). A game added only to `library.toml` is just removed from the list |
+| Uninstall | Steam games: Steam's own dialog (`steam://uninstall/<id>`), with the controller driving the mouse as for installs; other stores: a note to uninstall there. Nothing is deleted by the launcher itself. Games the launcher installed (phase 6) and games added by hand: the launcher removes them after a second press to confirm, and asks separately whether to delete the Proton prefix (saves can live there). A game added only to `library.toml` is just removed from the list |
 | Details line | Store, size on disk, last played, and on Linux the runner in use |
 
-Favourites, hidden games and launch arguments are saved per game id in the launcher's settings,
-so they survive library rescans and are the same on both systems' settings format.
+Favourites, hidden games and launch arguments are saved per game id in `games.toml` next to the
+settings, so they survive library rescans and are the same on both systems.
+
+**Done** (phase 6): everything above except the Compatibility item, which comes with the runners.
+`QS_PREVIEW_SCREEN=options` renders the pop-up (CI's `preview-linux-options.png`).
 
 ## 5b. Page tabs: Home and Library (Windows and Linux)
 

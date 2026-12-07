@@ -62,16 +62,31 @@ pub fn open_uri(uri: &str) -> Result<(), String> {
 /// are then frozen as one, and its memory is charged to the scope, so moving it out of RAM
 /// reaches all of it (see the crate's docs).
 pub fn start_exe(path: &Path, args: &str, dir: Option<&Path>) -> std::io::Result<()> {
+    start_command(&[path.as_os_str().to_owned()], args, &[], dir)
+}
+
+/// Starts `argv` (then `args`, split like a command line) with extra environment variables, in
+/// the game's own scope when there can be one.
+pub fn start_command(
+    argv: &[std::ffi::OsString],
+    args: &str,
+    env: &[(String, std::ffi::OsString)],
+    dir: Option<&Path>,
+) -> std::io::Result<()> {
+    let Some((program, rest)) = argv.split_first() else {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "nothing to start"));
+    };
     let mut cmd = match own_scope() {
         Some(unit) => {
             // `--scope` runs the command in place (same pid, environment and folder).
             let mut c = std::process::Command::new("systemd-run");
-            c.args(["--user", "--scope", "--quiet", "--collect", &format!("--unit={unit}"), "--"]).arg(path);
+            c.args(["--user", "--scope", "--quiet", "--collect", &format!("--unit={unit}"), "--"]).arg(program);
             c
         }
-        None => std::process::Command::new(path),
+        None => std::process::Command::new(program),
     };
-    cmd.args(split_args(args));
+    cmd.args(rest).args(split_args(args));
+    cmd.envs(env.iter().map(|(k, v)| (k, v)));
     if let Some(d) = dir {
         cmd.current_dir(d);
     }

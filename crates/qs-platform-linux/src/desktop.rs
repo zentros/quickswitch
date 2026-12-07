@@ -71,8 +71,42 @@ pub fn focus_process(pids: &[u32]) -> bool {
 }
 
 /// The program a process runs.
+/// A process's program. Under Wine or Proton that is the Windows program it runs (its Unix
+/// path), not Wine's loader, so games are found by their install folder either way.
 pub fn exe_path(pid: u32) -> Option<PathBuf> {
-    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    let loader = exe.file_name().is_some_and(|n| n.to_string_lossy().starts_with("wine"));
+    if loader && let Some(win) = wine_exe(pid) {
+        return Some(win);
+    }
+    Some(exe)
+}
+
+/// The Windows program a Wine process runs: Wine puts its path in argv[0] (`C:\...\game.exe`),
+/// mapped back through the prefix's drive links.
+fn wine_exe(pid: u32) -> Option<PathBuf> {
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let argv0 = String::from_utf8_lossy(cmdline.split(|b| *b == 0).next()?).into_owned();
+    let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
+    let var = |k: &str| {
+        environ.split(|b| *b == 0).find_map(|e| {
+            let e = String::from_utf8_lossy(e);
+            e.strip_prefix(k).and_then(|r| r.strip_prefix('=')).map(PathBuf::from)
+        })
+    };
+    let prefix = var("WINEPREFIX").or_else(|| var("HOME").map(|h| h.join(".wine")))?;
+    wine_to_unix(&argv0, &prefix)
+}
+
+/// `C:\Games\x.exe` → the file under the prefix's `dosdevices/c:` link.
+pub fn wine_to_unix(win: &str, prefix: &std::path::Path) -> Option<PathBuf> {
+    let b = win.as_bytes();
+    if b.len() < 3 || !b[0].is_ascii_alphabetic() || b[1] != b':' || b[2] != b'\\' {
+        return None;
+    }
+    let drive = prefix.join("dosdevices").join(format!("{}:", (b[0] as char).to_ascii_lowercase()));
+    let root = std::fs::canonicalize(drive).ok()?;
+    Some(win[3..].split('\\').filter(|p| !p.is_empty()).fold(root, |p, part| p.join(part)))
 }
 
 /// Everything a game started. On Windows this is a Job Object; on Linux the game's systemd scope
@@ -103,4 +137,25 @@ pub fn terminate(key: ProcKey) -> Result<()> {
         return Err(Error::os("kill", std::io::Error::last_os_error()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn wine_paths_map_through_the_drive_links() {
+        let t = tempfile::tempdir().unwrap();
+        let prefix = t.path().join("pfx");
+        let games = t.path().join("games");
+        std::fs::create_dir_all(prefix.join("dosdevices")).unwrap();
+        std::fs::create_dir_all(prefix.join("drive_c")).unwrap();
+        std::fs::create_dir_all(&games).unwrap();
+        std::os::unix::fs::symlink("../drive_c", prefix.join("dosdevices/c:")).unwrap();
+        std::os::unix::fs::symlink(&games, prefix.join("dosdevices/z:")).unwrap();
+        let c = std::fs::canonicalize(prefix.join("drive_c")).unwrap();
+        assert_eq!(super::wine_to_unix(r"C:\Games\X\x.exe", &prefix), Some(c.join("Games/X/x.exe")));
+        let z = std::fs::canonicalize(&games).unwrap();
+        assert_eq!(super::wine_to_unix(r"z:\a\\b.exe", &prefix), Some(z.join("a/b.exe")));
+        assert_eq!(super::wine_to_unix("/usr/bin/x", &prefix), None);
+        assert_eq!(super::wine_to_unix(r"Q:\x.exe", &prefix), None);
+    }
 }
