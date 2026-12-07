@@ -753,11 +753,7 @@ impl App {
                         sub.push("Left and right change it".into());
                         (I_WRENCH, format!("Runner: {}", r.name), Some(sub.join("  \u{B7}  ")))
                     }
-                    None => (
-                        I_WRENCH,
-                        "No Proton or Wine found".into(),
-                        Some("Download one in Settings".into()),
-                    ),
+                    None => (I_WRENCH, "No Proton or Wine found".into(), Some("Download one in Settings".into())),
                 }
             }
             Item::CToggle(sw) => {

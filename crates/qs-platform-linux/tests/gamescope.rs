@@ -6,7 +6,9 @@
 //!
 //! Runs when `QS_GAMESCOPE_LAUNCHER` names the launcher, `QS_GAMESCOPE_GAME` an X11 program to use
 //! as both games, and `DISPLAY` is gamescope's Xwayland (CI starts gamescope headless in a
-//! container); skipped otherwise.
+//! container); skipped otherwise. With `QS_GAMESCOPE_WINE_GAME` (a Windows `.exe`, see
+//! `wine-test.c`) a third game runs with Wine (docs/LINUX.md §5): its own prefix and scope, its
+//! window found through the Windows program Wine runs, frozen under the Guide panel.
 #![cfg(target_os = "linux")]
 
 mod common;
@@ -197,15 +199,19 @@ fn launcher_runs_the_gamescope_session() {
     }
     let config = dir.join("config");
     std::fs::create_dir_all(&config).unwrap();
-    std::fs::write(
-        config.join("library.toml"),
-        format!(
-            "[[game]]\ntitle = \"Alpha Test\"\nexe = \"{}\"\n\n[[game]]\ntitle = \"Bravo Test\"\nexe = \"{}\"\n",
-            one.display(),
-            two.display()
-        ),
-    )
-    .unwrap();
+    let mut library = format!(
+        "[[game]]\ntitle = \"Alpha Test\"\nexe = \"{}\"\n\n[[game]]\ntitle = \"Bravo Test\"\nexe = \"{}\"\n",
+        one.display(),
+        two.display()
+    );
+    let wine = std::env::var_os("QS_GAMESCOPE_WINE_GAME").map(|w| {
+        let exe = dir.join("games/wine/qs-wine-test.exe");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::copy(w, &exe).unwrap();
+        library += &format!("\n[[game]]\ntitle = \"Wine Test\"\nexe = \"{}\"\n", exe.display());
+        exe
+    });
+    std::fs::write(config.join("library.toml"), library).unwrap();
 
     let Some(mut pad) = virtual_pad() else {
         return skip("/dev/uinput isn't writable");
@@ -217,6 +223,9 @@ fn launcher_runs_the_gamescope_session() {
                 .env("QS_CONFIG_DIR", &config)
                 .env("QS_STATE_DIR", dir.join("state"))
                 .env("QS_NO_STORES", "1")
+                // A new Wine prefix shouldn't ask to install Mono and Gecko.
+                .env("WINEDLLOVERRIDES", "mscoree,mshtml=")
+                .env("WINEDEBUG", "-all")
                 .spawn()
                 .expect("start the launcher"),
         )
@@ -307,9 +316,53 @@ fn launcher_runs_the_gamescope_session() {
     press(&mut pad, "A");
     wait_until("Bravo resumed after the restart", 20, || (gs.shown_pid() == Some(bravo)).then_some(()));
     wait_until("Bravo running", 10, || (!frozen(bravo)).then_some(()));
+    settle();
+
+    // A Windows game: Guide → Home, then the third Quick pick starts it with Wine (the only
+    // runner here), in its own prefix and scope; the Guide panel freezes it like any other.
+    let mut wine_pid = None;
+    if let Some(wine) = &wine {
+        press(&mut pad, "Guide");
+        wait_until("the Guide panel over Bravo", 15, || (gs.shown_pid() == Some(me)).then_some(()));
+        settle();
+        press(&mut pad, "Down");
+        press(&mut pad, "A");
+        settle();
+        assert_eq!(gs.shown_pid(), Some(me), "Home should be on screen");
+        press(&mut pad, "Down");
+        press(&mut pad, "Right");
+        press(&mut pad, "Right");
+        press(&mut pad, "A");
+        let pid = wait_until("the Wine game on screen", 240, || {
+            gs.shown_pid().filter(|p| qs_platform_linux::desktop::exe_path(*p).is_some_and(|e| e == *wine))
+        });
+        wine_pid = Some(pid);
+        let cg = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+        assert!(cg.contains("/qs-game-"), "the Wine game isn't in its own scope: {cg}");
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let prefix = home.join(".local/share/qs-launcher/prefixes/manual_2_Wine_Test");
+        assert!(prefix.join("drive_c").is_dir(), "no prefix at {}", prefix.display());
+        assert!(frozen(bravo), "Bravo should stay frozen while the Wine game plays");
+        settle();
+        press(&mut pad, "Guide");
+        wait_until("the Guide panel over the Wine game", 15, || (gs.shown_pid() == Some(me)).then_some(()));
+        wait_until("the Wine game frozen", 10, || frozen(pid).then_some(()));
+        settle();
+        press(&mut pad, "B");
+        wait_until("back in the Wine game", 15, || (gs.shown_pid() == Some(pid)).then_some(()));
+        wait_until("the Wine game running", 10, || (!frozen(pid)).then_some(()));
+    }
+
     drop(launcher);
     for pid in [alpha, bravo] {
         // SAFETY: plain syscall.
         unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    }
+    // Wine leaves helpers (wineserver, services...) in the game's scope: end them all.
+    if let Some(pid) = wine_pid
+        && let Ok(cg) = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+    {
+        let path = cg.lines().find_map(|l| l.strip_prefix("0::")).unwrap_or("/").to_string();
+        let _ = std::fs::write(format!("/sys/fs/cgroup{path}/cgroup.kill"), "1");
     }
 }
