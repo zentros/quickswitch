@@ -2442,6 +2442,15 @@ impl eframe::App for App {
             self.devices = d.clone();
         }
         self.rebuild_lists();
+        // Preview of the Library screen (QS_PREVIEW_SCREEN=library), once the games are in.
+        static PREVIEW_LIBRARY: std::sync::Once = std::sync::Once::new();
+        if preview().is_some()
+            && self.mode == Mode::Home
+            && !self.games.is_empty()
+            && std::env::var("QS_PREVIEW_SCREEN").is_ok_and(|v| v == "library")
+        {
+            PREVIEW_LIBRARY.call_once(|| self.open_library());
+        }
         // Library names instead of window titles ("BeamNG.drive", not "BeamNG.drive - 0.40 - ...").
         for v in &mut self.views {
             let known = match &v.game {

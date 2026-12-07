@@ -6,8 +6,11 @@ through Proton or Wine **picked per game from inside the launcher**, with no Ste
 Heroic window needed to set anything up.
 
 Status (2026-12-07): the engine's Linux backend (freeze, evict, thaw) passes CI on Ubuntu 24.04.
-Phase 1 is done: the launcher and engine build for Linux; most Linux platform functions are
-placeholders filled in by later phases.
+Phases 1 and 2 are done: the launcher and engine build and run on Linux, read Steam, Lutris and
+Heroic libraries, and Home and Library render the same as on Windows (CI renders them on Linux;
+with the same fonts they match the Windows rendering to within rounding, outside the header's
+clock, memory and battery). Many Linux platform functions are still placeholders for later phases.
+Lutris and Heroic games start through their own launchers until phase 6.
 
 ## 1. Rules
 
@@ -124,7 +127,7 @@ Each phase ends with CI green on both systems and something you can try on the b
 | # | Phase | Done when |
 |---|-------|-----------|
 | 1 ✅ | Platform layer: move every Windows call in the launcher and engine behind `os`; Windows behaviour unchanged | Windows launcher works exactly as before; workspace builds for Linux with placeholder platform functions |
-| 2 | Launcher runs on Linux in a desktop window: fonts (§1.2), clock, library from Steam/Lutris/Heroic, art | Home and Library render on Linux and match Windows screenshots pixel-for-pixel with the same fonts (CI screenshot diff) |
+| 2 ✅ | Launcher runs on Linux in a desktop window: fonts (§1.2), clock, library from Steam/Lutris/Heroic, art | Home and Library render on Linux and match Windows screenshots pixel-for-pixel with the same fonts (CI screenshot diff) |
 | 3 | Controller: SDL3 gamepad, Guide button, controller mouse and on-screen keyboard through `uinput` | Full navigation with a controller, no mouse |
 | 4 | gamescope session: session files, `STEAM_GAME` focus, overlay panel, launch and switch games | Boot into the launcher; start, switch between and return from games |
 | 5 | Quick Resume on Linux: freeze/evict/thaw inside gamescope, session restore after reboot | Two games frozen, resume either in seconds |

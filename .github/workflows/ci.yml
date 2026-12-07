@@ -58,10 +58,11 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -q && sudo apt-get install -y -q xvfb xauth libgl1-mesa-dri libegl1 libxkbcommon-x11-0
-          sh scripts/preview.sh target/debug/QSLauncher preview-linux.png
+          sh scripts/preview.sh target/debug/QSLauncher preview-linux.png home
+          sh scripts/preview.sh target/debug/QSLauncher preview-linux-library.png library
       - name: Upload the rendering (Linux)
         if: runner.os == 'Linux'
         uses: actions/upload-artifact@v7
         with:
           name: launcher-preview-linux
-          path: preview-linux.png
+          path: preview-linux*.png

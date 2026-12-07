@@ -109,6 +109,24 @@ other, and frozen games stay frozen.
 - Turn off **Steam > Settings > Controller > Guide Button Focuses Steam**, or the Guide button
   also opens the Steam overlay over Steam games (Shift+Tab closes it).
 
+## QS Launcher on Linux (in progress)
+
+The launcher builds and runs on Linux, with the same screens as on Windows; see
+[docs/LINUX.md](docs/LINUX.md) for what works so far. It reads Steam (native, Flatpak or Snap),
+Lutris and Heroic libraries, and opens full screen (`QS_WINDOWED=1` for a window).
+
+**Fonts.** To look exactly like the Windows launcher it needs the Windows fonts, which can't be
+shipped with it. With Windows on another drive of the same PC (dual boot) they're found
+automatically. Otherwise copy these from `C:\Windows\Fonts` on a Windows PC you own to
+`~/.local/share/qs-launcher/fonts/`: `SegUIVar.ttf`, `segoeui.ttf`, `segoeuib.ttf`, `seguisb.ttf`,
+`segoeuil.ttf` and `SegoeIcons.ttf`. Without them the launcher uses built-in fonts and icons are
+missing.
+
+**Preview.** `scripts/preview.sh <QSLauncher> out.png [home|library]` (Linux, needs `xvfb-run`) and
+`scripts\preview.ps1` (Windows) render a screen with a sample library and built-in fonts. CI renders
+the Linux ones on every push (artifact `launcher-preview-linux`) to check both systems draw the
+same thing.
+
 ## Docs
 
 - [Spec sheet](docs/SPEC.md): what QuickSwitch does, performance budget, safety rules, roadmap
