@@ -3068,7 +3068,18 @@ impl App {
             font(26.0 * s, "bold"),
             with_alpha(TEXT, k),
         );
-        if let Some(d) = details {
+        if let Some(mut d) = details {
+            // A long folder path: its end, which says where you are.
+            let fits = |t: &str| p.layout_no_wrap(t.into(), font(16.0 * s, "ui"), DIM).size().x <= width - 56.0 * s;
+            while !fits(&d) {
+                // Drop the first folder of what is left.
+                let rest = d.trim_start_matches('…');
+                let Some(cut) = rest.char_indices().skip(1).find(|(_, c)| matches!(c, '/' | '\\')).map(|(i, _)| i)
+                else {
+                    break;
+                };
+                d = format!("…{}", &rest[cut..]);
+            }
             p.text(card.min + vec2(28.0 * s, 66.0 * s), Align2::LEFT_TOP, d, font(16.0 * s, "ui"), with_alpha(DIM, k));
         }
         // The card itself shouldn't dismiss: register it after the full-screen dismiss area.
