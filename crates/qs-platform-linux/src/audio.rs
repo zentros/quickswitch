@@ -34,14 +34,31 @@ fn number(v: &Value) -> Option<u64> {
     v.as_u64().or_else(|| v.as_str()?.parse().ok())
 }
 
+/// The process a stream plays for: on the stream itself (programs using PulseAudio, Wine's
+/// included), or on the PipeWire client it belongs to (native PipeWire programs).
+fn pid_of(objects: &[Value], stream: &Value) -> Option<u32> {
+    let p = props(stream);
+    let pid = number(&p["application.process.id"]).or_else(|| {
+        let client = number(&p["client.id"])?;
+        let c = objects.iter().find(|o| o["id"].as_u64() == Some(client))?;
+        number(&props(c)["application.process.id"])
+    })?;
+    u32::try_from(pid).ok()
+}
+
 /// The audio streams playing from `pids`.
-fn streams_of(objects: &[Value], pids: &[u32]) -> Vec<u64> {
+pub fn streams_of(objects: &[Value], pids: &[u32]) -> Vec<u64> {
     objects
         .iter()
         .filter(|o| class(o) == "Stream/Output/Audio")
-        .filter(|o| number(&props(o)["application.process.id"]).is_some_and(|p| pids.contains(&(p as u32))))
+        .filter(|o| pid_of(objects, o).is_some_and(|p| pids.contains(&p)))
         .filter_map(|o| o["id"].as_u64())
         .collect()
+}
+
+/// Everything PipeWire has, from `pw-dump`.
+pub fn dump_objects() -> Result<Vec<Value>> {
+    dump()
 }
 
 /// Mutes or unmutes the sound of `pids`; returns how many streams changed.
@@ -147,6 +164,10 @@ mod tests {
                 "media.class": "Stream/Output/Audio", "application.process.id": "4242"}}},
             {"id": 71, "type": "PipeWire:Interface:Node", "info": {"props": {
                 "media.class": "Stream/Output/Audio", "application.process.id": 4300}}},
+            {"id": 80, "type": "PipeWire:Interface:Client", "info": {"props": {
+                "application.process.id": 5000}}},
+            {"id": 73, "type": "PipeWire:Interface:Node", "info": {"props": {
+                "media.class": "Stream/Output/Audio", "client.id": 80}}},
             {"id": 72, "type": "PipeWire:Interface:Node", "info": {"props": {
                 "media.class": "Stream/Input/Audio", "application.process.id": 4242}}}
         ]"#,
@@ -171,6 +192,7 @@ mod tests {
         let objects = sample();
         assert_eq!(streams_of(&objects, &[4242]), [70]);
         assert_eq!(streams_of(&objects, &[4242, 4300]), [70, 71]);
+        assert_eq!(streams_of(&objects, &[5000]), [73]);
         assert!(streams_of(&objects, &[1]).is_empty());
     }
 

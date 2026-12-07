@@ -10,8 +10,8 @@ or the game's desktop shortcut) and it continues from the same frame, with no lo
 > games with their last frame, memory management, freeze-on-sleep, power-off resume, notifications
 > and a crash-safe journal. On
 > Linux, the `qs` command-line tool works (freeze / evict / thaw), and QS Launcher runs as a
-> gamescope session that runs Windows games with Proton or Wine, picked per game (see
-> [docs/LINUX.md](docs/LINUX.md)). See the
+> gamescope session with its quick settings, running Windows games with Proton or Wine picked
+> per game (see [docs/LINUX.md](docs/LINUX.md)). See the
 > [roadmap](docs/SPEC.md#11-roadmap).
 
 ## Install (Windows)
@@ -143,7 +143,15 @@ shows the launcher's own keyboard, and Done types the text into the window under
 sudo install -m 755 target/release/QSLauncher scripts/linux/qs-launcher-session /usr/local/bin/
 sudo install -m 644 scripts/linux/qs-launcher.desktop /usr/share/wayland-sessions/
 sudo setcap cap_sys_nice+ep /usr/local/bin/QSLauncher   # optional, see below
+sudo install -m 755 scripts/linux/qs-wake-device /usr/local/bin/              # optional: a controller
+sudo install -m 644 scripts/linux/99-qs-launcher-wake.rules /etc/udev/rules.d/ # wakes the PC
 ```
+
+**Quick settings** work as on Windows, through what the distro already runs: sound outputs and
+volume through PipeWire (`wpctl`, `pw-dump`), brightness through gamescope (so it works on TVs
+too), the controller's battery from the kernel, and sleep through logind (with "Freeze on sleep",
+games are paused before the PC sleeps and resumed when it wakes). The two optional lines above let a
+controller button wake the PC from sleep.
 
 Paused games are moved out of RAM to swap, so keep swap at least the size of RAM. Games the launcher
 starts can always be moved; for Steam games (started by Steam) and for loading a game's memory back

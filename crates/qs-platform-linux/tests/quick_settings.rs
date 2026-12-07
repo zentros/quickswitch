@@ -60,13 +60,7 @@ fn node_muted(id: u64) -> Option<bool> {
 }
 
 fn stream_of(pid: u32) -> Option<u64> {
-    let out = Command::new("pw-dump").output().ok()?;
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    v.as_array()?.iter().find_map(|o| {
-        let p = &o["info"]["props"];
-        let of = p["application.process.id"].as_u64().or_else(|| p["application.process.id"].as_str()?.parse().ok());
-        (p["media.class"] == "Stream/Output/Audio" && of == Some(u64::from(pid))).then(|| o["id"].as_u64()).flatten()
-    })
+    audio::streams_of(&audio::dump_objects().ok()?, &[pid]).first().copied()
 }
 
 #[test]

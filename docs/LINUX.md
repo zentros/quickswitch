@@ -222,16 +222,24 @@ already runs. Nothing extra to install.
 |------|---------|-------|
 | Sound output | Core Audio default endpoint | PipeWire: sinks read from `pw-dump` (JSON), the default set with `wpctl set-default` |
 | Volume, mute | Endpoint volume | `wpctl get-volume` / `set-volume` / `set-mute` on `@DEFAULT_AUDIO_SINK@` |
-| Muting a frozen game | Its audio sessions | Its PipeWire streams (`application.process.id` in the game's scope), `wpctl set-mute` |
+| Muting a frozen game | Its audio sessions | Its PipeWire streams (`application.process.id` on the stream, or on its client for native PipeWire programs, in the game's scope), `wpctl set-mute` |
 | Brightness | Gamma ramp on the launcher's monitor (works on TVs) | gamescope's `GAMESCOPE_SDR_INPUT_GAIN` root-window property (a float): gamescope scales every SDR picture, so it works on TVs too. Outside gamescope: not available, as on an HDR display on Windows |
-| Controller battery | Bluetooth battery property | `/sys/class/power_supply/*` with `scope = Device` (Xbox, PlayStation, Switch drivers report there): `capacity`, or `capacity_level` mapped to a percentage |
-| Sleep | `SetSuspendState`, then sleep/wake events | `systemctl suspend` (done); sleep/wake from logind's `PrepareForSleep` signal (`busctl monitor`). The launcher holds a logind *delay* lock (`systemd-inhibit --mode=delay`) so "Freeze on sleep" freezes the games before the PC sleeps, then releases it; after wake it resumes them and takes the lock again |
+| Controller battery | Bluetooth battery property | `/sys/class/power_supply/*` with `scope = Device` (Xbox, PlayStation, Switch drivers report there): `capacity`, or `capacity_level` mapped to a percentage; with several controllers, the emptiest |
+| Sleep | `SetSuspendState`, then sleep/wake events | `systemctl suspend`; sleep/wake from logind's `PrepareForSleep` signal (`gdbus monitor`, which needs no root, unlike `busctl monitor`). The launcher holds a logind *delay* lock (`systemd-inhibit --mode=delay`) so "Freeze on sleep" freezes the games before the PC sleeps, then releases it; after wake it resumes them and takes the lock again |
 | Controller wake | The controller's own driver | `scripts/linux/99-qs-launcher-wake.rules`: a udev rule that sets `power/wakeup = enabled` on USB controllers and Bluetooth adapters, so a button press wakes the PC (Bluetooth wake also needs the adapter to stay powered in suspend, which most do) |
 
-**Tests.** Parsers (pw-dump, wpctl, power_supply, busctl) are unit-tested on every system. CI runs
-PipeWire with a null sink and checks outputs, volume, mute and muting one program's stream; sends a
-fake `PrepareForSleep` on the system bus and checks the launcher freezes and resumes; and runs the
-wake script on a fake sysfs.
+Settings items with no Linux meaning are hidden there: "Switch to the QuickSwitch tray app" (Linux
+has the `qs` command line instead) and "Stay behind games" (gamescope only ever shows one window).
+"Start QS Launcher when I sign in" writes an XDG autostart entry, for a regular desktop; "Add or
+hide games" opens `library.toml` with `xdg-open`; "Return to desktop" ends the session.
+
+**Done** (phase 7). The parsers (pw-dump, wpctl, power_supply, gdbus) are unit-tested on every
+system. CI runs PipeWire and WirePlumber with two null sinks and checks outputs, changing the
+default, volume, mute and muting one program's stream; checks the launcher holds logind's delay
+lock; sets the brightness inside the headless gamescope and reads the gain back; and runs the wake
+script on a fake sysfs (`udevadm verify` checks the rule). Not yet tried on real hardware: the
+picture actually dimming (gamescope applies the gain when it does colour management, on its DRM
+backend), a real suspend, and waking with a controller.
 
 ## 6. Phases
 
@@ -245,7 +253,7 @@ Each phase ends with CI green on both systems and something you can try on the b
 | 4 ✅ | gamescope session: session files, `STEAM_GAME` focus, Guide panel, launch and switch games, the launcher's own on-screen keyboard | Boot into the launcher; start, switch between and return from games (CI runs the launcher in a headless gamescope and drives it with a virtual controller) |
 | 5 ✅ | Quick Resume on Linux: freeze/evict/thaw inside gamescope, games in their own scopes, restore after a launcher crash, power off through hibernate | Two games frozen, resume either in seconds (CI: switch between two games, evict a 175 MB game to swap, resume after killing the launcher) |
 | 6 ✅ | Native Proton/Wine: runner discovery, umu, prefixes, per-game picker, add-a-Windows-game, runner downloads; the game options pop-up (§5a) and the page tabs (§5b) on Windows and Linux | A non-Steam Windows game installs and runs from the launcher alone; on both systems Menu on a game opens its options (favourite, hide, uninstall, verify, launch arguments; compatibility on Linux), and LB / RB move between Home and Library, with the page shown in the header |
-| 7 | Quick settings: PipeWire audio, brightness, battery, suspend and controller wake | Every Guide/Settings item that works on Windows works on Linux |
+| 7 ✅ | Quick settings: PipeWire audio, brightness, battery, suspend and controller wake | Every Guide/Settings item that works on Windows works on Linux |
 | 8 | Packaging: Flatpak-free tarball and an Arch/Fedora package; setup script for autologin + session | Fresh distro to launcher on boot following the README |
 
 ## 7. Your box: what helps
