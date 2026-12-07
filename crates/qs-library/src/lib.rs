@@ -109,13 +109,31 @@ pub struct ManualGame {
     pub exe: PathBuf,
     #[serde(default)]
     pub args: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cover: Option<PathBuf>,
 }
 
 impl UserLibrary {
     pub fn load(path: &Path) -> Self {
         std::fs::read_to_string(path).ok().and_then(|s| toml::from_str(&s).ok()).unwrap_or_default()
+    }
+
+    /// Adds a game by hand: a `[[game]]` block at the end of the file (the rest, comments
+    /// included, stays as it is). Returns its id (`manual:<n>:<title>`).
+    pub fn add_game(path: &Path, title: &str, exe: &Path) -> Result<String, String> {
+        let n = Self::load(path).games.len();
+        let entry = ManualGame { title: title.to_string(), exe: exe.to_path_buf(), args: String::new(), cover: None };
+        let block = toml::to_string(&entry).map_err(|e| e.to_string())?;
+        let mut text = std::fs::read_to_string(path).unwrap_or_default();
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text += &format!("\n[[game]]\n{block}");
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(path, text).map_err(|e| e.to_string())?;
+        Ok(format!("manual:{n}:{title}"))
     }
 
     /// Takes a game added by hand (`manual:<n>:<title>`) out of the file. The file is rewritten,
@@ -807,6 +825,29 @@ mod tests {
         let again = steam::with_compat_tool(&set, "730", "proton_9");
         assert_eq!(steam::compat_tool_of(&again, "730").as_deref(), Some("proton_9"));
         assert_eq!(again.matches("\"730\"").count(), 1);
+    }
+
+    #[test]
+    fn adds_a_game_keeping_the_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("library.toml");
+        UserLibrary::create_example(&p).unwrap();
+        let exe = dir.path().join("Game \"X\"").join("x.exe");
+        assert_eq!(UserLibrary::add_game(&p, "X: The Game", &exe).unwrap(), "manual:0:X: The Game");
+        assert_eq!(UserLibrary::add_game(&p, "Y", Path::new("/y/y.exe")).unwrap(), "manual:1:Y");
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.starts_with("# QS Launcher library"));
+        let lib = UserLibrary::load(&p);
+        assert_eq!(lib.games.len(), 2);
+        assert_eq!(lib.games[0].title, "X: The Game");
+        assert_eq!(lib.games[0].exe, exe);
+        let ids: Vec<String> = scan_ids(&p);
+        assert_eq!(ids, ["manual:0:X: The Game", "manual:1:Y"]);
+    }
+
+    fn scan_ids(p: &Path) -> Vec<String> {
+        let lib = UserLibrary::load(p);
+        lib.games.iter().enumerate().map(|(i, g)| format!("manual:{i}:{}", g.title)).collect()
     }
 
     #[test]

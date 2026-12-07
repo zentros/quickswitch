@@ -23,6 +23,7 @@ use qs_platform::human_bytes;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::collections::HashMap;
 use std::f32::consts::TAU;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -108,6 +109,11 @@ const I_SHOW: &str = "\u{E7B3}";
 const I_KEYBOARD: &str = "\u{E765}";
 const I_VERIFY: &str = "\u{E930}";
 const I_WRENCH: &str = "\u{E90F}";
+const I_FOLDER: &str = "\u{E8B7}";
+const I_UP: &str = "\u{E74A}";
+const I_ADD: &str = "\u{E710}";
+/// Rows the file browser shows at once.
+const FILE_ROWS: usize = 9;
 
 /// Segoe battery glyphs: 0–90 % in tens, then full.
 fn battery_glyph(percent: u8) -> &'static str {
@@ -395,6 +401,8 @@ enum Overlay {
     Compat,
     /// Linux: Settings → Compatibility tools (downloads, the default runner).
     Tools,
+    /// Settings → Add a game: a folder's sub-folders and programs (`files_dir`, `files`).
+    Files,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -436,6 +444,9 @@ enum Item {
     DefaultRunner,
     GetRunner(usize),
     RemoveRunner(String),
+    /// Settings → Add a game, and an entry of the folder shown (`files`).
+    AddGame,
+    File(usize),
 }
 
 /// A compatibility switch.
@@ -484,6 +495,14 @@ struct App {
     opts_size: Arc<Mutex<Option<u64>>>,
     /// Typing a game's launch arguments (into `typed`) rather than the Library search.
     args_for: Option<String>,
+    /// Add a game: the folder shown and what is in it (`..` first, then folders, then programs);
+    /// the program picked, while its name is typed (into `typed`); the game's name while its
+    /// installer runs (the next program picked is the game); where to browse once Home is back.
+    files_dir: PathBuf,
+    files: Vec<(String, bool)>,
+    title_for: Option<PathBuf>,
+    files_after: Option<String>,
+    files_later: Option<PathBuf>,
     /// Linux: the runners found when Compatibility opened, and the default one from Settings.
     runners: Vec<qs_library::runners::Runner>,
     default_runner: Option<String>,
@@ -600,6 +619,7 @@ impl App {
                 Item::BootToggle,
                 Item::BackdropToggle,
                 Item::Refresh,
+                Item::AddGame,
                 Item::EditLibrary,
                 Item::TrayApp,
                 Item::Tools,
@@ -619,6 +639,7 @@ impl App {
                 );
                 v
             }
+            Overlay::Files => (0..self.files.len()).map(Item::File).collect(),
             Overlay::None | Overlay::Keyboard => vec![],
         }
     }
@@ -767,6 +788,14 @@ impl App {
             Item::GHide if self.is_hidden(&self.opts_game) => (I_SHOW, "Show in library".into(), None),
             Item::GHide => (I_HIDE, "Hide from library".into(), Some("The Hidden filter still lists it".into())),
             Item::Tools => (I_WRENCH, "Compatibility tools".into(), Some("Proton and Wine for Windows games".into())),
+            Item::AddGame => (I_ADD, "Add a game".into(), Some("Pick its program or installer".into())),
+            Item::File(i) => match self.files.get(*i) {
+                Some((name, _)) if name == ".." => (I_UP, "Up a folder".into(), None),
+                Some((name, true)) => (I_FOLDER, name.clone(), None),
+                Some((name, false)) if is_installer(name) => (I_DOWNLOAD, name.clone(), Some("Installer".into())),
+                Some((name, false)) => (I_PLAY, name.clone(), None),
+                None => (I_PLAY, String::new(), None),
+            },
             Item::DefaultRunner => {
                 let name = match self.default_runner.as_deref().and_then(|id| self.runners.iter().find(|r| r.id == id))
                 {
@@ -885,6 +914,11 @@ impl App {
                 self.open_overlay(Overlay::Tools);
             }
             Item::DefaultRunner => self.adjust(&Item::DefaultRunner, 1),
+            Item::AddGame => {
+                self.files_after = None;
+                self.open_files(start_dir());
+            }
+            Item::File(i) => self.pick_file(i),
             Item::GetRunner(_i) => {
                 #[cfg(target_os = "linux")]
                 self.spawn(move |s| s.download_runner(_i));
@@ -1363,6 +1397,8 @@ impl App {
                     self.menu_button(b, &items, |me| me.back_to_options(Item::GCompat));
                 } else if self.overlay == Overlay::Tools {
                     self.menu_button(b, &items, |me| me.back_to(Overlay::Settings, Item::Tools));
+                } else if self.overlay == Overlay::Files {
+                    self.menu_button(b, &items, |me| me.files_back());
                 } else {
                     self.menu_button(b, &items, |me| me.overlay = Overlay::None);
                 }
@@ -1385,8 +1421,6 @@ impl App {
         matches!(self.mode, Mode::Typing { .. })
     }
 
-    /// Leaves the keyboard: for the search, or (typing into another window) back to it, typing
-    /// `text` there.
     /// From a game's sub-page back to its options, on the item that opened it.
     fn back_to_options(&mut self, on: Item) {
         self.back_to(Overlay::Game, on);
@@ -1399,9 +1433,103 @@ impl App {
         self.sel = self.overlay_items().iter().position(|i| *i == on).unwrap_or(0);
     }
 
+    /// Add a game: shows a folder's sub-folders and programs.
+    fn open_files(&mut self, dir: PathBuf) {
+        self.files = list_dir(&dir);
+        self.files_dir = dir;
+        self.open_overlay(Overlay::Files);
+    }
+
+    /// B in the file browser: back to Settings, on Add a game.
+    fn files_back(&mut self) {
+        self.files_after = None;
+        self.back_to(Overlay::Settings, Item::AddGame);
+    }
+
+    /// A on an entry of the file browser: into a folder, or the program picked.
+    fn pick_file(&mut self, i: usize) {
+        let Some((name, dir)) = self.files.get(i).cloned() else { return };
+        if dir {
+            let from = self.files_dir.file_name().map(|n| n.to_string_lossy().into_owned());
+            let to = if name == ".." {
+                self.files_dir.parent().map(Path::to_path_buf).unwrap_or_else(|| self.files_dir.clone())
+            } else {
+                self.files_dir.join(&name)
+            };
+            self.open_files(to);
+            // Up a folder: on the folder we came from.
+            if name == ".." {
+                self.sel = self.files.iter().position(|(n, _)| Some(n) == from.as_ref()).unwrap_or(0);
+            }
+            return;
+        }
+        let exe = self.files_dir.join(&name);
+        if let Some(title) = self.files_after.take() {
+            // The game's own program, after its installer.
+            self.add_game(title, exe);
+            return;
+        }
+        let stem = Path::new(&name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        self.typed = if is_installer(&name) { String::new() } else { stem };
+        self.title_for = Some(exe);
+        self.open_overlay(Overlay::Keyboard);
+    }
+
+    /// Adds `exe` to the library as `title`, or (an installer) runs it first, then asks for the
+    /// game's program.
+    fn add_game(&mut self, title: String, exe: PathBuf) {
+        let file = library_file();
+        let name = exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if is_installer(&name) {
+            // The id the game will get, so on Linux the installer fills the game's own prefix.
+            let id = format!("manual:{}:{title}", qs_library::UserLibrary::load(&file).games.len());
+            match run_installer(&id, &title, &exe) {
+                Ok(browse) => {
+                    self.files_after = Some(title);
+                    self.files_later = Some(browse);
+                    self.overlay = Overlay::None;
+                    self.shell.say("Install it, then press Guide and pick the game's program");
+                    self.spawn(|s| s.step_aside());
+                }
+                Err(e) => self.shell.say(format!("Couldn't start the installer: {e}")),
+            }
+            return;
+        }
+        match qs_library::UserLibrary::add_game(&file, &title, &exe) {
+            Ok(_) => {
+                self.overlay = Overlay::None;
+                self.spawn(move |s| {
+                    s.refresh_library();
+                    s.say(format!("Added {title}"));
+                });
+            }
+            Err(e) => self.shell.say(format!("Couldn't add it: {e}")),
+        }
+    }
+
+    /// Typing into something of the launcher's own (launch arguments, a game's name) rather
+    /// than the Library search.
+    fn own_text(&self) -> bool {
+        self.args_for.is_some() || self.title_for.is_some()
+    }
+
+    /// Leaves the keyboard: for the search, or (typing into another window) back to it, typing
+    /// `text` there.
     fn close_keyboard(&mut self, text: Option<String>) {
         if self.typing() {
             self.spawn(move |s| s.finish_typing(text));
+        } else if let Some(exe) = self.title_for.take() {
+            self.typed.clear();
+            match text.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) {
+                Some(title) => self.add_game(title, exe),
+                // Back to the folder, on the program.
+                None => {
+                    let name = exe.file_name().map(|n| n.to_string_lossy().into_owned());
+                    self.overlay = Overlay::Files;
+                    self.overlay_since = Instant::now();
+                    self.sel = self.files.iter().position(|(n, _)| Some(n) == name.as_ref()).unwrap_or(0);
+                }
+            }
         } else if let Some(id) = self.args_for.take() {
             // Back to the game's options, on Launch arguments.
             if let Some(t) = text {
@@ -1416,7 +1544,7 @@ impl App {
     }
 
     fn type_key(&mut self, key: &str) {
-        if self.typing() || self.args_for.is_some() {
+        if self.typing() || self.own_text() {
             match key {
                 "Space" => self.typed.push(' '),
                 "Delete" => {
@@ -2639,9 +2767,11 @@ impl App {
         p.rect_filled(field, 14.0 * s, with_alpha(Color32::from_white_alpha(20), k));
         // The Library search, or (typing into another program's window) plain text.
         let typing = self.typing();
-        let args = self.args_for.is_some();
+        let args = self.own_text();
         let (text, hint, note) = if typing {
             (&self.typed, "Type, then Done", "Done types it into the window".to_string())
+        } else if self.title_for.is_some() {
+            (&self.typed, "The game's name", "Done adds it".to_string())
         } else if args {
             (&self.typed, "Launch arguments, e.g. -dx11", "Done saves them".to_string())
         } else {
@@ -2810,11 +2940,12 @@ impl App {
         width: f32,
         s: f32,
         items: &[Item],
+        first: usize,
         alpha: f32,
         clicks: &mut Vec<(Rect, Click)>,
     ) -> f32 {
         let mut y = top_left.y;
-        for (i, item) in items.iter().enumerate() {
+        for (i, item) in items.iter().enumerate().map(|(i, it)| (first + i, it)) {
             let (glyph, text, sub) = self.item_label(item);
             let h = if sub.is_some() { 70.0 } else { 58.0 } * s;
             let row = Rect::from_min_size(pos2(top_left.x, y), vec2(width, h));
@@ -2874,13 +3005,24 @@ impl App {
         let k = ease_out(self.overlay_since.elapsed().as_secs_f32() / 0.22);
         let _ = ui;
         clicks.push((r, Click::Dismiss));
-        let items = self.overlay_items();
+        let mut items = self.overlay_items();
+        // A long folder: the rows around the selection.
+        let mut first = 0;
+        if self.overlay == Overlay::Files {
+            first = self.sel.saturating_sub(FILE_ROWS / 2).min(items.len().saturating_sub(FILE_ROWS));
+            items = items.into_iter().skip(first).take(FILE_ROWS).collect();
+        }
         let game = if matches!(self.overlay, Overlay::Game | Overlay::Compat) { self.opts_game() } else { None };
         let details = match self.overlay {
+            Overlay::Files => Some(self.files_dir.display().to_string()),
             Overlay::Compat => game.map(|g| g.title.clone()),
             _ => game.map(|g| self.game_details(g)),
         };
         let (title, width, anchor) = match (self.overlay, game) {
+            (Overlay::Files, _) => {
+                let t = if self.files_after.is_some() { "Pick the game's program" } else { "Add a game" };
+                (t.to_string(), 720.0 * s, pos2(r.center().x - 360.0 * s, r.top() + 90.0 * s))
+            }
             (Overlay::Tools, _) => {
                 ("Compatibility tools".to_string(), 640.0 * s, pos2(r.center().x - 320.0 * s, r.top() + 110.0 * s))
             }
@@ -2921,7 +3063,7 @@ impl App {
         }
         // The card itself shouldn't dismiss: register it after the full-screen dismiss area.
         clicks.push((card, Click::Backdrop));
-        self.menu(p, card.min + vec2(16.0 * s, 76.0 * s + extra), width - 32.0 * s, s, &items, k, clicks);
+        self.menu(p, card.min + vec2(16.0 * s, 76.0 * s + extra), width - 32.0 * s, s, &items, first, k, clicks);
         self.hints(p, r, s, &[(Button::A, "Select"), (Button::B, "Back")], k);
     }
 
@@ -3033,7 +3175,7 @@ impl App {
             }
         }
         let items = self.panel_items(id);
-        self.menu(p, pos2(pr.left() + pad - 12.0 * s, y), panel_w - 2.0 * pad + 24.0 * s, s, &items, 1.0, clicks);
+        self.menu(p, pos2(pr.left() + pad - 12.0 * s, y), panel_w - 2.0 * pad + 24.0 * s, s, &items, 0, 1.0, clicks);
         let hint_area = Rect::from_min_max(pos2(pr.left() - 62.0 * s, r.top()), r.max);
         self.hints(p, hint_area, s, &[(Button::A, "Select"), (Button::B, "Back to game")], k);
         let _ = ui;
@@ -3194,11 +3336,12 @@ impl eframe::App for App {
         if preview().is_some()
             && self.mode == Mode::Home
             && !self.games.is_empty()
-            && std::env::var("QS_PREVIEW_SCREEN").is_ok_and(|v| v == "tools")
+            && std::env::var("QS_PREVIEW_SCREEN").is_ok_and(|v| v == "tools" || v == "files")
         {
             PREVIEW_LIBRARY.call_once(|| {
                 self.open_overlay(Overlay::Settings);
-                self.activate(Item::Tools);
+                let files = std::env::var("QS_PREVIEW_SCREEN").is_ok_and(|v| v == "files");
+                self.activate(if files { Item::AddGame } else { Item::Tools });
             });
         }
         // QS_PREVIEW_SCREEN=options: a favourite game's options (the favourite isn't saved).
@@ -3259,6 +3402,10 @@ impl eframe::App for App {
             match &mode {
                 Mode::Home => {
                     self.overlay = Overlay::None;
+                    // Back from a game's installer: pick the game's program.
+                    if let Some(dir) = self.files_later.take() {
+                        self.open_files(dir);
+                    }
                     if !matches!(was, Mode::Home) {
                         self.screen = Screen::Home;
                         let f = if self.views.is_empty() { Focus::Pick(0) } else { Focus::Resume(0) };
@@ -3312,8 +3459,8 @@ impl eframe::App for App {
             .filter(|(_, at)| *at >= since && at.elapsed() < STALE_PRESS)
             .map(|(b, _)| b)
             .collect();
-        if self.mode == Mode::Home && self.args_for.is_some() && self.overlay == Overlay::Keyboard {
-            // A real keyboard types the launch arguments directly.
+        if self.mode == Mode::Home && self.own_text() && self.overlay == Overlay::Keyboard {
+            // A real keyboard types the launch arguments (or a game's name) directly.
             let (typed, back, enter, esc) = ctx.input(|i| {
                 let typed: String = i
                     .events
@@ -3479,7 +3626,7 @@ impl eframe::App for App {
                     }
                 }
                 Click::Dismiss => {
-                    if self.typing() || self.args_for.is_some() {
+                    if self.typing() || self.own_text() {
                         self.close_keyboard(None);
                     } else if self.overlay != Overlay::None {
                         self.overlay = Overlay::None;
@@ -3781,6 +3928,11 @@ pub fn run() {
                 opts_from: Focus::Pick(0),
                 opts_size: Arc::default(),
                 args_for: None,
+                files_dir: PathBuf::new(),
+                files: Vec::new(),
+                title_for: None,
+                files_after: None,
+                files_later: None,
                 runners: Vec::new(),
                 default_runner: None,
                 focus_session: None,
@@ -3844,6 +3996,104 @@ fn window_id(h: RawWindowHandle) -> Option<desktop::WindowId> {
     }
 }
 
+/// Where Add a game starts browsing: Downloads (Windows) or the home folder.
+fn start_dir() -> PathBuf {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+    let home = home.unwrap_or_else(|| PathBuf::from("/"));
+    let downloads = home.join("Downloads");
+    if cfg!(windows) && downloads.is_dir() { downloads } else { home }
+}
+
+/// A folder's entries for the file browser: `..` (unless at the top), then folders, then
+/// Windows programs (`.exe`; on Linux also native programs), each in natural order. Hidden
+/// entries are left out.
+fn list_dir(dir: &Path) -> Vec<(String, bool)> {
+    let mut dirs = Vec::new();
+    let mut progs = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || name.starts_with('$') {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(e.path()) else { continue };
+        if meta.is_dir() {
+            dirs.push(name);
+        } else if is_program(&name, &meta) {
+            progs.push(name);
+        }
+    }
+    let by = |a: &String, b: &String| qs_library::runners::natural_cmp(&a.to_lowercase(), &b.to_lowercase());
+    dirs.sort_by(by);
+    progs.sort_by(by);
+    let up = dir.parent().is_some().then(|| ("..".to_string(), true));
+    // Windows, at the top of a drive: the other drives.
+    if cfg!(windows) && up.is_none() {
+        let here = dir.to_string_lossy().to_uppercase();
+        let drives =
+            ('A'..='Z').map(|l| format!("{l}:\\")).filter(|d| !here.starts_with(d.as_str()) && Path::new(d).is_dir());
+        dirs.splice(0..0, drives);
+    }
+    up.into_iter().chain(dirs.into_iter().map(|d| (d, true))).chain(progs.into_iter().map(|p| (p, false))).collect()
+}
+
+fn is_program(name: &str, _meta: &std::fs::Metadata) -> bool {
+    if name.to_lowercase().ends_with(".exe") {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // A native game: executable, and not a script or library.
+        let ext = Path::new(name).extension().map(|e| e.to_string_lossy().to_lowercase());
+        let plain = matches!(ext.as_deref(), None | Some("x86_64" | "x86" | "bin" | "appimage" | "sh"));
+        return plain && _meta.permissions().mode() & 0o111 != 0;
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
+/// A Windows game's installer, by its name (`setup.exe`, `Install Game.exe`).
+fn is_installer(name: &str) -> bool {
+    let n = name.to_lowercase();
+    n.ends_with(".exe") && (n.contains("setup") || n.contains("install"))
+}
+
+/// Starts a game's installer; returns where its program will likely be (Program Files, or on
+/// Linux the C: drive of the game's own prefix).
+fn run_installer(id: &str, title: &str, exe: &Path) -> Result<PathBuf, String> {
+    let dir = exe.parent().map(Path::to_path_buf);
+    #[cfg(target_os = "linux")]
+    {
+        let home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME isn't set")?);
+        let game = qs_library::Game {
+            id: id.to_string(),
+            title: title.to_string(),
+            source: qs_library::Source::Manual,
+            install_dir: None,
+            launch: qs_library::Launch::Exe { path: exe.to_path_buf(), args: String::new(), dir: dir.clone() },
+            cover: None,
+            banner: None,
+            hero: None,
+            logo: None,
+            last_played: 0,
+            installed: true,
+            genres: Vec::new(),
+            wine: None,
+        };
+        crate::runner::start(&game, exe, "", dir.as_deref())?;
+        let c = qs_library::runners::prefix_dir(&home, id).join("drive_c");
+        let pf = c.join("Program Files");
+        Ok(if pf.is_dir() { pf } else { c })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (id, title);
+        crate::os::shell::start_exe(exe, "", dir.as_deref()).map_err(|e| e.to_string())?;
+        let pf = std::env::var_os("ProgramFiles").map(PathBuf::from).unwrap_or_else(start_dir);
+        Ok(pf)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3864,6 +4114,24 @@ mod tests {
             genres: Vec::new(),
             wine: None,
         }
+    }
+
+    #[test]
+    fn the_file_browser_lists_folders_then_programs() {
+        let d = std::env::temp_dir().join(format!("qs-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        for sub in ["Game 10", "Game 9", ".hidden"] {
+            std::fs::create_dir_all(d.join(sub)).unwrap();
+        }
+        for f in ["setup.exe", "Game.EXE", "readme.txt", "data.dll"] {
+            std::fs::write(d.join(f), "").unwrap();
+        }
+        let names: Vec<_> =
+            list_dir(&d).into_iter().map(|(n, dir)| format!("{n}{}", if dir { "/" } else { "" })).collect();
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!(names, ["../", "Game 9/", "Game 10/", "Game.EXE", "setup.exe"]);
+        assert!(is_installer("Setup.exe") && is_installer("Install Game.exe"));
+        assert!(!is_installer("Game.exe") && !is_installer("setup.txt"));
     }
 
     #[test]
