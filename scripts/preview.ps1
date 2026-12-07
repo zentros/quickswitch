@@ -5,7 +5,10 @@ param([string]$Bin, [string]$Out, [string]$Screen = 'home')
 $ErrorActionPreference = 'Stop'
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("qs-preview-" + [Guid]::NewGuid())
 New-Item -ItemType Directory -Force "$tmp\config", "$tmp\state" | Out-Null
-Copy-Item (Join-Path $PSScriptRoot 'preview\library.toml') "$tmp\config\library.toml"
+# The covers' folder, with forward slashes so the TOML strings need no escaping.
+$covers = (Join-Path $PSScriptRoot 'preview\covers').Replace('\', '/')
+$library = (Get-Content (Join-Path $PSScriptRoot 'preview\library.toml') -Raw).Replace('@COVERS@', $covers)
+[IO.File]::WriteAllText("$tmp\config\library.toml", $library)
 $env:QS_CONFIG_DIR = "$tmp\config"; $env:QS_STATE_DIR = "$tmp\state"; $env:QS_NO_STORES = '1'
 $env:QS_FONT_DIRS = 'C:\nonexistent'; $env:QS_SCREENSHOT = $Out; $env:QS_PREVIEW_SCREEN = $Screen
 $p = Start-Process -FilePath $Bin -PassThru

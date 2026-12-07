@@ -1,24 +1,31 @@
-# The library shown in UI previews (see scripts/preview.sh and scripts/preview.ps1).
+# The library shown in UI previews (see scripts/preview.sh and scripts/preview.ps1). The preview
+# scripts replace @COVERS@ with scripts/preview/covers (drawn by make-covers.py).
 [[game]]
 title = "Red Planet Racing"
 exe = "/opt/games/rpr/rpr"
+cover = "@COVERS@/red-planet-racing.jpg"
 
 [[game]]
 title = "Hollow Keep"
 exe = "/opt/games/hollow/keep"
+cover = "@COVERS@/hollow-keep.jpg"
 
 [[game]]
 title = "Starfall Tactics"
 exe = "/opt/games/starfall/tactics"
+cover = "@COVERS@/starfall-tactics.jpg"
 
 [[game]]
 title = "Lantern Bay"
 exe = "/opt/games/lantern/bay"
+cover = "@COVERS@/lantern-bay.jpg"
 
 [[game]]
 title = "Iron Orchard"
 exe = "/opt/games/iron/orchard"
+cover = "@COVERS@/iron-orchard.jpg"
 
 [[game]]
 title = "Paper Skies"
 exe = "/opt/games/paper/skies"
+cover = "@COVERS@/paper-skies.jpg"

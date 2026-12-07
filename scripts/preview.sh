@@ -8,7 +8,8 @@ out=$2
 export QS_PREVIEW_SCREEN="${3:-home}"
 tmp=$(mktemp -d)
 mkdir -p "$tmp/config" "$tmp/state"
-cp "$(dirname "$0")/preview/library.toml" "$tmp/config/library.toml"
+covers=$(cd "$(dirname "$0")/preview/covers" && pwd)
+sed "s|@COVERS@|$covers|" "$(dirname "$0")/preview/library.toml" > "$tmp/config/library.toml"
 # The Compatibility pages list the runners in a home of its own: two GE-Proton builds, and one
 # the launcher downloaded.
 if [ "$QS_PREVIEW_SCREEN" = compat ] || [ "$QS_PREVIEW_SCREEN" = tools ]; then
