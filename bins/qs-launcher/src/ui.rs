@@ -802,7 +802,9 @@ impl App {
             }
             Item::GCompat => {
                 let c = self.prefs.get(&self.opts_game).compat;
+                let steam = self.opts_game().is_some_and(|g| steam_appid(g).is_some());
                 let sub = match self.chosen_runner(&c) {
+                    _ if steam && c.runner.is_none() => "Steam's choice".into(),
                     Some(r) if c.runner.is_some() => r.name.clone(),
                     Some(r) => format!("Default: {}", r.name),
                     None => "Proton or Wine".into(),
@@ -811,7 +813,13 @@ impl App {
             }
             Item::CRunner => {
                 let c = self.prefs.get(&self.opts_game).compat;
+                let steam = self.opts_game().is_some_and(|g| steam_appid(g).is_some());
                 match self.chosen_runner(&c) {
+                    _ if steam && c.runner.is_none() => (
+                        I_WRENCH,
+                        "Runner: Steam's choice".into(),
+                        Some("As set in Steam. Left and right change it".into()),
+                    ),
                     Some(r) => {
                         let mut sub = vec![r.from.to_string()];
                         if c.runner.is_none() {
@@ -865,6 +873,10 @@ impl App {
         match item {
             Item::GCompat => {
                 self.find_runners();
+                // Steam runs its games itself: only the Proton builds Steam can use.
+                if self.opts_game().is_some_and(|g| steam_appid(g).is_some()) {
+                    self.runners.retain(|r| qs_library::runners::steam_tool_name(r).is_some());
+                }
                 self.open_overlay(Overlay::Compat);
             }
             Item::CRunner => self.adjust(&Item::CRunner, 1),
@@ -1698,10 +1710,8 @@ impl App {
         if g.installed && (matches!(g.launch, Launch::Exe { .. }) || steam_appid(g).is_some()) {
             v.push(Item::GArgs);
         }
-        if cfg!(target_os = "linux")
-            && g.installed
-            && matches!(&g.launch, Launch::Exe { path, .. } if crate::runner::is_windows_exe(path))
-        {
+        let windows_exe = matches!(&g.launch, Launch::Exe { path, .. } if crate::runner::is_windows_exe(path));
+        if cfg!(target_os = "linux") && g.installed && (windows_exe || steam_appid(g).is_some()) {
             v.push(Item::GCompat);
         }
         if g.installed && steam_appid(g).is_some() {
@@ -1728,6 +1738,9 @@ impl App {
     }
 
     fn compat_items(&self) -> Vec<Item> {
+        if self.opts_game().is_some_and(|g| steam_appid(g).is_some()) {
+            return vec![Item::CRunner];
+        }
         let c = self.prefs.get(&self.opts_game).compat;
         let proton = self.chosen_runner(&c).is_none_or(|r| r.kind == qs_library::runners::Kind::Proton);
         let mut v = vec![Item::CRunner];

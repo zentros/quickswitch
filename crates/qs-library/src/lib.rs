@@ -313,6 +313,22 @@ pub mod steam {
         default.exists().then_some(default)
     }
 
+    /// Where Steam keeps each game's compatibility tool (Proton build) in `config/config.vdf`.
+    pub const COMPAT_MAPPING: [&str; 5] = ["InstallConfigStore", "Software", "Valve", "Steam", "CompatToolMapping"];
+
+    /// The compatibility tool Steam runs a game with, if one is set for it.
+    pub fn compat_tool_of(config: &str, appid: &str) -> Option<String> {
+        let v = vdf::parse(config);
+        let path = COMPAT_MAPPING.iter().map(|k| k.to_ascii_lowercase()).chain([appid.to_string()]);
+        let m = path.into_iter().try_fold(&v, |v, k| v.get(&k))?;
+        m.str("name").filter(|n| !n.is_empty()).map(String::from)
+    }
+
+    /// `config.vdf` with a game's compatibility tool set to `tool` (as Steam's own picker does).
+    pub fn with_compat_tool(config: &str, appid: &str, tool: &str) -> String {
+        vdf::set_block(config, &COMPAT_MAPPING, appid, Some(&[("name", tool), ("config", ""), ("priority", "250")]))
+    }
+
     /// Native Steam (`~/.steam/steam` links to wherever it lives), then the Flatpak and Snap ones.
     #[cfg(not(windows))]
     pub fn steam_dir() -> Option<PathBuf> {
@@ -765,6 +781,32 @@ mod tests {
         let lib = UserLibrary::load(&p);
         assert_eq!(lib.hidden, vec!["steam:1"]);
         assert_eq!(lib.games[0].title, "Mine");
+    }
+
+    #[test]
+    fn steam_compat_tool_round_trips() {
+        let cfg = "\"InstallConfigStore\"
+{
+	\"Software\"
+	{
+		\"Valve\"
+		{
+			\"Steam\"
+			{
+				\"SentryFile\"		\"x\"
+			}
+		}
+	}
+}
+";
+        assert_eq!(steam::compat_tool_of(cfg, "730"), None);
+        let set = steam::with_compat_tool(cfg, "730", "GE-Proton10-4");
+        assert_eq!(steam::compat_tool_of(&set, "730").as_deref(), Some("GE-Proton10-4"));
+        assert_eq!(steam::compat_tool_of(&set, "731"), None);
+        assert!(set.contains("\"SentryFile\"		\"x\""));
+        let again = steam::with_compat_tool(&set, "730", "proton_9");
+        assert_eq!(steam::compat_tool_of(&again, "730").as_deref(), Some("proton_9"));
+        assert_eq!(again.matches("\"730\"").count(), 1);
     }
 
     #[test]

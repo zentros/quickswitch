@@ -732,6 +732,10 @@ impl Shell {
         let game = game.clone();
         std::thread::spawn(move || {
             me.freeze_running(None);
+            #[cfg(target_os = "linux")]
+            if let Err(e) = crate::runner::apply_to_steam(&game, |m| me.say(m)) {
+                me.say(format!("Couldn't set {}'s Proton: {e}", game.title));
+            }
             if let Err(e) = start_game(&game) {
                 me.say(format!("Couldn't start {}: {e}", game.title));
                 return me.set_mode(Mode::Home);
@@ -887,7 +891,11 @@ impl Shell {
             Err(e) => return self.say(format!("Couldn't get {label}: {e}")),
         };
         let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-        let dest = qs_library::runners::own_dir(&home);
+        // Proton goes where Steam can use it too; Wine (and Proton without Steam) to our own folder.
+        let steam = qs_library::steam::steam_dir().filter(|_| repo.contains("proton"));
+        let dest = steam.map_or_else(|| qs_library::runners::own_dir(&home), |s| s.join("compatibilitytools.d"));
+        let before: Vec<std::path::PathBuf> =
+            std::fs::read_dir(&dest).map(|rd| rd.flatten().map(|e| e.path()).collect()).unwrap_or_default();
         let have = qs_library::runners::find(&qs_library::runners::Roots::for_home(&home));
         if have.iter().any(|r| rel.file.contains(&r.name)) {
             return self.say(format!("{} is already here", rel.tag));
@@ -909,6 +917,14 @@ impl Shell {
             }
         });
         self.runner_downloads.lock().unwrap().retain(|d| d.id != id);
+        // Mark what came in, so it shows as downloaded (and can be removed here).
+        if result.is_ok()
+            && let Ok(rd) = std::fs::read_dir(&dest)
+        {
+            for e in rd.flatten().filter(|e| e.path().is_dir() && !before.contains(&e.path())) {
+                let _ = std::fs::write(e.path().join(qs_library::runners::DOWNLOADED), "");
+            }
+        }
         match result {
             Ok(()) => {
                 let msg = format!("{} is ready", rel.tag);

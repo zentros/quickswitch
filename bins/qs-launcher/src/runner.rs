@@ -139,6 +139,51 @@ pub fn start(game: &qs_library::Game, exe: &Path, args: &str, dir: Option<&Path>
     crate::os::shell::start_command(&p.argv, args, &p.env, dir).map_err(|e| e.to_string())
 }
 
+/// Steam games: the Proton build chosen in QS Launcher goes into Steam's own settings
+/// (`CompatToolMapping`), so Steam runs the game with it. Steam rewrites that file while it runs,
+/// so Steam is closed first (the game's launch starts it again). Nothing changes when no runner
+/// is chosen here, or Steam already has it.
+#[cfg(target_os = "linux")]
+pub fn apply_to_steam(game: &qs_library::Game, say: impl Fn(String)) -> Result<(), String> {
+    use qs_library::steam;
+    let Some(app) = game.id.strip_prefix("steam:") else { return Ok(()) };
+    let Some(id) = qs_store::GamePrefs::load().get(&game.id).compat.runner else { return Ok(()) };
+    let home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME isn't set")?);
+    let all = runners::find(&runners::Roots::for_home(&home));
+    let r = all.iter().find(|r| r.id == id).ok_or("its Proton build isn't installed any more")?;
+    let tool = runners::steam_tool_name(r).ok_or_else(|| format!("Steam can't use {}", r.name))?;
+    let cfg = steam::steam_dir().ok_or("Steam isn't installed")?.join("config/config.vdf");
+    let read = || std::fs::read_to_string(&cfg).unwrap_or_default();
+    if steam::compat_tool_of(&read(), app).as_deref() == Some(tool.as_str()) {
+        return Ok(());
+    }
+    if steam_running() {
+        say(format!("Closing Steam to run {} with {}", game.title, r.name));
+        crate::os::shell::open_uri("steam://exit")?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+        while steam_running() {
+            if std::time::Instant::now() > deadline {
+                return Err("Steam didn't close".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
+    // Read again: Steam saves the file as it exits.
+    let text = read();
+    let backup = cfg.with_extension("vdf.qs-backup");
+    if !text.is_empty() && !backup.exists() {
+        std::fs::write(&backup, &text).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&cfg, steam::with_compat_tool(&text, app, &tool)).map_err(|e| e.to_string())
+}
+
+/// Whether the Steam client is running (a process named `steam`).
+#[cfg(target_os = "linux")]
+fn steam_running() -> bool {
+    let Ok(rd) = std::fs::read_dir("/proc") else { return false };
+    rd.flatten().any(|e| std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim() == "steam"))
+}
+
 /// Makes the prefix folder; for Proton, with `pfx` pointing at itself (Proton keeps the Wine
 /// prefix in `pfx`; a prefix that already has one is left alone).
 #[cfg(target_os = "linux")]

@@ -70,6 +70,24 @@ impl Roots {
     }
 }
 
+/// Marks a runner QS Launcher downloaded (in Steam's `compatibilitytools.d`, where Steam can use
+/// it too).
+pub const DOWNLOADED: &str = ".qs-downloaded";
+
+/// The name Steam knows a Proton build by, if Steam can use it: builds in a
+/// `compatibilitytools.d`, named in their `compatibilitytool.vdf` (else by their folder).
+/// Steam's own Proton builds are picked in Steam.
+pub fn steam_tool_name(r: &Runner) -> Option<String> {
+    if r.kind != Kind::Proton || r.path.parent()?.file_name()? != "compatibilitytools.d" {
+        return None;
+    }
+    let text = std::fs::read_to_string(r.path.join("compatibilitytool.vdf")).unwrap_or_default();
+    crate::vdf::keys_in(&text, &["compatibilitytools", "compat_tools"])
+        .into_iter()
+        .next()
+        .or_else(|| Some(file_name(&r.path)))
+}
+
 /// `~/.local/share/qs-launcher/runners`: runners the launcher downloads.
 pub fn own_dir(home: &Path) -> PathBuf {
     home.join(".local/share/qs-launcher/runners")
@@ -108,6 +126,8 @@ pub fn find(roots: &Roots) -> Vec<Runner> {
     {
         for d in subdirs(&dir) {
             let name = file_name(&d);
+            // Builds QS Launcher downloaded into Steam's folder are marked.
+            let from = if d.join(DOWNLOADED).exists() { "Downloaded" } else { from };
             if d.join("proton").is_file() && (from != "Steam" || name.starts_with("Proton")) {
                 add(Runner { id: format!("proton:{name}"), name, kind: Kind::Proton, path: d, from });
             }
@@ -239,6 +259,22 @@ mod tests {
         let all = find(&roots);
         assert_eq!(recommended(&all).unwrap().id, "proton:GE-Proton10-4");
         assert_eq!(all.iter().find(|r| r.id == "proton:GE-Proton10-1").unwrap().from, "Downloaded");
+        // Steam can use the builds in its compatibilitytools.d, by their own name.
+        let tools = steam.join("compatibilitytools.d");
+        fs::write(
+            tools.join("GE-Proton10-4/compatibilitytool.vdf"),
+            "\"compatibilitytools\" { \"compat_tools\" { \"GE-Proton10-4-Custom\" { \"install_path\" \".\" } } }",
+        )
+        .unwrap();
+        touch(&tools.join("GE-Proton9-27").join(DOWNLOADED));
+        let all = find(&roots);
+        let by = |id: &str| all.iter().find(|r| r.id == id).unwrap();
+        assert_eq!(steam_tool_name(by("proton:GE-Proton10-4")).as_deref(), Some("GE-Proton10-4-Custom"));
+        assert_eq!(steam_tool_name(by("proton:GE-Proton9-27")).as_deref(), Some("GE-Proton9-27"));
+        assert_eq!(by("proton:GE-Proton9-27").from, "Downloaded");
+        assert_eq!(steam_tool_name(by("proton:Proton 9.0 (Beta)")), None);
+        assert_eq!(steam_tool_name(by("proton:GE-Proton10-1")), None);
+        assert_eq!(steam_tool_name(by("wine:system")), None);
     }
 
     #[test]
