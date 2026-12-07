@@ -3,13 +3,24 @@
 //! Exactly one app runs the engine at a time (see [`instance`]): it freezes and resumes games,
 //! owns the freeze shortcuts and serves the launcher-stub pipe. Starting the other app hands the
 //! engine over; frozen games stay frozen across the handover because sessions are persisted.
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "linux"))]
 
+/// The platform layer, with the same API on each system (docs/LINUX.md §2).
+#[cfg(target_os = "linux")]
+pub use qs_platform_linux as os;
+#[cfg(windows)]
+pub use qs_platform_windows as os;
+
+// Windows-only pieces have a Linux file with the same API next to them.
+#[cfg_attr(target_os = "linux", path = "linux/autostart.rs")]
 pub mod autostart;
 pub mod core;
+#[cfg_attr(target_os = "linux", path = "linux/cover.rs")]
 pub mod cover;
 pub mod icon;
+#[cfg_attr(target_os = "linux", path = "linux/instance.rs")]
 pub mod instance;
+#[cfg_attr(target_os = "linux", path = "linux/notify.rs")]
 pub mod notify;
 pub mod server;
 pub mod shots;
@@ -44,7 +55,7 @@ pub fn setup_notifications() {
     notify::register(&path);
 }
 
-use qs_platform_windows::system::{self, PowerEvent};
+use os::system::{self, PowerEvent};
 use std::sync::{Arc, Mutex};
 
 /// Starts what every engine host runs in the background: sleep/wake handling, and a 3 s tick

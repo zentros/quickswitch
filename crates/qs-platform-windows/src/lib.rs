@@ -8,7 +8,9 @@ pub mod audio;
 pub mod battery;
 pub mod desktop;
 pub mod display;
+pub mod gamepad;
 pub mod pointer;
+pub mod shell;
 pub mod system;
 
 use qs_core::deny;
@@ -135,6 +137,9 @@ fn process_mem(key: ProcKey) -> Result<MemStats> {
     }
     Ok(MemStats { resident: c.WorkingSetSize as u64, private: c.PrivateUsage as u64, swapped: None })
 }
+
+/// The process backend under its cross-platform name.
+pub type Backend = WindowsBackend;
 
 #[derive(Default)]
 pub struct WindowsBackend {

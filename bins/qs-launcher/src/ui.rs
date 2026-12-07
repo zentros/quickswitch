@@ -4,6 +4,7 @@
 //! controller, the keyboard or the mouse.
 
 use crate::art::{Art, Pic};
+use crate::os;
 use crate::pad::{self, Button};
 use crate::shell::{Mode, Shell, library_file};
 use eframe::egui::{
@@ -12,13 +13,13 @@ use eframe::egui::{
 };
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use os::desktop;
+use os::system::MemoryStatus;
 use qs_engine::server::{self, Hooks};
 use qs_engine::{SessionView, autostart, icon, instance, now_ms, shots};
 use qs_ipc::{Conn, Reply, Request, pipe};
 use qs_library::Game;
 use qs_platform::human_bytes;
-use qs_platform_windows::desktop;
-use qs_platform_windows::system::MemoryStatus;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::collections::HashMap;
 use std::f32::consts::TAU;
@@ -233,14 +234,8 @@ fn ago(ms: u64) -> String {
 }
 
 fn clock() -> String {
-    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
-    // SAFETY: fills a local SYSTEMTIME.
-    let t = unsafe {
-        let mut t = std::mem::zeroed();
-        GetLocalTime(&mut t);
-        t
-    };
-    format!("{:02}:{:02}", t.wHour, t.wMinute)
+    let (h, m) = os::shell::local_time();
+    format!("{h:02}:{m:02}")
 }
 
 /// A stable colour for a game without art.
@@ -466,17 +461,17 @@ impl App {
                 self.devices.volume = v;
                 self.devices.muted = false;
                 self.spawn(move |s| {
-                    if let Err(e) = qs_platform_windows::audio::set_volume(v) {
+                    if let Err(e) = os::audio::set_volume(v) {
                         s.say(format!("Couldn't change the volume: {e}"));
                     }
                 });
             }
             Item::Brightness => {
-                let min = qs_platform_windows::display::MIN_BRIGHTNESS;
+                let min = os::display::MIN_BRIGHTNESS;
                 let b = ((self.brightness * 10.0).round() + dir as f32).clamp(min * 10.0, 10.0) / 10.0;
                 self.brightness = b;
                 self.spawn(move |s| {
-                    if let Err(e) = qs_platform_windows::display::set_brightness(s.window(), b) {
+                    if let Err(e) = os::display::set_brightness(s.window(), b) {
                         s.say(format!("Couldn't change the brightness: {e}"));
                     }
                 });
@@ -588,7 +583,7 @@ impl App {
                     for o in &mut self.devices.outputs {
                         o.default = o.id == id;
                     }
-                    self.spawn(move |s| match qs_platform_windows::audio::set_default_output(&id) {
+                    self.spawn(move |s| match os::audio::set_default_output(&id) {
                         Ok(()) => s.poll_devices(false),
                         Err(e) => s.say(format!("Couldn't switch the sound output: {e}")),
                     });
@@ -598,7 +593,7 @@ impl App {
                 let muted = !self.devices.muted;
                 self.devices.muted = muted;
                 self.spawn(move |s| {
-                    if let Err(e) = qs_platform_windows::audio::set_output_muted(muted) {
+                    if let Err(e) = os::audio::set_output_muted(muted) {
                         s.say(format!("Couldn't mute: {e}"));
                     }
                 });
@@ -2670,7 +2665,8 @@ fn register_key(mgr: &Option<GlobalHotKeyManager>, text: &str, id: &AtomicU32) -
 /// Segoe fonts are the fallback). Every family is defined even if a file is missing.
 fn fonts(ctx: &egui::Context) {
     let mut defs = egui::FontDefinitions::default();
-    let read = |file: &str| std::fs::read(format!(r"C:\Windows\Fonts\{file}")).ok();
+    let dirs = os::shell::font_dirs();
+    let read = |file: &str| dirs.iter().find_map(|d| std::fs::read(d.join(file)).ok());
     let mut add = |name: &str, files: &[&str]| -> bool {
         match files.iter().find_map(|f| read(f)) {
             Some(bytes) => {
@@ -2840,10 +2836,8 @@ pub fn run() {
             let _ = UI_CTX.set(cc.egui_ctx.clone());
             fonts(&cc.egui_ctx);
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
-            if let Ok(h) = cc.window_handle()
-                && let RawWindowHandle::Win32(w) = h.as_raw()
-            {
-                shell.set_window(w.hwnd.get());
+            if let Some(w) = cc.window_handle().ok().and_then(|h| window_id(h.as_raw())) {
+                shell.set_window(w);
             }
             // Started while a game is being played (e.g. handed over from the tray app): stay out
             // of the way until Guide. Otherwise open Home. Either way, console mode.
@@ -2936,5 +2930,15 @@ pub fn run() {
     );
     if let Err(e) = result {
         eprintln!("QS Launcher window failed: {e}");
+    }
+}
+
+/// Our window's id as the platform layer stores it (a Win32 HWND, or an X11 window under gamescope).
+fn window_id(h: RawWindowHandle) -> Option<desktop::WindowId> {
+    match h {
+        RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
+        RawWindowHandle::Xlib(w) => Some(w.window as desktop::WindowId),
+        RawWindowHandle::Xcb(w) => Some(w.window.get() as desktop::WindowId),
+        _ => None,
     }
 }

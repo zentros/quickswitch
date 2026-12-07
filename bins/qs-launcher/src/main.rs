@@ -6,22 +6,29 @@
 //! panel; Home takes you to the library. Alt+F6 resumes the last game.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod art;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod pad;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod shell;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod ui;
 
+/// The platform layer: everything the launcher needs from the OS, with the same API on each
+/// system, so the UI code is shared unchanged (docs/LINUX.md §2).
+#[cfg(target_os = "linux")]
+use qs_platform_linux as os;
 #[cfg(windows)]
+use qs_platform_windows as os;
+
+#[cfg(any(windows, target_os = "linux"))]
 fn main() {
     ui::run();
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn main() {
-    eprintln!("QS Launcher is Windows-only for now.");
+    eprintln!("QS Launcher runs on Windows and Linux.");
     std::process::exit(1);
 }

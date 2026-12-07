@@ -2,21 +2,15 @@
 //! resuming and starting games. Runs on whatever thread the input came from (controller thread,
 //! hotkey thread, UI thread); every step that touches games goes through the engine's core.
 
+use crate::os;
+use os::desktop::{self, WindowId};
+use os::system::Shot;
 use qs_engine::{Core, Why};
 use qs_library::steam::Download;
 use qs_library::{Game, Launch};
-use qs_platform_windows::desktop::{self, WindowId};
-use qs_platform_windows::system::Shot;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{HWND, RECT};
-use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow};
-use windows_sys::Win32::UI::Shell::ShellExecuteW;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IsWindowVisible, SW_HIDE, SW_SHOW, SW_SHOWNORMAL,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos, ShowWindow,
-};
 
 /// How long to wait for a started game to open its window (Steam may need to start first).
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(180);
@@ -45,10 +39,10 @@ pub enum Mode {
 #[derive(Debug, Clone, Default)]
 pub struct Devices {
     /// Real outputs only (Steam's streaming speakers are left out).
-    pub outputs: Vec<qs_platform_windows::audio::Output>,
+    pub outputs: Vec<os::audio::Output>,
     pub volume: f32,
     pub muted: bool,
-    pub battery: Option<qs_platform_windows::battery::Battery>,
+    pub battery: Option<os::battery::Battery>,
 }
 
 pub struct Shell {
@@ -81,22 +75,6 @@ pub struct Shell {
     pointer_auto: AtomicBool,
     pub devices: Mutex<Devices>,
     repaint: Box<dyn Fn() + Send + Sync>,
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-/// The whole monitor that `w` is on (or the primary one).
-fn monitor_of(w: WindowId) -> RECT {
-    // SAFETY: plain FFI with local outputs.
-    unsafe {
-        let mon = MonitorFromWindow(w as HWND, MONITOR_DEFAULTTOPRIMARY);
-        let mut mi: MONITORINFO = std::mem::zeroed();
-        mi.cbSize = size_of::<MONITORINFO>() as u32;
-        GetMonitorInfoW(mon, &mut mi);
-        mi.rcMonitor
-    }
 }
 
 pub fn library_file() -> std::path::PathBuf {
@@ -221,7 +199,7 @@ impl Shell {
             *base = None;
             return;
         };
-        let Some(written) = qs_platform_windows::system::bytes_written_by("steam.exe") else { return };
+        let Some(written) = os::system::bytes_written_by("steam.exe") else { return };
         match &*base {
             Some((id, w0, done0)) if *id == d.id && written >= *w0 => {
                 let estimate = done0 + (written - w0);
@@ -234,11 +212,11 @@ impl Shell {
 
     /// Reads sound outputs and volume (and the battery when `battery`).
     pub fn poll_devices(&self, battery: bool) {
-        use qs_platform_windows::audio;
+        use os::audio;
         let outputs: Vec<audio::Output> =
             audio::outputs().unwrap_or_default().into_iter().filter(|o| !o.name.contains("Steam Streaming")).collect();
         let (volume, muted) = audio::volume().unwrap_or((1.0, false));
-        let battery = battery.then(qs_platform_windows::battery::controller);
+        let battery = battery.then(os::battery::controller);
         let mut d = self.devices.lock().unwrap();
         d.outputs = outputs;
         d.volume = volume;
@@ -341,14 +319,7 @@ impl Shell {
         if w == 0 {
             return;
         }
-        let r = monitor_of(w);
-        let after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
-        // SAFETY: w is our own top-level window.
-        unsafe {
-            SetWindowPos(w as HWND, after, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_SHOWWINDOW);
-            ShowWindow(w as HWND, SW_SHOW);
-        }
-        desktop::focus(w);
+        os::shell::place_full(w, topmost);
         (self.repaint)();
     }
 
@@ -368,8 +339,7 @@ impl Shell {
     fn not_topmost(&self) {
         let w = self.hwnd.load(Ordering::Relaxed);
         if w != 0 {
-            // SAFETY: our own window; position and size unchanged.
-            unsafe { SetWindowPos(w as HWND, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+            os::shell::drop_topmost(w);
         }
     }
 
@@ -392,21 +362,8 @@ impl Shell {
         if !self.backdrop() {
             return self.hide_window();
         }
-        let after = under.map_or(HWND_BOTTOM, |u| u as HWND);
-        let r = monitor_of(w);
-        // SAFETY: our own window; full screen, shown, never activated (the game keeps focus).
-        unsafe {
-            SetWindowPos(w as HWND, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            SetWindowPos(
-                w as HWND,
-                after,
-                r.left,
-                r.top,
-                r.right - r.left,
-                r.bottom - r.top,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-        }
+        // Full screen, shown, never activated (the game keeps focus).
+        os::shell::place_behind(w, under);
     }
 
     /// Whether the launcher's window is showing and fills its monitor.
@@ -415,19 +372,13 @@ impl Shell {
         if w == 0 {
             return true;
         }
-        let m = monitor_of(w);
-        // SAFETY: RECT is plain old data.
-        let mut r: RECT = unsafe { std::mem::zeroed() };
-        // SAFETY: our own window; r is a local output.
-        let ok = unsafe { IsWindowVisible(w as HWND) != 0 && GetWindowRect(w as HWND, &mut r) != 0 };
-        ok && (r.left, r.top, r.right, r.bottom) == (m.left, m.top, m.right, m.bottom)
+        os::shell::fills_monitor(w)
     }
 
     fn hide_window(&self) {
         let w = self.hwnd.load(Ordering::Relaxed);
         if w != 0 {
-            // SAFETY: as above.
-            unsafe { ShowWindow(w as HWND, SW_HIDE) };
+            os::shell::hide(w);
         }
     }
 
@@ -787,8 +738,7 @@ impl Shell {
             }
             let w = self.hwnd.load(Ordering::Relaxed);
             if w != 0 {
-                // SAFETY: our own window; position and size unchanged, not activated.
-                unsafe { SetWindowPos(w as HWND, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+                os::shell::send_to_back(w);
             }
             if let Some((window, _)) = desktop::top_windows()
                 .into_iter()
@@ -841,10 +791,10 @@ impl Shell {
     }
 
     /// Sleep from the power menu. The game in front stays frozen (like a console); Windows'
-    /// own sleep path is used, see `qs_platform_windows::system::sleep`.
+    /// own sleep path is used, see `os::system::sleep`.
     pub fn sleep(&self) -> Result<(), String> {
         let w = self.hwnd.load(Ordering::Relaxed);
-        qs_platform_windows::system::sleep(w).map_err(|e| e.to_string())
+        os::system::sleep(w).map_err(|e| e.to_string())
     }
 
     /// Hides the launcher without leaving console mode (for example to show Notepad).
@@ -866,31 +816,7 @@ fn running_in(dir: &std::path::Path) -> Option<(WindowId, u32)> {
 /// Starts a game the way its store wants.
 fn start(launch: &Launch) -> Result<(), String> {
     match launch {
-        Launch::Uri(uri) => {
-            let (verb, file) = (wide("open"), wide(uri));
-            // SAFETY: NUL-terminated strings; the result is only compared.
-            let r = unsafe {
-                ShellExecuteW(
-                    std::ptr::null_mut(),
-                    verb.as_ptr(),
-                    file.as_ptr(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    SW_SHOWNORMAL,
-                )
-            };
-            if (r as isize) > 32 { Ok(()) } else { Err(format!("the store didn't open it (error {})", r as isize)) }
-        }
-        Launch::Exe { path, args, dir } => {
-            let mut cmd = std::process::Command::new(path);
-            if !args.trim().is_empty() {
-                use std::os::windows::process::CommandExt;
-                cmd.raw_arg(args);
-            }
-            if let Some(d) = dir {
-                cmd.current_dir(d);
-            }
-            cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
-        }
+        Launch::Uri(uri) => os::shell::open_uri(uri),
+        Launch::Exe { path, args, dir } => os::shell::start_exe(path, args, dir.as_deref()).map_err(|e| e.to_string()),
     }
 }

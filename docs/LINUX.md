@@ -6,7 +6,8 @@ through Proton or Wine **picked per game from inside the launcher**, with no Ste
 Heroic window needed to set anything up.
 
 Status (2026-12-07): the engine's Linux backend (freeze, evict, thaw) passes CI on Ubuntu 24.04.
-Nothing below is built yet.
+Phase 1 is done: the launcher and engine build for Linux; most Linux platform functions are
+placeholders filled in by later phases.
 
 ## 1. Rules
 
@@ -26,10 +27,14 @@ Nothing below is built yet.
 
 ## 2. Architecture change: a platform layer for the launcher
 
-Today `shell.rs`, `pad.rs` and a few lines of `ui.rs` call `qs_platform_windows` and `windows_sys`
-directly (about 45 call sites). They move behind one module, `bins/qs-launcher/src/os/`:
+Built in phase 1: the launcher and engine call the OS only through `os`, an alias for
+`qs_platform_windows` or `qs_platform_linux`. Both crates have the same modules with the same
+functions and types (`desktop`, `system`, `shell`, `gamepad`, `pointer`, `audio`, `display`,
+`battery`, and `Backend`), so no shared file has a `#[cfg]` for the platform. The engine's
+Windows-only files (`autostart`, `instance`, `notify`, `cover`) have Linux versions in
+`crates/qs-engine/src/linux/`, and the IPC pipe is a Unix socket on Linux.
 
-| Trait / module  | Windows (today's code, moved)              | Linux (new)                                        |
+| Module          | Windows (today's code, moved)              | Linux (new)                                        |
 |-----------------|--------------------------------------------|----------------------------------------------------|
 | `Windows`       | foreground, focus, top/visible windows, exe of pid, taskbar | gamescope focus via X11 atoms (§3)  |
 | `Audio`         | IPolicyConfig, IAudioEndpointVolume        | PipeWire / `wpctl` (default sink, volume, mute)    |
@@ -118,7 +123,7 @@ Each phase ends with CI green on both systems and something you can try on the b
 
 | # | Phase | Done when |
 |---|-------|-----------|
-| 1 | Platform layer: move every Windows call in the launcher and engine behind `os/`; Windows behaviour unchanged | Windows launcher works exactly as before; workspace builds for Linux with stub `os::linux` |
+| 1 ✅ | Platform layer: move every Windows call in the launcher and engine behind `os`; Windows behaviour unchanged | Windows launcher works exactly as before; workspace builds for Linux with placeholder platform functions |
 | 2 | Launcher runs on Linux in a desktop window: fonts (§1.2), clock, library from Steam/Lutris/Heroic, art | Home and Library render on Linux and match Windows screenshots pixel-for-pixel with the same fonts (CI screenshot diff) |
 | 3 | Controller: SDL3 gamepad, Guide button, controller mouse and on-screen keyboard through `uinput` | Full navigation with a controller, no mouse |
 | 4 | gamescope session: session files, `STEAM_GAME` focus, overlay panel, launch and switch games | Boot into the launcher; start, switch between and return from games |

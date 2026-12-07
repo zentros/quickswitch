@@ -32,7 +32,7 @@ pub fn spawn(core: Arc<Mutex<Core>>, hooks: Hooks) {
         .expect("spawn ipc thread");
 }
 
-fn handle(mut conn: Conn<std::fs::File>, core: &Mutex<Core>, hooks: &Hooks) {
+fn handle(mut conn: Conn<pipe::Stream>, core: &Mutex<Core>, hooks: &Hooks) {
     loop {
         let req = match conn.recv::<Request>() {
             Ok(Some(r)) => r,

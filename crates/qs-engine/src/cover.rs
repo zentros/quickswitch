@@ -3,7 +3,7 @@
 //!
 //! The cover is a click-through, never-focused, always-on-top popup on its own thread.
 
-use qs_platform_windows::system::Shot;
+use crate::os::system::Shot;
 use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};

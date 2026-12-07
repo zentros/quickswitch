@@ -1,7 +1,7 @@
 //! Last-frame screenshots of frozen games: `shots\<id>.png` (full size, for the resume cover)
 //! and `shots\<id>-thumb.png` (for the game card), in the state folder.
 
-use qs_platform_windows::system::Shot;
+use crate::os::system::Shot;
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::PathBuf;

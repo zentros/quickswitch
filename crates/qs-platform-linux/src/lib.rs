@@ -24,6 +24,19 @@ const POLL: Duration = Duration::from_millis(2);
 /// `UIO_MAXIOV`: most iovecs one `process_madvise` call accepts.
 const MAX_IOV: usize = 1024;
 
+// The same modules as the Windows backend, so the engine and launcher are shared (docs/LINUX.md §2).
+pub mod audio;
+pub mod battery;
+pub mod desktop;
+pub mod display;
+pub mod gamepad;
+pub mod pointer;
+pub mod shell;
+pub mod system;
+
+/// The process backend under its cross-platform name.
+pub type Backend = LinuxBackend;
+
 #[derive(Default)]
 pub struct LinuxBackend {
     _private: (),
@@ -32,6 +45,26 @@ pub struct LinuxBackend {
 impl LinuxBackend {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The group rooted at `root`, moved into its own scope so it freezes as one. `extra` PIDs
+    /// (Windows: the game's Job) are already in the scope on Linux, since the scope holds every
+    /// child the game starts.
+    pub fn group_with(&self, root: ProcKey, _extra: &[u32]) -> Result<Group> {
+        self.adopt(root)
+    }
+
+    /// The `ProcKey` of a live PID.
+    pub fn key_of(&self, pid: u32) -> Result<ProcKey> {
+        read_stat(pid).map(|p| p.key).ok_or_else(|| Error::NotFound(format!("pid {pid}")))
+    }
+
+    /// True if `key` still names a running process (not a zombie, not a reused PID).
+    pub fn alive(&self, key: ProcKey) -> bool {
+        let state = fs::read_to_string(format!("/proc/{}/stat", key.pid))
+            .ok()
+            .and_then(|s| s.rfind(')').and_then(|i| s[i + 1..].split_whitespace().next().map(str::to_string)));
+        read_stat(key.pid).is_some_and(|p| p.key == key) && state.as_deref() != Some("Z")
     }
 }
 

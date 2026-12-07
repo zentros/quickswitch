@@ -3,15 +3,15 @@
 //! All state lives in one `Core` behind a mutex. Operations are short (well under a second) and
 //! run on worker threads; the window only ever `try_lock`s it, so the UI never stalls.
 
+use crate::os::desktop::{self, Job, WindowId};
+use crate::os::system::{self, MemoryStatus, Shot};
+use crate::os::{Backend, audio};
 use crate::{cover, notify, shots};
+use qs_ipc::pipe::Stream;
 use qs_ipc::{Conn, Reply, RoomOffer};
 use qs_platform::{FreezeJournal, Group, MemStats, ProcInfo, ProcKey, ProcessBackend, deny, human_bytes};
-use qs_platform_windows::desktop::{self, Job, WindowId};
-use qs_platform_windows::system::{self, MemoryStatus, Shot};
-use qs_platform_windows::{WindowsBackend, audio};
 use qs_store::{Journal, SessionRecord, SessionStore, Settings};
 use std::collections::HashMap;
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -91,7 +91,7 @@ pub struct Session {
     /// Tracks every process the game starts (only for games started through qs-launch).
     job: Option<Job>,
     /// Open connections from qs-launch stubs waiting on this game.
-    stubs: Vec<Conn<File>>,
+    stubs: Vec<Conn<Stream>>,
 }
 
 impl Session {
@@ -126,7 +126,7 @@ struct SeenGame {
 }
 
 pub struct Core {
-    be: WindowsBackend,
+    be: Backend,
     journal: Journal,
     store: SessionStore,
     pub settings: Settings,
@@ -158,7 +158,7 @@ fn s<E: std::fmt::Display>(e: E) -> String {
 impl Core {
     pub fn new() -> Res<Self> {
         let mut core = Core {
-            be: WindowsBackend::new(),
+            be: Backend::new(),
             journal: Journal::open_default().map_err(s)?,
             store: SessionStore::open_default(),
             settings: Settings::load(),
@@ -688,7 +688,7 @@ impl Core {
     }
 
     /// qs-launch asks to start `exe`: resume it if we have it, otherwise tell the stub to start it.
-    pub fn launch(&mut self, exe: &Path, stub: Conn<File>) -> Option<Conn<File>> {
+    pub fn launch(&mut self, exe: &Path, stub: Conn<Stream>) -> Option<Conn<Stream>> {
         let want = exe_id(exe);
         let found = self.sessions.iter().position(|s| exe_id(&s.rec.exe) == want);
         let Some(idx) = found else {
@@ -716,7 +716,7 @@ impl Core {
     }
 
     /// The stub started `exe` suspended as `pid`: track it in a Job so every child is ours.
-    pub fn register(&mut self, pid: u32, exe: PathBuf, mut stub: Conn<File>) {
+    pub fn register(&mut self, pid: u32, exe: PathBuf, mut stub: Conn<Stream>) {
         let job = Job::new().ok();
         if let Some(j) = &job
             && let Err(e) = j.assign(pid)

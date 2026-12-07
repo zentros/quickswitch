@@ -111,6 +111,9 @@ pub mod pipe {
         PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
     };
 
+    /// One connection.
+    pub type Stream = File;
+
     /// `\\.\pipe\quickswitch-<user>`: one per signed-in user.
     pub fn name() -> String {
         let user = std::env::var("USERNAME").unwrap_or_else(|_| "default".into());
@@ -176,6 +179,62 @@ pub mod pipe {
     }
 }
 
+#[cfg(unix)]
+pub mod pipe {
+    //! Unix-socket transport: `$XDG_RUNTIME_DIR/quickswitch.sock`, private to the user (the
+    //! runtime folder is mode 0700).
+
+    use std::io;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    /// One connection.
+    pub type Stream = UnixStream;
+
+    /// The socket path for this user.
+    pub fn name() -> String {
+        let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        dir.join("quickswitch.sock").display().to_string()
+    }
+
+    /// Listeners stay bound for the life of the process: the named-pipe API makes a server
+    /// instance per `accept`, while a socket is bound once and accepted from repeatedly.
+    static LISTENERS: Mutex<Vec<(String, UnixListener)>> = Mutex::new(Vec::new());
+
+    fn listener(name: &str) -> io::Result<UnixListener> {
+        let mut all = LISTENERS.lock().unwrap();
+        if let Some((_, l)) = all.iter().find(|(n, _)| n == name) {
+            return l.try_clone();
+        }
+        // A socket file left by a process that is gone: nobody answers on it, so replace it.
+        if UnixStream::connect(name).is_err() {
+            let _ = std::fs::remove_file(name);
+        }
+        let l = UnixListener::bind(name)?;
+        all.push((name.to_string(), l.try_clone()?));
+        Ok(l)
+    }
+
+    /// Blocks until a client connects.
+    pub fn accept(name: &str) -> io::Result<Stream> {
+        listener(name)?.accept().map(|(s, _)| s)
+    }
+
+    /// Connects to the app, waiting up to `timeout` for it to listen.
+    pub fn connect(name: &str, timeout: Duration) -> io::Result<Stream> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match UnixStream::connect(name) {
+                Ok(s) => return Ok(s),
+                Err(e) if Instant::now() >= deadline => return Err(e),
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,10 +249,12 @@ mod tests {
         assert_eq!(s, r#"{"reply":"resumed","pid":7}"#);
     }
 
-    #[cfg(windows)]
     #[test]
     fn pipe_round_trip() {
+        #[cfg(windows)]
         let name = format!(r"\\.\pipe\quickswitch-test-{}", std::process::id());
+        #[cfg(unix)]
+        let name = std::env::temp_dir().join(format!("qs-test-{}.sock", std::process::id())).display().to_string();
         let n2 = name.clone();
         let server = std::thread::spawn(move || {
             let mut c = Conn::new(pipe::accept(&n2).unwrap());

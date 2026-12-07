@@ -1,14 +1,13 @@
-//! Xbox-style controllers through XInput, polled on a background thread.
+//! Controllers, polled on a background thread (XInput on Windows; see `os::gamepad`).
 //!
-//! The Guide (Xbox) button isn't in the public XInput API; `XInputGetStateEx` (ordinal 100 of
-//! xinput1_4.dll) reports it. Windows Game Bar and Steam may react to it too: turn off "Open Game
-//! Bar using this button on a controller" in Windows settings. Holding View + Menu works as Guide
+//! Windows Game Bar and Steam may react to the Guide button too: turn off "Open Game Bar using
+//! this button on a controller" in Windows settings. Holding View + Menu works as Guide
 //! on any controller.
 
+use crate::os::gamepad::{Gamepad, Pads, SLOTS, buttons::*};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Button {
@@ -27,40 +26,6 @@ pub enum Button {
     Rb,
 }
 
-#[repr(C)]
-#[derive(Default, Clone, Copy)]
-struct Gamepad {
-    buttons: u16,
-    left_trigger: u8,
-    right_trigger: u8,
-    lx: i16,
-    ly: i16,
-    rx: i16,
-    ry: i16,
-}
-
-#[repr(C)]
-#[derive(Default, Clone, Copy)]
-struct State {
-    packet: u32,
-    pad: Gamepad,
-}
-
-type GetState = unsafe extern "system" fn(u32, *mut State) -> u32;
-
-const UP: u16 = 0x0001;
-const DOWN: u16 = 0x0002;
-const LEFT: u16 = 0x0004;
-const RIGHT: u16 = 0x0008;
-const MENU: u16 = 0x0010;
-const VIEW: u16 = 0x0020;
-const LB: u16 = 0x0100;
-const RB: u16 = 0x0200;
-const GUIDE: u16 = 0x0400;
-const A: u16 = 0x1000;
-const B: u16 = 0x2000;
-const X: u16 = 0x4000;
-const Y: u16 = 0x8000;
 const STICK: i16 = 16_000;
 /// Holding View + Menu this long counts as Guide.
 const COMBO_HOLD: Duration = Duration::from_millis(600);
@@ -85,7 +50,7 @@ fn tilt(v: i16) -> f32 {
 /// Pointer mode for one controller: moves, clicks and scrolls. `acc` keeps the fractions of a
 /// pixel (and of a scroll step) between polls.
 fn drive_pointer(p: &Gamepad, pressed: u16, released: u16, acc: &mut [f32; 3]) {
-    use qs_platform_windows::pointer;
+    use crate::os::pointer;
     acc[0] += tilt(p.lx) * POINTER_SPEED;
     acc[1] -= tilt(p.ly) * POINTER_SPEED;
     acc[2] += tilt(p.ry) * 30.0;
@@ -111,20 +76,6 @@ fn drive_pointer(p: &Gamepad, pressed: u16, released: u16, acc: &mut [f32; 3]) {
     }
 }
 
-fn load() -> Option<GetState> {
-    let name: Vec<u16> = "xinput1_4.dll\0".encode_utf16().collect();
-    // SAFETY: loading a system DLL; ordinal 100 is XInputGetStateEx, named export is the fallback.
-    unsafe {
-        let lib = LoadLibraryW(name.as_ptr());
-        if lib.is_null() {
-            return None;
-        }
-        let f = GetProcAddress(lib, 100usize as *const u8)
-            .or_else(|| GetProcAddress(lib, c"XInputGetState".as_ptr().cast()))?;
-        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, GetState>(f))
-    }
-}
-
 /// Directions as buttons: d-pad or left stick.
 fn held(p: &Gamepad) -> u16 {
     let mut b = p.buttons;
@@ -146,12 +97,12 @@ fn held(p: &Gamepad) -> u16 {
 /// Polls all four controller slots forever and sends button presses (with repeat for
 /// directions). Unplugged slots are checked once a second, since querying them is slow.
 pub fn spawn(tx: Sender<Button>, wake: impl Fn() + Send + 'static) {
-    let Some(get) = load() else { return };
+    let Some(pads) = Pads::open() else { return };
     std::thread::Builder::new()
         .name("gamepad".into())
         .spawn(move || {
-            let mut prev = [0u16; 4];
-            let mut connected = [true; 4];
+            let mut prev = [0u16; SLOTS as usize];
+            let mut connected = [true; SLOTS as usize];
             let mut last_probe = Instant::now();
             let mut repeat: Option<(u16, Instant)> = None;
             let mut combo_since: Option<Instant> = None;
@@ -164,22 +115,21 @@ pub fn spawn(tx: Sender<Button>, wake: impl Fn() + Send + 'static) {
                 }
                 let mut any = 0u16;
                 let mut sent = false;
-                for slot in 0..4u32 {
+                for slot in 0..SLOTS {
                     let i = slot as usize;
                     if !connected[i] && !probe {
                         continue;
                     }
-                    let mut st = State::default();
-                    // SAFETY: st is a valid XINPUT_STATE-sized buffer.
-                    connected[i] = unsafe { get(slot, &mut st) } == 0;
-                    let now = if connected[i] { held(&st.pad) } else { 0 };
+                    let pad = pads.read(slot);
+                    connected[i] = pad.is_some();
+                    let now = pad.as_ref().map_or(0, held);
                     let pressed = now & !prev[i];
                     let released = prev[i] & !now;
                     prev[i] = now;
                     any |= now;
                     if POINTER.load(Ordering::Relaxed) {
-                        if connected[i] {
-                            drive_pointer(&st.pad, pressed, released, &mut acc);
+                        if let Some(p) = &pad {
+                            drive_pointer(p, pressed, released, &mut acc);
                         }
                         if pressed & GUIDE != 0 {
                             let _ = tx.send(Button::Guide);

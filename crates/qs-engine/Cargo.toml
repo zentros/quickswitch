@@ -6,12 +6,18 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
-[target.'cfg(windows)'.dependencies]
+[dependencies]
 qs-platform.workspace = true
-qs-platform-windows.workspace = true
 qs-store.workspace = true
 qs-ipc.workspace = true
 png = "0.18"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+qs-platform-linux.workspace = true
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+qs-platform-windows.workspace = true
 windows = { version = "0.101", features = ["UI_Notifications", "Data_Xml_Dom", "Win32_Foundation", "Win32_System_Com"] }
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
