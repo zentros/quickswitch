@@ -350,7 +350,7 @@ fn launcher_runs_the_gamescope_session() {
         let cg = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
         assert!(cg.contains("/qs-game-"), "the Wine game isn't in its own scope: {cg}");
         let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-        let prefix = home.join(".local/share/qs-launcher/prefixes/manual_2_Wine_Test");
+        let prefix = home.join(".local/share/qs-launcher/prefixes/manual_Wine_Test");
         assert!(prefix.join("drive_c").is_dir(), "no prefix at {}", prefix.display());
         assert!(frozen(bravo), "Bravo should stay frozen while the Wine game plays");
         settle();

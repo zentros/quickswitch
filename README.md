@@ -10,7 +10,8 @@ or the game's desktop shortcut) and it continues from the same frame, with no lo
 > games with their last frame, memory management, freeze-on-sleep, power-off resume, notifications
 > and a crash-safe journal. On
 > Linux, the `qs` command-line tool works (freeze / evict / thaw), and QS Launcher runs as a
-> gamescope session (per-game Proton and Wine are next; see [docs/LINUX.md](docs/LINUX.md)). See the
+> gamescope session that runs Windows games with Proton or Wine, picked per game (see
+> [docs/LINUX.md](docs/LINUX.md)). See the
 > [roadmap](docs/SPEC.md#11-roadmap).
 
 ## Install (Windows)
@@ -84,11 +85,16 @@ other, and frozen games stay frozen.
   or B on Home) has **Return to desktop**, which brings the taskbar back; showing Home again
   hides it. Power also has Sleep, Power off and keep my games, Restart and Shut down.
 - **Home** shows the selected game's key art and logo, a Quick Resume row (running and paused
-  games with their last frame) and Quick picks (your most recently played games). The last tile,
-  or **View**, opens the **Library**: every game in a grid, including Steam games you've played before but
-  haven't installed. LB/RB filter it (Installed, All, Not installed, genres), View sorts it and Y
-  searches with an on-screen keyboard. Steam, Epic and GOG games are found automatically; add
-  other games or hide some in `library.toml` (Settings > Add or hide games).
+  games with their last frame) and Quick picks (your favourites, then your most recently played
+  games). **LB/RB** switch between the **Home** and **Library** pages, shown at the top. The
+  Library has every game in a grid, including Steam games you've played before but haven't
+  installed. LT/RT filter it (Installed, All, Not installed, Favourites, Hidden, genres), View
+  sorts it and Y searches with an on-screen keyboard. Steam, Epic and GOG games are found
+  automatically; **Settings > Add a game** adds any other game by picking its program (or its
+  installer) with the controller, and `library.toml` (Settings > Add or hide games) can be edited
+  by hand.
+- **Menu** on a game (or right-click) opens its options: play, favourite, launch arguments,
+  verify files (Steam), hide, and uninstall; on Linux also its Proton or Wine version.
 - **Installing** a Steam game: press A on it in the Library. Steam's install dialog opens with
   the controller working as a mouse; pick a drive and Install, and QS Launcher comes back. The
   download's progress shows on Home, and a message says when the game is ready.
@@ -98,7 +104,8 @@ other, and frozen games stay frozen.
 - **Resuming** zooms from the game's card into its last frame and holds it until the game is
   running again, so the desktop never shows in between.
 - **A** plays or resumes, **X** closes a game (press twice), **Y** opens Settings, **B** opens
-  Power. Keyboard: arrows, Enter, Esc, Delete, F1, F2, F3 (View), Page Up/Down (LB/RB). The mouse works too.
+  Power. Keyboard: arrows, Enter, Esc, Delete, F1, F2, F3 (View), Page Up/Down (LB/RB), Home/End
+  (LT/RT). The mouse works too.
 - **Guide button** in a game (or hold **View + Menu**, or press **Alt+F5**) pauses the game and
   opens the quick menu beside its last frame: Resume, Home, Close, switch to another game,
   Power off. Guide or B returns to the game. Starting another game pauses the one you were
@@ -149,7 +156,16 @@ up the panel over any of them. Extra gamescope options (resolution, refresh rate
 line in `~/.config/qs-launcher/gamescope.conf`, for example `-W 3840 -H 2160 -r 120`. "Return to
 desktop" in the power menu ends the session.
 
-**Preview.** `scripts/preview.sh <QSLauncher> out.png [home|library]` (Linux, needs `xvfb-run`) and
+**Windows games (Proton and Wine).** Windows games run without opening their store: games added
+in the launcher, and Lutris and Heroic games (read from the store's own settings). Each gets its
+own Wine prefix. Proton runs through [umu](https://github.com/Open-Wine-Components/umu-launcher)
+when `umu-run` is installed (recommended), else through Proton's own script. A game's options >
+**Compatibility** picks its Proton or Wine version and switches (DXVK, Esync/Fsync, FSR, MangoHud,
+gamemode); for Steam games it sets Steam's own Proton version for the game (Steam is closed and
+reopened for it). **Settings > Compatibility tools** downloads the newest GE-Proton or Wine-GE and
+sets the default. Proton and Wine builds from Steam, Lutris, Heroic and the system are found too.
+
+**Preview.** `scripts/preview.sh <QSLauncher> out.png [home|library|options|compat|tools|files]` (Linux, needs `xvfb-run`) and
 `scripts\preview.ps1` (Windows) render a screen with a sample library and built-in fonts. CI renders
 the Linux ones on every push (artifact `launcher-preview-linux`) to check both systems draw the
 same thing.

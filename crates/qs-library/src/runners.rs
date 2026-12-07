@@ -93,10 +93,16 @@ pub fn own_dir(home: &Path) -> PathBuf {
     home.join(".local/share/qs-launcher/runners")
 }
 
-/// A game's own Wine prefix: `~/.local/share/qs-launcher/prefixes/<game>`.
+/// A game's own Wine prefix: `~/.local/share/qs-launcher/prefixes/<game>`. A game added by hand
+/// (`manual:<n>:<title>`) goes by its title, since its number changes when a game above it in
+/// `library.toml` is removed.
 pub fn prefix_dir(home: &Path, game_id: &str) -> PathBuf {
+    let key = match game_id.strip_prefix("manual:").and_then(|r| r.split_once(':')) {
+        Some((_, title)) => format!("manual:{title}"),
+        None => game_id.to_string(),
+    };
     let name: String =
-        game_id.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect();
+        key.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect();
     home.join(".local/share/qs-launcher/prefixes").join(name)
 }
 
@@ -285,7 +291,8 @@ mod tests {
         assert_eq!(natural_cmp("a", "A"), Equal);
         assert_eq!(
             prefix_dir(Path::new("/h"), "manual:0:My Game"),
-            Path::new("/h/.local/share/qs-launcher/prefixes/manual_0_My_Game")
+            Path::new("/h/.local/share/qs-launcher/prefixes/manual_My_Game")
         );
+        assert_eq!(prefix_dir(Path::new("/h"), "gog:12"), Path::new("/h/.local/share/qs-launcher/prefixes/gog_12"));
     }
 }

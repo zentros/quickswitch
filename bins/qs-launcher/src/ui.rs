@@ -997,8 +997,14 @@ impl App {
                         if self.confirm(&item, &format!("remove {}", g.title)) {
                             self.overlay = Overlay::None;
                             match qs_library::UserLibrary::remove_game(&library_file(), &g.id) {
-                                Ok(()) => {
+                                Ok(moved) => {
                                     self.prefs.games.remove(&g.id);
+                                    // The games below it were renumbered: their options follow.
+                                    for (old, new) in moved {
+                                        if let Some(o) = self.prefs.games.remove(&old) {
+                                            self.prefs.games.insert(new, o);
+                                        }
+                                    }
                                     self.save_prefs();
                                     let title = g.title.clone();
                                     self.spawn(move |s| {

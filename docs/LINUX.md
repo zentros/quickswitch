@@ -104,7 +104,7 @@ The launcher takes Steam's place in a gamescope "embedded" session:
 | Steam (native or Flatpak) | `~/.steam/steam/steamapps/*.acf`, `libraryfolders.vdf` (same parsers) | `localconfig.vdf` (same as Windows) |
 | Lutris               | `~/.local/share/lutris/pga.db` (SQLite: name, slug, runner, directory) | – |
 | Heroic               | `~/.config/heroic/` GOG/Epic/Amazon JSON          | Heroic's library cache              |
-| QS games (new)       | the launcher's own list (§5)                     | –                                    |
+| Added by hand        | `library.toml` (Settings → Add a game, §5)       | –                                    |
 
 Art: Steam's library cache on disk, as today; SteamGridDB lookup for non-Steam games when the user
 adds an API key (optional).
@@ -116,34 +116,52 @@ progress from the manifests plus `/proc/<steam>/io`.
 
 This is the Linux-only feature: run any Windows game **without** opening Steam, Lutris or Heroic.
 
-**Runners the launcher finds** (all shown in one list):
-- Proton builds Steam installed: `steamapps/common/Proton*`
-- Custom Proton: `~/.steam/steam/compatibilitytools.d/*` (GE-Proton, CachyOS Proton, ...)
+**Runners the launcher finds** (all shown in one list, newest first):
+- Proton builds Steam installed: `steamapps/common/Proton*`, in every Steam library
+- Custom Proton: `compatibilitytools.d/*` (GE-Proton, CachyOS Proton, ...)
 - Lutris Wine runners: `~/.local/share/lutris/runners/wine/*`
-- System Wine (`/usr/bin/wine`)
-- Runners the launcher downloaded itself (below)
+- Heroic's Proton and Wine: `~/.config/heroic/tools/{proton,wine}/*`
+- System Wine (`wine` on PATH)
+- Runners the launcher downloaded itself: `~/.local/share/qs-launcher/runners/*`
 
-**Run engine.** Proton runs through **umu** (`umu-run`, bundled with the launcher), which supplies
-the Steam Linux Runtime container and protonfixes without the Steam client:
-`GAMEID=umu-<id> PROTONPATH=<runner> WINEPREFIX=<prefix> umu-run game.exe`. Plain Wine runners
+**Which runner a game gets:** the one picked for it in QS Launcher, else its store's (Lutris,
+Heroic), else the default from Settings, else the newest GE-Proton.
+
+**Run engine.** Proton runs through **umu** (`umu-run`, next to the launcher or on PATH) when it is
+installed, which supplies the Steam Linux Runtime container and protonfixes without the Steam
+client: `GAMEID=umu-<id> PROTONPATH=<runner> WINEPREFIX=<prefix> umu-run game.exe`. Without umu,
+Proton's own script runs it (`proton run`, with the `STEAM_COMPAT_*` variables). Plain Wine runners
 run directly with `WINEPREFIX`. Each game gets its own prefix under
-`~/.local/share/qs-launcher/prefixes/<game>`.
+`~/.local/share/qs-launcher/prefixes/<game>`; Lutris and Heroic games keep their store's prefix, so
+saves stay where they were. Every game runs in its own `systemd-run --user --scope`, so Quick
+Resume freezes wineserver with it.
 
 **In the launcher (same look as every other panel):**
-- Game options (below) → **Compatibility**: runner list with the current one highlighted,
-  "Recommended" badge (latest GE-Proton), and toggles for the common switches: DXVK/VKD3D, FSR,
-  Esync/Fsync, MangoHud, gamemode. Saved per game in the store.
-- Settings → **Compatibility tools**: download or remove GE-Proton and Wine-GE builds from their
-  GitHub releases, with the same progress bar and "Ready" notification as Steam installs; pick the
-  default runner.
-- Library → **Add a Windows game**: pick an installer or `.exe` with the controller file browser; the
-  launcher creates the prefix, runs the installer, then asks which `.exe` is the game.
-- **Steam games:** the same picker writes Steam's per-game compatibility tool
-  (`config.vdf` → `CompatToolMapping`). Steam rewrites that file while it runs, so the launcher
-  applies the change while Steam is closed (it closes and reopens the hidden client itself).
-- **Lutris games:** the picker overrides the runner for launches from QS; Lutris's own config is not
-  touched. Launching does not open Lutris: the launcher reads the game's Lutris YAML (exe, prefix,
-  arguments, environment) and runs it itself.
+- Game options → **Compatibility**: the runner (left/right, with the store's or default shown when
+  none is picked) and switches for DXVK/VKD3D, Esync/Fsync, FSR, MangoHud and gamemode. Saved per
+  game in `games.toml`.
+- Settings → **Compatibility tools**: download the newest GE-Proton or Wine-GE from their GitHub
+  releases (checked against the release's sha512 sum), with the same progress bar and "Ready"
+  notification as Steam installs; remove downloaded builds; pick the default runner. GE-Proton goes
+  into Steam's `compatibilitytools.d` when Steam is installed, so Steam can use it too.
+- Settings → **Add a game** (Windows and Linux): pick a program with the controller file browser
+  and type its name; it goes into `library.toml`. An installer (`setup*.exe`, `install*.exe`) runs
+  first, on Linux in the game's own prefix; back on Guide, the browser opens in the prefix's
+  Program Files to pick the game's program.
+- **Steam games:** the picker lists only the Proton builds Steam can use, and writes Steam's per-game
+  compatibility tool (`config.vdf` → `CompatToolMapping`). Steam rewrites that file while it runs,
+  so the launcher closes Steam first (`steam://exit`), keeps a one-time backup
+  (`config.vdf.qs-backup`), and Steam starts again with the game.
+- **Lutris and Heroic games** (GOG, Epic, Amazon, sideloaded): launching does not open the store.
+  The launcher reads the game's setup (Lutris's game YAML; Heroic's per-game config and GOG's
+  `goggame-<id>.info`) for its exe, arguments, prefix, runner and environment, and runs it itself.
+  A runner picked here overrides the store's for launches from QS; the store's config is not
+  touched. Epic and Amazon games that need their launcher's login still go through Heroic.
+
+**Done** (phase 6). Unit-tested on every system; CI runs a Windows test program with Wine inside
+the headless gamescope session. Not yet tried on real hardware: Steam's Proton switch, runner
+downloads, and Lutris/Heroic games started directly.
+`QS_PREVIEW_SCREEN=compat|tools|files` render the pages (CI's `preview-linux-*.png`).
 
 ## 5a. Game options (Windows and Linux)
 
@@ -165,13 +183,13 @@ else (the power menu on Home's header, Settings from the Library header); the hi
 | Launch arguments | Extra arguments for the game, typed with the on-screen keyboard (or a real one). Added after the exe's own; Steam games start through `steam://run/<id>//<args>/`, so Steam's own launch options aren't touched |
 | Verify files | Steam games (`steam://validate/<id>`): Steam checks and repairs the install, with the controller driving the mouse until Guide |
 | Hide from library | Takes it off Home and the Library; the Library's **Hidden** filter lists hidden games to unhide them |
-| Uninstall | Steam games: Steam's own dialog (`steam://uninstall/<id>`), with the controller driving the mouse as for installs; other stores: a note to uninstall there. Nothing is deleted by the launcher itself. Games the launcher installed (phase 6) and games added by hand: the launcher removes them after a second press to confirm, and asks separately whether to delete the Proton prefix (saves can live there). A game added only to `library.toml` is just removed from the list |
+| Uninstall | Steam games: Steam's own dialog (`steam://uninstall/<id>`), with the controller driving the mouse as for installs; other stores: a note to uninstall there. Games added by hand (Settings → Add a game, or `library.toml`): removed from the list after a second press to confirm. The launcher deletes no files: the game's folder and its Wine prefix (saves can live there) stay |
 | Details line | Store, size on disk, last played, and on Linux the runner in use |
 
 Favourites, hidden games and launch arguments are saved per game id in `games.toml` next to the
 settings, so they survive library rescans and are the same on both systems.
 
-**Done** (phase 6): everything above except the Compatibility item, which comes with the runners.
+**Done** (phase 6), with the Compatibility item on Linux.
 `QS_PREVIEW_SCREEN=options` renders the pop-up (CI's `preview-linux-options.png`).
 
 ## 5b. Page tabs: Home and Library (Windows and Linux)
@@ -206,7 +224,7 @@ Each phase ends with CI green on both systems and something you can try on the b
 | 3 ✅ | Controller: gilrs gamepads (Guide = the Xbox/PS/Home button), controller mouse through `uinput`; on-screen keyboard: Onboard on a desktop, the launcher's own inside gamescope (moved to phase 4, it depends on gamescope's focus rules) | Full navigation with a controller, no mouse; CI drives a virtual Xbox pad and checks every button reaches the launcher |
 | 4 ✅ | gamescope session: session files, `STEAM_GAME` focus, Guide panel, launch and switch games, the launcher's own on-screen keyboard | Boot into the launcher; start, switch between and return from games (CI runs the launcher in a headless gamescope and drives it with a virtual controller) |
 | 5 ✅ | Quick Resume on Linux: freeze/evict/thaw inside gamescope, games in their own scopes, restore after a launcher crash, power off through hibernate | Two games frozen, resume either in seconds (CI: switch between two games, evict a 175 MB game to swap, resume after killing the launcher) |
-| 6 | Native Proton/Wine: runner discovery, umu, prefixes, per-game picker, add-a-Windows-game, runner downloads; the game options pop-up (§5a) and the page tabs (§5b) on Windows and Linux | A non-Steam Windows game installs and runs from the launcher alone; on both systems Menu on a game opens its options (favourite, hide, uninstall, verify, launch arguments; compatibility on Linux), and LB / RB move between Home and Library, with the page shown in the header |
+| 6 ✅ | Native Proton/Wine: runner discovery, umu, prefixes, per-game picker, add-a-Windows-game, runner downloads; the game options pop-up (§5a) and the page tabs (§5b) on Windows and Linux | A non-Steam Windows game installs and runs from the launcher alone; on both systems Menu on a game opens its options (favourite, hide, uninstall, verify, launch arguments; compatibility on Linux), and LB / RB move between Home and Library, with the page shown in the header |
 | 7 | Quick settings: PipeWire audio, brightness, battery, suspend and controller wake | Every Guide/Settings item that works on Windows works on Linux |
 | 8 | Packaging: Flatpak-free tarball and an Arch/Fedora package; setup script for autologin + session | Fresh distro to launcher on boot following the README |
 

@@ -137,8 +137,9 @@ impl UserLibrary {
     }
 
     /// Takes a game added by hand (`manual:<n>:<title>`) out of the file. The file is rewritten,
-    /// so its comments go.
-    pub fn remove_game(path: &Path, id: &str) -> Result<(), String> {
+    /// so its comments go. Returns the games below it, whose numbers went down by one: (old id,
+    /// new id).
+    pub fn remove_game(path: &Path, id: &str) -> Result<Vec<(String, String)>, String> {
         let mut lib = Self::load(path);
         let (n, title) = id.strip_prefix("manual:").and_then(|r| r.split_once(':')).ok_or("it wasn't added by hand")?;
         let i: usize = n.parse().map_err(|_| "it wasn't added by hand")?;
@@ -147,7 +148,9 @@ impl UserLibrary {
         }
         lib.games.remove(i);
         let text = toml::to_string_pretty(&lib).map_err(|e| e.to_string())?;
-        std::fs::write(path, text).map_err(|e| e.to_string())
+        std::fs::write(path, text).map_err(|e| e.to_string())?;
+        let moved = lib.games.iter().enumerate().skip(i);
+        Ok(moved.map(|(j, g)| (format!("manual:{}:{}", j + 1, g.title), format!("manual:{j}:{}", g.title))).collect())
     }
 
     /// Writes a commented example if the file doesn't exist yet, so it's easy to edit.
@@ -868,7 +871,8 @@ exe = 'b.exe'
         .unwrap();
         assert!(UserLibrary::remove_game(&p, "manual:1:A").is_err());
         assert!(UserLibrary::remove_game(&p, "steam:1").is_err());
-        UserLibrary::remove_game(&p, "manual:0:A").unwrap();
+        let moved = UserLibrary::remove_game(&p, "manual:0:A").unwrap();
+        assert_eq!(moved, [("manual:1:B".to_string(), "manual:0:B".to_string())]);
         let lib = UserLibrary::load(&p);
         assert_eq!(lib.hidden, vec!["steam:1"]);
         assert_eq!(lib.games.len(), 1);
