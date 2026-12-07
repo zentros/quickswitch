@@ -9,25 +9,25 @@
 # refresh rate, HDR...) go on one line in ~/.config/qs-launcher/gamescope.conf, for example:
 #   -W 3840 -H 2160 -r 120 --hdr-enabled
 #
-# "Return to desktop" in the launcher's power menu ends the session cleanly; if the launcher
-# crashes, it is started again (up to 5 times in a row).
+# "Return to desktop" in the launcher's power menu ends the session cleanly. If the launcher
+# crashes, it is started again inside the same gamescope (up to 5 times in a row), so paused
+# games keep their display and are still there to resume.
 
 launcher=${QS_LAUNCHER:-$(command -v QSLauncher || echo /usr/local/bin/QSLauncher)}
 conf=${XDG_CONFIG_HOME:-$HOME/.config}/qs-launcher/gamescope.conf
 opts=
 [ -r "$conf" ] && opts=$(head -n 1 "$conf")
-status=${XDG_RUNTIME_DIR:-/tmp}/qs-launcher-session.status
 
+# Runs inside gamescope: the launcher, again after a crash.
+supervise='
 tries=0
 while [ "$tries" -lt 5 ]; do
-  rm -f "$status"
-  # -e: Steam's focus protocol, which the launcher speaks (it takes Steam's place).
-  # shellcheck disable=SC2086
-  gamescope -e $opts -- sh -c '"$0"; echo $? > "$1"' "$launcher" "$status"
-  code=$(cat "$status" 2>/dev/null)
-  [ "$code" = 0 ] && exit 0      # Return to desktop
-  [ -z "$code" ] && exit 1       # gamescope itself didn't start: don't loop
+  "$0" && exit 0
   tries=$((tries + 1))
   sleep 1
 done
-exit 1
+exit 1'
+
+# -e: Steam's focus protocol, which the launcher speaks (it takes Steam's place).
+# shellcheck disable=SC2086
+exec gamescope -e $opts -- sh -c "$supervise" "$launcher"

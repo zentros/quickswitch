@@ -211,14 +211,17 @@ fn launcher_runs_the_gamescope_session() {
         return skip("/dev/uinput isn't writable");
     };
     let _ = STATE.set(dir.join("state"));
-    let launcher = Kill(
-        Command::new(&bin)
-            .env("QS_CONFIG_DIR", &config)
-            .env("QS_STATE_DIR", dir.join("state"))
-            .env("QS_NO_STORES", "1")
-            .spawn()
-            .expect("start the launcher"),
-    );
+    let start = || {
+        Kill(
+            Command::new(&bin)
+                .env("QS_CONFIG_DIR", &config)
+                .env("QS_STATE_DIR", dir.join("state"))
+                .env("QS_NO_STORES", "1")
+                .spawn()
+                .expect("start the launcher"),
+        )
+    };
+    let launcher = start();
     let me = launcher.0.id();
     let is = |p: &Path, pid: u32| exe(pid).is_some_and(|e| e == p);
 
@@ -229,6 +232,9 @@ fn launcher_runs_the_gamescope_session() {
     // Home: A on the first Quick pick starts Alpha.
     press(&mut pad, "A");
     let alpha = wait_until("Alpha on screen", 60, || gs.shown_pid().filter(|p| is(&one, *p)));
+    // Started in its own scope, so its memory can be moved out of RAM.
+    let cg = std::fs::read_to_string(format!("/proc/{alpha}/cgroup")).unwrap();
+    assert!(cg.contains("/qs-game-"), "Alpha isn't in its own scope: {cg}");
     settle();
 
     // Guide: the panel over Alpha, frozen; B goes back into it.
@@ -280,6 +286,18 @@ fn launcher_runs_the_gamescope_session() {
     wait_until("Alpha closed", 15, || ended(alpha).then_some(()));
     wait_until("Home after closing", 15, || (gs.shown_pid() == Some(me)).then_some(()));
     assert!(!ended(bravo), "Bravo should still be there, frozen");
+
+    // The launcher crashes: started again (as the session script does), it finds Bravo still
+    // frozen, first in the Resume row, and A resumes it.
+    drop(launcher);
+    assert!(frozen(bravo), "Bravo should stay frozen while the launcher is away");
+    let launcher = start();
+    let me = launcher.0.id();
+    wait_until("Home after the restart", 60, || (gs.shown_pid() == Some(me)).then_some(()));
+    std::thread::sleep(Duration::from_secs(3));
+    press(&mut pad, "A");
+    wait_until("Bravo resumed after the restart", 20, || (gs.shown_pid() == Some(bravo)).then_some(()));
+    wait_until("Bravo running", 10, || (!frozen(bravo)).then_some(()));
     drop(launcher);
     for pid in [alpha, bravo] {
         // SAFETY: plain syscall.

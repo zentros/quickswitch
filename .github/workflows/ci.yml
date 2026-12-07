@@ -60,6 +60,14 @@ jobs:
           sudo udevadm settle
           ls -l /dev/uinput
           echo "QS_REQUIRE_INPUT=1" >> "$GITHUB_ENV"
+      # Frozen games are moved out of RAM to swap: the eviction test needs some.
+      - name: Swap (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          if [ "$(swapon --noheadings | wc -l)" = 0 ]; then
+            sudo fallocate -l 2G /qs-swap && sudo chmod 600 /qs-swap && sudo mkswap /qs-swap && sudo swapon /qs-swap
+          fi
+          swapon --show
       - name: Test (Linux, inside the user session)
         if: runner.os == 'Linux'
         run: |

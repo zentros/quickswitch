@@ -57,7 +57,17 @@ impl Drop for Game {
 
 fn spawn_game(dir: &Path) -> Game {
     let tick = dir.join("tick");
-    let child = Command::new(env!("CARGO_BIN_EXE_fake-game"))
+    // On Linux, in its own scope from the start, as QS Launcher starts games: its memory is then
+    // charged to that scope and can be moved out of RAM.
+    let mut cmd = if cfg!(target_os = "linux") {
+        let mut c = Command::new("systemd-run");
+        let unit = format!("--unit=qs-test-{}", std::process::id());
+        c.args(["--user", "--scope", "--quiet", "--collect", &unit, "--", env!("CARGO_BIN_EXE_fake-game")]);
+        c
+    } else {
+        Command::new(env!("CARGO_BIN_EXE_fake-game"))
+    };
+    let child = cmd
         .args(["--mb", "128", "--children", "2", "--lifetime", "120", "--tick-file"])
         .arg(&tick)
         .spawn()
@@ -103,10 +113,12 @@ fn freeze_evict_thaw_and_panic_recovery() {
     }
     assert!(!journal.outstanding().unwrap().is_empty());
 
-    // Evict: the resident set shrinks (Linux without swap may only partly evict; only require no error there).
+    // Evict: the resident set shrinks (on Linux it needs swap to go to).
     let ev = be.evict(&group).unwrap();
     eprintln!("evict: {:?} -> {:?} ({:?}) note={:?}", ev.before, ev.after, ev.elapsed, ev.note);
-    if cfg!(windows) {
+    let swap = std::fs::read_to_string("/proc/swaps").is_ok_and(|s| s.lines().count() > 1);
+    if cfg!(windows) || swap {
+        assert!(ev.before.resident > 100 << 20, "the game's memory wasn't counted: {ev:?}");
         assert!(ev.after.resident < ev.before.resident / 2, "working set barely moved: {ev:?}");
     }
 

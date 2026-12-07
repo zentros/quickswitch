@@ -57,14 +57,37 @@ pub fn open_uri(uri: &str) -> Result<(), String> {
     std::process::Command::new("xdg-open").arg(uri).spawn().map(drop).map_err(|e| format!("couldn't open it ({e})"))
 }
 
-/// Starts `path` with `args` (split on spaces; quotes group words) in `dir`.
+/// Starts `path` with `args` (split on spaces; quotes group words) in `dir`, in its own systemd
+/// scope (`qs-game-*.scope`) when the user's systemd is running: the game and everything it starts
+/// are then frozen as one, and its memory is charged to the scope, so moving it out of RAM
+/// reaches all of it (see the crate's docs).
 pub fn start_exe(path: &Path, args: &str, dir: Option<&Path>) -> std::io::Result<()> {
-    let mut cmd = std::process::Command::new(path);
+    let mut cmd = match own_scope() {
+        Some(unit) => {
+            // `--scope` runs the command in place (same pid, environment and folder).
+            let mut c = std::process::Command::new("systemd-run");
+            c.args(["--user", "--scope", "--quiet", "--collect", &format!("--unit={unit}"), "--"]).arg(path);
+            c
+        }
+        None => std::process::Command::new(path),
+    };
     cmd.args(split_args(args));
     if let Some(d) = dir {
         cmd.current_dir(d);
     }
     cmd.spawn().map(drop)
+}
+
+/// A fresh scope name, if games can be started in one (the user's systemd manager is running).
+fn own_scope() -> Option<String> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
+    if !Path::new(&runtime).join("systemd/private").exists() {
+        return None;
+    }
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    Some(format!("qs-game-{}-{n}", std::process::id()))
 }
 
 fn split_args(s: &str) -> Vec<String> {

@@ -4,6 +4,12 @@
 //! under the user's manager, which needs no root. The cgroup v2 freezer then stops the whole tree
 //! atomically, including children forked later, and `memory.reclaim` pushes its memory to swap.
 //!
+//! Memory stays charged to the cgroup a process was in when it allocated it, so a game moved
+//! into a scope late keeps its memory counted elsewhere and `memory.reclaim` can't reach it. QS
+//! Launcher therefore starts games straight into their own scope (`shell::start_exe`); for games
+//! started by others (Steam) eviction pages each process out with `process_madvise`, which needs
+//! `CAP_SYS_NICE` (docs/LINUX.md §7).
+//!
 //! Requirement: the game must already run inside the user's systemd tree (true for anything
 //! started from a desktop session or Steam). Processes in system slices can't be moved.
 #![cfg(target_os = "linux")]
@@ -110,10 +116,6 @@ fn write_file(path: &Path, value: &str, op: &'static str) -> Result<()> {
         },
         _ => Error::os(op, e),
     })
-}
-
-fn read_u64(path: &Path) -> Option<u64> {
-    fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
 fn wait_frozen(cg: &Path, want: bool) -> Result<()> {
@@ -290,30 +292,49 @@ impl ProcessBackend for LinuxBackend {
         let t0 = Instant::now();
         let cg = self.require_cgroup(group)?;
         let before = self.mem_stats(group)?;
-        let mut note = None;
-        match fs::write(cg.join("memory.reclaim"), before.resident.to_string()) {
+        let mut notes = Vec::new();
+        // Whatever is charged to the game's own scope (everything, for games QS Launcher started).
+        match fs::write(cg.join("memory.reclaim"), before.resident.max(1).to_string()) {
             Ok(()) => {}
             // The kernel reclaimed what it could but fell short of the request.
-            Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => {
-                note = Some("partially evicted: the rest isn't reclaimable (is swap or zram enabled?)".into());
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                return Err(Error::Unsupported(
-                    "memory.reclaim is missing: needs kernel 5.19+ with the memory controller delegated to user sessions".into(),
-                ));
-            }
+            Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => notes.push(
+                "memory.reclaim is missing: needs kernel 5.19+ with the memory controller delegated to user sessions"
+                    .to_string(),
+            ),
             Err(e) => return Err(Error::os("write memory.reclaim", e)),
         }
+        // Memory charged elsewhere (the game was started by another program): page each process
+        // out directly.
+        let mid = self.mem_stats(group)?;
+        if mid.private > before.private / 4 {
+            for pid in procs(group) {
+                match madvise_pid(pid, libc::MADV_PAGEOUT) {
+                    Ok(_) => {}
+                    Err(e) if e.raw_os_error() == Some(libc::EPERM) => {
+                        notes.push(
+                            "partly evicted: the game was started by another program, and paging it out needs                              CAP_SYS_NICE (setcap cap_sys_nice+ep on QS Launcher)"
+                                .to_string(),
+                        );
+                        break;
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
         let after = self.mem_stats(group)?;
-        Ok(EvictReport { before, after, elapsed: t0.elapsed(), note })
+        if after.private > before.private / 2 && notes.is_empty() {
+            notes.push("partially evicted: the rest isn't reclaimable (is swap or zram enabled?)".into());
+        }
+        Ok(EvictReport { before, after, elapsed: t0.elapsed(), note: (!notes.is_empty()).then(|| notes.join("; ")) })
     }
 
     fn prefetch(&self, group: &Group) -> Result<PrefetchReport> {
         let t0 = Instant::now();
         let mut total = 0u64;
         let mut notes = Vec::new();
-        for m in &group.members {
-            match prefetch_pid(m.key.pid) {
+        for pid in procs(group) {
+            match madvise_pid(pid, libc::MADV_WILLNEED) {
                 Ok(n) => total += n,
                 Err(e) if e.raw_os_error() == Some(libc::EPERM) => {
                     notes.push(
@@ -326,7 +347,7 @@ impl ProcessBackend for LinuxBackend {
                     break;
                 }
                 Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {}
-                Err(e) => notes.push(format!("{} ({}): {e}", m.name, m.key.pid)),
+                Err(e) => notes.push(format!("pid {pid}: {e}")),
             }
         }
         Ok(PrefetchReport {
@@ -337,29 +358,34 @@ impl ProcessBackend for LinuxBackend {
     }
 
     fn mem_stats(&self, group: &Group) -> Result<MemStats> {
-        if let Some(cg) = &group.cgroup {
-            let resident = read_u64(&cg.join("memory.current")).unwrap_or(0);
-            let swapped = read_u64(&cg.join("memory.swap.current"));
-            let private = fs::read_to_string(cg.join("memory.stat"))
-                .ok()
-                .and_then(|s| s.lines().find_map(|l| l.strip_prefix("anon ").and_then(|v| v.parse().ok())))
-                .unwrap_or(0);
-            return Ok(MemStats { resident, private, swapped });
-        }
+        // Per process, not the cgroup's counters: memory stays charged where it was allocated, so
+        // a scope's counters miss what its processes allocated before they moved in.
         let mut total = MemStats::default();
-        for m in &group.members {
+        for pid in procs(group) {
             total += MemStats {
-                resident: status_kib(m.key.pid, "VmRSS:").unwrap_or(0),
-                private: status_kib(m.key.pid, "RssAnon:").unwrap_or(0),
-                swapped: status_kib(m.key.pid, "VmSwap:"),
+                resident: status_kib(pid, "VmRSS:").unwrap_or(0),
+                private: status_kib(pid, "RssAnon:").unwrap_or(0),
+                swapped: status_kib(pid, "VmSwap:"),
             };
         }
         Ok(total)
     }
 }
 
-/// Asks the kernel to swap a process's private writable mappings back in.
-fn prefetch_pid(pid: u32) -> io::Result<u64> {
+/// Every process of a group: all of its scope (daemons a game started, like wineserver, included),
+/// or the members found by walking the tree.
+fn procs(group: &Group) -> Vec<u32> {
+    if let Some(cg) = &group.cgroup
+        && let Ok(list) = fs::read_to_string(cg.join("cgroup.procs"))
+    {
+        return list.lines().filter_map(|l| l.trim().parse().ok()).collect();
+    }
+    group.members.iter().map(|m| m.key.pid).collect()
+}
+
+/// Gives the kernel `advice` about a process's private writable mappings: `MADV_WILLNEED` swaps
+/// them back in, `MADV_PAGEOUT` pushes them out to swap.
+fn madvise_pid(pid: u32, advice: libc::c_int) -> io::Result<u64> {
     let maps = fs::read_to_string(format!("/proc/{pid}/maps"))?;
     let mut iov: Vec<libc::iovec> = Vec::new();
     let mut total = 0u64;
@@ -390,9 +416,7 @@ fn prefetch_pid(pid: u32) -> io::Result<u64> {
     for chunk in iov.chunks(MAX_IOV) {
         // SAFETY: chunk is a valid iovec array describing the *target's* address space,
         // which the kernel only interprets as advice ranges; nothing is read or written.
-        let r = unsafe {
-            libc::syscall(libc::SYS_process_madvise, pidfd, chunk.as_ptr(), chunk.len(), libc::MADV_WILLNEED, 0u32)
-        };
+        let r = unsafe { libc::syscall(libc::SYS_process_madvise, pidfd, chunk.as_ptr(), chunk.len(), advice, 0u32) };
         if r < 0 {
             result = Err(io::Error::last_os_error());
             break;

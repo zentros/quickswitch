@@ -189,9 +189,15 @@ impl Core {
         }
         let owned: Vec<ProcKey> =
             self.sessions.iter().filter(|s| s.frozen()).flat_map(|s| s.rec.members.clone()).collect();
+        // Linux freezes a game's cgroup as one.
+        let owned_groups: Vec<&std::path::Path> =
+            self.sessions.iter().filter(|s| s.frozen()).filter_map(|s| s.rec.cgroup.as_deref()).collect();
         if let Ok(outstanding) = self.journal.outstanding() {
             for o in outstanding {
-                let mine = matches!(&o.target, qs_platform::FreezeTarget::Process { key, .. } if owned.contains(key));
+                let mine = match &o.target {
+                    qs_platform::FreezeTarget::Process { key, .. } => owned.contains(key),
+                    qs_platform::FreezeTarget::Cgroup { path } => owned_groups.contains(&path.as_path()),
+                };
                 if !mine {
                     for _ in 0..o.count {
                         let _ = self.be.thaw_target(&o.target);
