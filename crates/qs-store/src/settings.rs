@@ -118,6 +118,10 @@ pub struct SessionRecord {
     /// Library id of the game (e.g. `steam:730`) when QS Launcher started it.
     #[serde(default)]
     pub game: Option<String>,
+    /// The cgroup the game is frozen as (Linux: its systemd scope). `None` on Windows, where
+    /// each process is frozen on its own.
+    #[serde(default)]
+    pub cgroup: Option<PathBuf>,
 }
 
 pub struct SessionStore {
@@ -179,6 +183,7 @@ mod tests {
             pinned: true,
             muted: false,
             sleep_frozen: false,
+            cgroup: None,
             game: Some("steam:730".into()),
         };
         store.save(std::slice::from_ref(&rec)).unwrap();

@@ -276,7 +276,7 @@ impl Core {
     fn group_of(&self, idx: usize) -> Group {
         let rec = &self.sessions[idx].rec;
         let members = rec.members.iter().map(|&key| ProcInfo { key, ppid: 0, name: rec.title.clone() }).collect();
-        Group { root: rec.root, members, cgroup: None }
+        Group { root: rec.root, members, cgroup: rec.cgroup.clone() }
     }
 
     /// Freezes the game that owns the foreground window (the freeze shortcut).
@@ -331,7 +331,7 @@ impl Core {
                 return Err(format!("Couldn't freeze: {e}"));
             }
         };
-        let frozen_keys: Vec<ProcKey> = report
+        let mut frozen_keys: Vec<ProcKey> = report
             .frozen
             .iter()
             .filter_map(|t| match t {
@@ -339,6 +339,19 @@ impl Core {
                 _ => None,
             })
             .collect();
+        // Linux freezes the game's cgroup as one: every process in it is frozen with the game.
+        let cgroup = report.frozen.iter().find_map(|t| match t {
+            qs_platform::FreezeTarget::Cgroup { path } => Some(path.clone()),
+            _ => None,
+        });
+        if cgroup.is_some() {
+            frozen_keys = group
+                .members
+                .iter()
+                .map(|m| m.key)
+                .filter(|k| !report.skipped.iter().any(|(m, _)| m.key == *k))
+                .collect();
+        }
 
         let idx = match existing {
             Some(i) => i,
@@ -360,6 +373,7 @@ impl Core {
                         pinned: false,
                         muted: false,
                         sleep_frozen: false,
+                        cgroup: None,
                         game: None,
                     },
                     job: None,
@@ -377,6 +391,7 @@ impl Core {
         }
         sess.rec.root = root;
         sess.rec.members = frozen_keys;
+        sess.rec.cgroup = cgroup;
         sess.rec.windows = if !windows.is_empty() {
             windows
         } else if window != 0 {
@@ -575,6 +590,7 @@ impl Core {
                 pinned: false,
                 muted: false,
                 sleep_frozen: false,
+                cgroup: None,
                 game,
             },
             job,
@@ -745,6 +761,7 @@ impl Core {
                 pinned: false,
                 muted: false,
                 sleep_frozen: false,
+                cgroup: None,
                 game: None,
             },
             job,
