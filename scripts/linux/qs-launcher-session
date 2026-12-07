@@ -21,6 +21,41 @@ conf=${XDG_CONFIG_HOME:-$HOME/.config}/qs-launcher/gamescope.conf
 opts=
 [ -r "$conf" ] && opts=$(head -n 1 "$conf")
 
+# Games see the screen at the display's own resolution. Left alone, gamescope gives its X server
+# 1280x720 whatever the display: the launcher is upscaled and blurry, and games set to the
+# display's resolution (Red Dead Redemption 2 at 1920x1080) draw into a corner of the screen.
+# gamescope.conf wins if it sets a size. An external display is picked over the built-in panel,
+# as gamescope does.
+native() {
+  best=
+  for c in /sys/class/drm/card*-*; do
+    [ "$(cat "$c/status" 2> /dev/null)" = connected ] || continue
+    mode=$(head -n 1 "$c/modes" 2> /dev/null)
+    case $mode in [0-9]*x[0-9]*) ;; *) continue ;; esac
+    case ${c##*-} in eDP* | LVDS* | DSI*) [ -n "$best" ] || best=$mode ;; *) echo "$mode"; return ;; esac
+  done
+  [ -n "$best" ] && echo "$best"
+}
+case " $opts " in
+  *" -w"* | *" -h"* | *" -W"* | *" -H"* | *--nested-width* | *--nested-height* | *--output-width* | *--output-height*) ;;
+  *)
+    mode=$(native)
+    w=${mode%%x*}
+    h=${mode#*x}
+    h=${h%%[!0-9]*}
+    [ -n "$w" ] && [ -n "$h" ] && opts="-w $w -h $h $opts"
+    ;;
+esac
+
+# What gamescope, the launcher and the games print, for when something goes wrong (the previous
+# session's log is kept as session.log.old).
+logdir=${XDG_STATE_HOME:-$HOME/.local/state}/qs-launcher
+log=/dev/null
+if mkdir -p "$logdir" 2> /dev/null; then
+  [ -f "$logdir/session.log" ] && mv -f "$logdir/session.log" "$logdir/session.log.old"
+  log=$logdir/session.log
+fi
+
 # Tap to click (crates/qs-touchpad), for gamescope only.
 tap=
 for f in "$here/../lib/qs-launcher/libqs_touchpad.so" "$here/libqs_touchpad.so"; do
@@ -51,7 +86,8 @@ else
 fi
 # -e: Steam's focus protocol, which the launcher speaks (it takes Steam's place).
 # shellcheck disable=SC2086
-LD_PRELOAD=$preload gamescope -e $opts -- sh -c "$supervise" "$launcher" "$$" &
+echo "qs-launcher-session: gamescope -e $opts" > "$log"
+LD_PRELOAD=$preload gamescope -e $opts -- sh -c "$supervise" "$launcher" "$$" >> "$log" 2>&1 &
 gamescope=$!
 status=0
 wait "$gamescope" || status=$?

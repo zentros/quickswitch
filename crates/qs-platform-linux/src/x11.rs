@@ -150,10 +150,11 @@ impl X {
     }
 
     pub fn pid(&self, w: u32) -> Option<u32> {
+        // gamescope lists 0 for a window that doesn't say its pid: ask the X server then.
         if self.gamescope
-            && let Some(p) = self.windows().iter().find(|t| t.0 == w).map(|t| t.2)
+            && let Some(p) = self.windows().iter().find(|t| t.0 == w).map(|t| t.2).filter(|p| *p != 0)
         {
-            return Some(p).filter(|p| *p != 0);
+            return Some(p);
         }
         self.client_pid(w)
     }

@@ -66,6 +66,11 @@ The launcher takes Steam's place in a gamescope "embedded" session:
 - **Session entry.** `scripts/linux/qs-launcher.desktop` (a session for the display manager) runs
   `scripts/linux/qs-launcher-session`: `gamescope -e -- QSLauncher`, with extra gamescope options
   from `~/.config/qs-launcher/gamescope.conf`. One Xwayland: the launcher and every game share it.
+  Its size is the display's own resolution (read from `/sys/class/drm`, an external display before
+  the built-in panel) unless `gamescope.conf` sets one: gamescope's default is 1280x720, where games
+  set to the display's resolution draw into a corner (Red Dead Redemption 2 used a quarter of a
+  1080p laptop screen). Everything gamescope, the launcher and the games print goes to
+  `~/.local/state/qs-launcher/session.log` (the session before: `session.log.old`).
   Autologin into the session gives a console-like boot, or a boot menu entry of its own (§9).
   "Return to desktop" ends the session (the display manager then offers the desktop): the launcher
   exits and tells the session script, which ends gamescope after a second, since gamescope can

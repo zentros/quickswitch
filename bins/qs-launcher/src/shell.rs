@@ -147,9 +147,17 @@ impl Shell {
         match self.mode() {
             Mode::Away => false,
             Mode::Panel { .. } | Mode::Resuming { .. } | Mode::Typing { .. } => true,
-            Mode::Home | Mode::Launching { .. } => {
-                desktop::foreground().is_none_or(|(pid, _, _)| pid == std::process::id())
-            }
+            Mode::Home | Mode::Launching { .. } => self.launcher_in_front(),
+        }
+    }
+
+    /// Whether the launcher's own window is the one in front. On a desktop nothing being in front
+    /// (Windows' desktop) counts as the launcher's; inside gamescope something is always on
+    /// screen, so a window that can't be told apart is a game's, never the launcher's.
+    fn launcher_in_front(&self) -> bool {
+        match desktop::foreground() {
+            Some((pid, w, _)) => pid == std::process::id() || w == self.hwnd.load(Ordering::Relaxed),
+            None => !os::shell::owns_session(),
         }
     }
 
