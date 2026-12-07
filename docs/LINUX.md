@@ -5,12 +5,15 @@ Goal: a Linux gaming box that boots straight into QS Launcher inside gamescope, 
 through Proton or Wine **picked per game from inside the launcher**, with no Steam client, Lutris or
 Heroic window needed to set anything up.
 
-Status (2026-12-07): the engine's Linux backend (freeze, evict, thaw) passes CI on Ubuntu 24.04.
-Phases 1 and 2 are done: the launcher and engine build and run on Linux, read Steam, Lutris and
-Heroic libraries, and Home and Library render the same as on Windows (CI renders them on Linux;
-with the same fonts they match the Windows rendering to within rounding, outside the header's
-clock, memory and battery). Many Linux platform functions are still placeholders for later phases.
-Lutris and Heroic games start through their own launchers until phase 6.
+Status (2026-12-07): phases 1 to 4 are done. The launcher and engine build and run on Linux, read
+Steam, Lutris and Heroic libraries, and Home and Library render the same as on Windows (CI renders
+them on Linux; with the same fonts they match the Windows rendering to within rounding, outside the
+header's clock, memory and battery). Controllers and the controller mouse work. The launcher runs
+as the main app of a gamescope session: CI boots it in a real (headless) gamescope 3.17 and drives
+it with a virtual controller through starting a game, the Guide panel, going back in, a second
+game, switching between them and closing one. Not tried yet on real hardware. Audio, brightness,
+battery and power are still placeholders (phase 7). Lutris and Heroic games start through their
+own launchers until phase 6.
 
 ## 1. Rules
 
