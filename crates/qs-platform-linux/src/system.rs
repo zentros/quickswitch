@@ -3,6 +3,7 @@
 use crate::desktop::WindowId;
 use qs_platform::{Error, Result};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 /// RAM and commit (RAM + swap) usage of the whole system.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -92,9 +93,53 @@ pub fn on_power_events(_handler: impl Fn(PowerEvent) + Send + Sync + 'static) ->
     Err(Error::Unsupported("sleep events on Linux come in a later update".into()))
 }
 
-/// The kernel offers suspend-to-disk.
+/// Hibernate works here: systemd-logind says so (it checks for swap big enough to hold memory),
+/// or, without logind, the kernel offers suspend-to-disk.
 pub fn hibernate_available() -> bool {
-    std::fs::read_to_string("/sys/power/state").is_ok_and(|s| s.split_whitespace().any(|w| w == "disk"))
+    let logind = Command::new("busctl")
+        .args([
+            "call",
+            "org.freedesktop.login1",
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+            "CanHibernate",
+        ])
+        .output();
+    match logind {
+        // `s "yes"` (or "challenge": allowed after asking for a password).
+        Ok(o) if o.status.success() => {
+            let answer = String::from_utf8_lossy(&o.stdout);
+            answer.contains("\"yes\"") || answer.contains("\"challenge\"")
+        }
+        _ => std::fs::read_to_string("/sys/power/state").is_ok_and(|s| s.split_whitespace().any(|w| w == "disk")),
+    }
+}
+
+/// Time spent suspended so far: the boot clock counts it, the monotonic clock doesn't.
+fn slept() -> Duration {
+    let read = |clock| {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: plain syscall into a local.
+        unsafe { libc::clock_gettime(clock, &mut ts) };
+        Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+    };
+    read(libc::CLOCK_BOOTTIME).saturating_sub(read(libc::CLOCK_MONOTONIC))
+}
+
+/// Asks systemd to `verb` (suspend, hibernate) and returns once the PC is back: `systemctl`
+/// itself returns as soon as the request is queued. Gives up waiting after two minutes (the
+/// request was refused, or something held it off).
+fn power_down(verb: &str) -> Result<()> {
+    let before = slept();
+    systemctl(verb)?;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(250));
+        if slept() > before + Duration::from_secs(1) {
+            return Ok(());
+        }
+    }
+    Err(Error::Other(format!("the PC didn't {verb}")))
 }
 
 /// Bytes `exe` (a process name such as `steam`) has written since it started, from `/proc`.
@@ -121,10 +166,10 @@ fn systemctl(verb: &str) -> Result<()> {
 
 /// Puts the PC to sleep.
 pub fn sleep(_window: isize) -> Result<()> {
-    systemctl("suspend")
+    power_down("suspend")
 }
 
 /// Hibernates.
 pub fn hibernate() -> Result<()> {
-    systemctl("hibernate")
+    power_down("hibernate")
 }

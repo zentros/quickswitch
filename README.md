@@ -135,7 +135,13 @@ shows the launcher's own keyboard, and Done types the text into the window under
 ```sh
 sudo install -m 755 target/release/QSLauncher scripts/linux/qs-launcher-session /usr/local/bin/
 sudo install -m 644 scripts/linux/qs-launcher.desktop /usr/share/wayland-sessions/
+sudo setcap cap_sys_nice+ep /usr/local/bin/QSLauncher   # optional, see below
 ```
+
+Paused games are moved out of RAM to swap, so keep swap at least the size of RAM. Games the launcher
+starts can always be moved; for Steam games (started by Steam) and for loading a game's memory back
+before it resumes, QS Launcher needs the `cap_sys_nice` capability above. "Power off" in the power
+menu hibernates with every game paused, if hibernation is set up.
 
 Then pick **QS Launcher** on the login screen (or set it as the autologin session). It runs
 gamescope with the launcher as its main app; games show full screen one at a time, and Guide brings

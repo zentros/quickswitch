@@ -5,13 +5,14 @@ Goal: a Linux gaming box that boots straight into QS Launcher inside gamescope, 
 through Proton or Wine **picked per game from inside the launcher**, with no Steam client, Lutris or
 Heroic window needed to set anything up.
 
-Status (2026-12-07): phases 1 to 4 are done. The launcher and engine build and run on Linux, read
+Status (2026-12-07): phases 1 to 5 are done. The launcher and engine build and run on Linux, read
 Steam, Lutris and Heroic libraries, and Home and Library render the same as on Windows (CI renders
 them on Linux; with the same fonts they match the Windows rendering to within rounding, outside the
 header's clock, memory and battery). Controllers and the controller mouse work. The launcher runs
 as the main app of a gamescope session: CI boots it in a real (headless) gamescope 3.17 and drives
 it with a virtual controller through starting a game, the Guide panel, going back in, a second
-game, switching between them and closing one. Not tried yet on real hardware. Audio, brightness,
+game, switching between them and closing one, and through a launcher crash with a game paused.
+Frozen games move to swap. Not tried yet on real hardware. Audio, brightness,
 battery and power are still placeholders (phase 7). Lutris and Heroic games start through their
 own launchers until phase 6.
 
@@ -80,10 +81,21 @@ The launcher takes Steam's place in a gamescope "embedded" session:
   overlays, so in controller-mouse mode Y brings up the launcher's own keyboard (the one the
   Library search uses) over the window in front; Done types the text into that window through a
   virtual keyboard (`/dev/uinput`, like the controller mouse).
-- **Freeze inside gamescope.** Freezing a game's cgroup stops its frames. The launcher switches focus
-  to itself first, then freezes, so the screen never shows a stuck frame. Thaw is the reverse.
+- **Freeze inside gamescope.** Freezing a game's cgroup stops its frames; the launcher takes the
+  game's last frame, freezes it and comes up in front with that frame behind it. Thaw is the
+  reverse.
 - **Every game in its own scope.** Games are started by the launcher with
-  `systemd-run --user --scope --unit=qs-game-<id>`, so they are frozen as one unit, children included.
+  `systemd-run --user --scope --unit=qs-game-…`, so they are frozen as one unit, children and
+  daemons (wineserver) included, and their memory is charged to that scope: `memory.reclaim` moves
+  all of it to swap (CI: a 175 MB game down to 7 MB in 0.14 s). Memory stays charged where it was
+  allocated, so a game started by another program (Steam) and moved into a scope later is paged
+  out process by process with `process_madvise` instead, which needs `CAP_SYS_NICE` (§7).
+- **Surviving a launcher crash.** The session script restarts the launcher inside the same
+  gamescope, so paused games keep their display; the engine finds them frozen where they were
+  (CI kills the launcher with a game paused, restarts it and resumes the game).
+- **Power off and keep your games** works as on Windows: every game is frozen, then the PC
+  hibernates (`systemctl hibernate`; needs swap at least the size of RAM and hibernation set up by
+  the distro). A plain reboot loses running games, as on Windows.
 
 ## 4. Library on Linux
 
@@ -169,7 +181,7 @@ Each phase ends with CI green on both systems and something you can try on the b
 | 2 ✅ | Launcher runs on Linux in a desktop window: fonts (§1.2), clock, library from Steam/Lutris/Heroic, art | Home and Library render on Linux and match Windows screenshots pixel-for-pixel with the same fonts (CI screenshot diff) |
 | 3 ✅ | Controller: gilrs gamepads (Guide = the Xbox/PS/Home button), controller mouse through `uinput`; on-screen keyboard: Onboard on a desktop, the launcher's own inside gamescope (moved to phase 4, it depends on gamescope's focus rules) | Full navigation with a controller, no mouse; CI drives a virtual Xbox pad and checks every button reaches the launcher |
 | 4 ✅ | gamescope session: session files, `STEAM_GAME` focus, Guide panel, launch and switch games, the launcher's own on-screen keyboard | Boot into the launcher; start, switch between and return from games (CI runs the launcher in a headless gamescope and drives it with a virtual controller) |
-| 5 | Quick Resume on Linux: freeze/evict/thaw inside gamescope, session restore after reboot | Two games frozen, resume either in seconds |
+| 5 ✅ | Quick Resume on Linux: freeze/evict/thaw inside gamescope, games in their own scopes, restore after a launcher crash, power off through hibernate | Two games frozen, resume either in seconds (CI: switch between two games, evict a 175 MB game to swap, resume after killing the launcher) |
 | 6 | Native Proton/Wine: runner discovery, umu, prefixes, per-game picker, add-a-Windows-game, runner downloads; the game options pop-up (§5a) on Windows and Linux | A non-Steam Windows game installs and runs from the launcher alone; on both systems Menu on a game opens its options (favourite, hide, uninstall, verify, launch arguments; compatibility on Linux) |
 | 7 | Quick settings: PipeWire audio, brightness, battery, suspend and controller wake | Every Guide/Settings item that works on Windows works on Linux |
 | 8 | Packaging: Flatpak-free tarball and an Arch/Fedora package; setup script for autologin + session | Fresh distro to launcher on boot following the README |
@@ -180,8 +192,11 @@ Each phase ends with CI green on both systems and something you can try on the b
   a gamescope session already; ours replaces it.
 - **Swap** at least the size of RAM (a swap file is fine) so frozen games can be moved out of RAM.
 - **GPU:** AMD is smoothest under gamescope; NVIDIA works with the 560+ driver.
-- Grant `qs` `CAP_SYS_NICE` once (`setcap cap_sys_nice+ep`) so resume can preload a game's memory;
-  CI showed this is skipped otherwise.
+- Grant QS Launcher `CAP_SYS_NICE` once (`sudo setcap cap_sys_nice+ep /usr/local/bin/QSLauncher`):
+  resume then loads a game's memory back ahead of time, and Steam games (which the launcher doesn't
+  start itself) can be moved out of RAM. Without it both are skipped, and games still freeze and
+  resume.
+- **Hibernate** set up (most gaming distros ask during install) for "Power off and keep your games".
 
 ## 8. Open risks
 
