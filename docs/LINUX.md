@@ -308,14 +308,15 @@ QS Launcher session, through the display manager in use. It finds it from
 
 | Display manager | What it writes | "Return to desktop" leads to |
 |---|---|---|
-| SDDM (KDE, Bazzite, CachyOS) | `/etc/sddm.conf.d/zz-qs-launcher.conf` (`zz-` sorts last, so it wins over a distro's own autologin) | the login screen |
+| SDDM (KDE, Bazzite) | `/etc/sddm.conf.d/zz-qs-launcher.conf` (`zz-` sorts last, so it wins over a distro's own autologin) | the login screen |
+| Plasma Login (KDE from Plasma 6.6, CachyOS) | `User`, `Session` and `Relogin` in `[Autologin]` of `/etc/plasmalogin.conf` (it has no `conf.d`); the keys it replaced are put back | the login screen |
 | GDM (GNOME, Fedora) | `AutomaticLogin` in `/etc/gdm/custom.conf` (or `gdm3`), and the user's session in AccountsService | the login screen |
 | LightDM | `/etc/lightdm/lightdm.conf.d/50-qs-launcher.conf`, and the `autologin` group where there is one | the login screen |
 | greetd | `[initial_session]` in `/etc/greetd/config.toml` (first sign-in after boot only) | the normal greeter |
 | none | autologin on the first console (a `getty@tty1` drop-in) and `/etc/profile.d/qs-launcher.sh`, which starts the session from that console's login shell | a shell on that console |
 
 It remembers what it changed in `/etc/qs-launcher/autologin`. `--off` puts back what was there,
-including the user's previous GDM session, and switching to another display manager undoes the
+including the user's previous GDM or Plasma Login session, and switching to another display manager undoes the
 first. It also warns about missing gamescope or `wpctl`, and swap smaller than RAM.
 
 **Done (phase 8).** CI builds each package, installs it on its own system, checks the files, the

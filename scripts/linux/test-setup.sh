@@ -24,6 +24,19 @@ run --off
 [ ! -e "$c" ] || fail "--off left $c"
 [ ! -e "$root/etc/qs-launcher" ] || fail "--off left its state"
 
+dm=plasmalogin; fresh
+printf '[Autologin]\nSession=plasma\n\n[Theme]\nCursorTheme=breeze\n' > "$root/etc/plasmalogin.conf"
+ln -s /usr/lib/systemd/system/plasmalogin.service "$root/etc/systemd/system/display-manager.service"
+run
+c=$root/etc/plasmalogin.conf
+has "$c" "User=$user"; has "$c" "Session=qs-launcher"; has "$c" "CursorTheme=breeze"
+[ "$(sed -n '/^\[Autologin\]/,/^\[Theme/p' "$c" | grep -c '^\(User\|Session\|Relogin\)=')" = 3 ] ||
+  fail "the autologin keys aren't in [Autologin]"
+run # again: still remembers the session from before the first run
+run --off
+has "$c" "Session=plasma"; has "$c" "CursorTheme=breeze"
+if grep -q '^\(User\|Relogin\)=' "$c"; then fail "--off left autologin keys"; fi
+
 dm=gdm; fresh
 mkdir -p "$root/etc/gdm" "$root/var/lib/AccountsService/users"
 printf '[daemon]\n#AutomaticLoginEnable=True\nWaylandEnable=true\n\n[security]\n' > "$root/etc/gdm/custom.conf"

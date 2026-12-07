@@ -8,11 +8,12 @@
 #
 # Options:
 #   --user NAME   the account to sign in (default: the one running sudo)
-#   --dm NAME     sddm, gdm, lightdm, greetd or getty (default: the display manager in use;
+#   --dm NAME     sddm, plasmalogin, gdm, lightdm, greetd or getty (default: the display manager in use;
 #                 getty, with no display manager, signs in on the first console and starts it)
 #   --off         undo it
 #   --quiet       only print errors
-# Works with SDDM (KDE, Bazzite, CachyOS), GDM (GNOME, Fedora), LightDM, greetd and none.
+# Works with SDDM (KDE, Bazzite), Plasma Login (KDE from Plasma 6.6, CachyOS), GDM (GNOME, Fedora),
+# LightDM, greetd and none.
 set -eu
 
 root=${QS_SETUP_ROOT:-} # tests: a directory standing in for /
@@ -89,8 +90,16 @@ undo() {
   old_dm=$(sed -n 's/^dm=//p' "$state")
   old_user=$(sed -n 's/^user=//p' "$state")
   old_session=$(sed -n 's/^session=//p' "$state")
+  old_login=$(sed -n 's/^login=//p' "$state")
   case $old_dm in
     sddm) rm -f "$root/etc/sddm.conf.d/zz-qs-launcher.conf" ;;
+    plasmalogin)
+      # Its one config file, as it was: the session and user it signed in before (often none).
+      conf=$root/etc/plasmalogin.conf
+      if [ -n "$old_session" ]; then ini_set "$conf" Autologin Session "$old_session"; else ini_del "$conf" Autologin Session; fi
+      if [ -n "$old_login" ]; then ini_set "$conf" Autologin User "$old_login"; else ini_del "$conf" Autologin User; fi
+      ini_del "$conf" Autologin Relogin
+      ;;
     gdm)
       ini_set "$(gdm_conf)" daemon AutomaticLoginEnable False
       users=$root/var/lib/AccountsService/users/$old_user
@@ -133,7 +142,7 @@ if [ -z "$dm" ]; then
 fi
 case $dm in
   gdm3) dm=gdm ;;
-  sddm | gdm | lightdm | greetd | getty) ;;
+  sddm | plasmalogin | gdm | lightdm | greetd | getty) ;;
   *) die "can't set up autologin for the display manager $dm; pick one with --dm (see --help), or choose QS Launcher on its login screen" ;;
 esac
 
@@ -145,6 +154,16 @@ case $dm in
     mkdir -p "$root/etc/sddm.conf.d"
     printf '[Autologin]\nUser=%s\nSession=qs-launcher.desktop\nRelogin=false\n' "$user" \
       > "$root/etc/sddm.conf.d/zz-qs-launcher.conf"
+    ;;
+  plasmalogin)
+    # SDDM's successor in KDE: no conf.d, so the keys are set in /etc/plasmalogin.conf (KConfig),
+    # and the ones there before are kept to put back. Session names drop .desktop, as "plasma".
+    conf=$root/etc/plasmalogin.conf
+    session=$(ini_get "$conf" Autologin Session)
+    login=$(ini_get "$conf" Autologin User)
+    ini_set "$conf" Autologin User "$user"
+    ini_set "$conf" Autologin Session qs-launcher
+    ini_set "$conf" Autologin Relogin false
     ;;
   gdm)
     conf=$(gdm_conf)
@@ -186,7 +205,7 @@ EOF
 esac
 
 mkdir -p "$root/etc/qs-launcher"
-printf 'dm=%s\nuser=%s\nsession=%s\n' "$dm" "$user" "${session:-}" > "$state"
+printf 'dm=%s\nuser=%s\nsession=%s\nlogin=%s\n' "$dm" "$user" "${session:-}" "${login:-}" > "$state"
 say "The PC now boots into QS Launcher as $user ($dm). Undo with: sudo qs-launcher-setup --off"
 
 # What the launcher needs from the system, as reminders.
