@@ -1,4 +1,4 @@
-﻿//! Prints sound outputs, the volume and the controller battery: `cargo run -p qs-platform-windows --example devices`.
+//! Prints sound outputs, the volume and the controller battery: `cargo run -p qs-platform-windows --example devices`.
 fn main() {
     #[cfg(windows)]
     {
@@ -6,5 +6,8 @@ fn main() {
         println!("outputs: {:?}", audio::outputs());
         println!("volume: {:?}", audio::volume());
         println!("controller battery: {:?}", battery::controller());
+        if std::env::args().any(|a| a == "kbd") {
+            println!("keyboard: {:?}", qs_platform_windows::pointer::toggle_keyboard());
+        }
     }
 }

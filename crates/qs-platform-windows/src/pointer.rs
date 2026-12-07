@@ -1,5 +1,5 @@
 //! Driving the mouse and keyboard from a controller: moving the pointer, clicking, scrolling,
-//! and Windows' on-screen keyboard for typing into other programs (a store's sign-in, say).
+//! and Windows' touch keyboard for typing into other programs (a store's sign-in, say).
 
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
@@ -42,28 +42,62 @@ pub fn scroll(amount: i32) {
     }
 }
 
-/// Opens Windows' on-screen keyboard, or closes it if it is open. It never takes focus, so it
-/// types into whichever window is in front.
-pub fn toggle_keyboard() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, SW_SHOWNORMAL, WM_CLOSE};
-    let class: Vec<u16> = "OSKMainClass\0".encode_utf16().collect();
-    // SAFETY: NUL-terminated strings; the window handle is only posted to.
-    unsafe {
-        let open = FindWindowW(class.as_ptr(), std::ptr::null());
-        if !open.is_null() {
-            PostMessageW(open, WM_CLOSE, 0, 0);
-            return;
-        }
-        // osk.exe needs UI access, which only ShellExecute grants (CreateProcess refuses it).
-        let (verb, file) =
-            ("open\0".encode_utf16().collect::<Vec<u16>>(), "osk.exe\0".encode_utf16().collect::<Vec<u16>>());
-        windows_sys::Win32::UI::Shell::ShellExecuteW(
-            std::ptr::null_mut(),
-            verb.as_ptr(),
-            file.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            SW_SHOWNORMAL,
-        );
+mod tip {
+    #![allow(non_snake_case)]
+    /// The touch keyboard's "show or hide" switch (what the taskbar's keyboard button calls).
+    #[windows::core::interface("37c994e7-432b-4834-a2f7-dce1f13b834b")]
+    pub unsafe trait ITipInvocation: windows::core::IUnknown {
+        fn Toggle(&self, wnd: windows::Win32::Foundation::HWND) -> windows::core::HRESULT;
     }
+
+    pub fn toggle(t: &ITipInvocation) -> windows::core::Result<()> {
+        let desktop = windows::Win32::Foundation::HWND(
+            // SAFETY: no arguments; returns the desktop window.
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetDesktopWindow() },
+        );
+        // SAFETY: a live interface; the desktop window is always valid.
+        unsafe { t.Toggle(desktop).ok() }
+    }
+}
+
+const UI_HOST_NO_LAUNCH: windows::core::GUID = windows::core::GUID::from_u128(0x4ce576fa_83dc_4f88_951c_9d0782b4e376);
+
+fn invocation() -> windows::core::Result<tip::ITipInvocation> {
+    use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+    // SAFETY: joining the multithreaded apartment; the object is released when dropped.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        CoCreateInstance(&UI_HOST_NO_LAUNCH, None, CLSCTX_LOCAL_SERVER)
+    }
+}
+
+/// Shows Windows' touch keyboard, or hides it if it is showing. It never takes focus, so it
+/// types into whichever window is in front, and the controller mouse can press its keys and
+/// close it. (The older On-Screen Keyboard, osk.exe, runs with raised rights: the controller
+/// mouse can't click it and programs can't close it.)
+pub fn toggle_keyboard() -> qs_platform::Result<()> {
+    let err = |e: windows::core::Error| qs_platform::Error::Other(format!("touch keyboard: {e}"));
+    let t = match invocation() {
+        Ok(t) => t,
+        Err(_) => {
+            // Its host isn't running yet: start it and ask again.
+            let file: Vec<u16> =
+                r"C:\Program Files\Common Files\microsoft shared\ink\TabTip.exe".encode_utf16().chain([0]).collect();
+            let verb: Vec<u16> = "open\0".encode_utf16().collect();
+            // SAFETY: NUL-terminated strings.
+            unsafe {
+                windows_sys::Win32::UI::Shell::ShellExecuteW(
+                    std::ptr::null_mut(),
+                    verb.as_ptr(),
+                    file.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+                )
+            };
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            invocation().map_err(err)?
+        }
+    };
+    tip::toggle(&t).map_err(err)
 }

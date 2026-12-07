@@ -337,8 +337,12 @@ struct App {
     tab_name: String,
     sort_az: bool,
     query: String,
+    /// The controller mouse as last seen (to say when it turns on or off).
+    pointer_was: bool,
     /// Columns in the Library grid as last drawn (for moving up and down).
     grid_cols: usize,
+    /// The Library grid's top row (it scrolls a row at a time).
+    grid_first: f32,
     /// The key the on-screen keyboard's focus is on (row, column).
     kb: (usize, usize),
     /// Last brightness set from the menus (the screen keeps it).
@@ -605,7 +609,10 @@ impl App {
                 let on = !self.shell.pointer();
                 self.shell.set_pointer(on, false);
                 if on {
-                    self.shell.say("Controller mouse on: Guide turns it off");
+                    // Leave the menu: otherwise the A press after turning it off with Guide would
+                    // land on this item again and turn it straight back on.
+                    self.overlay = Overlay::None;
+                    self.sel = 0;
                 }
             }
             Item::Refresh => self.spawn(|s| {
@@ -670,6 +677,10 @@ impl App {
 
     fn keyboard(&self, ctx: &egui::Context) -> Vec<Button> {
         use egui::Key;
+        // egui can run a frame twice with the same input; act on each key press once.
+        if ctx.current_pass_index() > 0 {
+            return Vec::new();
+        }
         let map = [
             (Key::ArrowUp, Button::Up),
             (Key::ArrowDown, Button::Down),
@@ -682,7 +693,7 @@ impl App {
             (Key::Delete, Button::X),
             (Key::F1, Button::Y),
             (Key::F2, Button::Menu),
-            (Key::Tab, Button::View),
+            (Key::F3, Button::View),
             (Key::PageUp, Button::Lb),
             (Key::PageDown, Button::Rb),
         ];
@@ -1291,10 +1302,23 @@ impl App {
         }
     }
 
+    /// A dark band behind the button hints, so nothing shows through under them.
+    fn hint_band(p: &Painter, r: Rect, s: f32) {
+        let solid = r.bottom() - 92.0 * s;
+        gradient(
+            p,
+            Rect::from_min_max(pos2(r.left(), solid - 70.0 * s), pos2(r.right(), solid)),
+            Color32::TRANSPARENT,
+            with_alpha(BG, 0.96),
+            false,
+        );
+        p.rect_filled(Rect::from_min_max(pos2(r.left(), solid), r.max), 0.0, with_alpha(BG, 0.96));
+    }
+
     /// Button hints along the bottom, console style.
     fn hints(&self, p: &Painter, r: Rect, s: f32, hints: &[(Button, &str)], alpha: f32) {
         let mut x = r.left() + 96.0 * s;
-        let y = r.bottom() - 52.0 * s;
+        let y = r.bottom() - 46.0 * s;
         for (b, label) in hints {
             let (c, l) = match b {
                 Button::A => (PAD_A, "A"),
@@ -1431,11 +1455,15 @@ impl App {
         let left = r.left() + 96.0 * s;
         let view_w = r.width() - 2.0 * 96.0 * s;
         let has_resume = !self.views.is_empty();
-        let (rw, rh, cw, ch, gap) = (360.0 * s, 203.0 * s, 180.0 * s, 270.0 * s, 22.0 * s);
-        let resume_label_y = 530.0 * s;
-        let lib_label_y = if has_resume { 820.0 * s } else { resume_label_y };
-        let lib_bottom = lib_label_y + 36.0 * s + ch;
-        let shift_target = if matches!(self.focus, Focus::Pick(_)) { (lib_bottom - 1000.0 * s).max(0.0) } else { 0.0 };
+        let (rw, rh, cw, ch, gap) = (320.0 * s, 180.0 * s, 160.0 * s, 240.0 * s, 22.0 * s);
+        // Row labels sit well clear of the tiles (which grow when selected), and the selected row
+        // always ends above the button hints.
+        let (label_gap, caption_h) = (50.0 * s, 40.0 * s);
+        let resume_label_y = 470.0 * s;
+        let lib_label_y = if has_resume { resume_label_y + label_gap + rh + 40.0 * s } else { resume_label_y };
+        let lib_bottom = lib_label_y + label_gap + ch + caption_h;
+        let shift_target =
+            if matches!(self.focus, Focus::Pick(_)) { (lib_bottom - (r.height() - 100.0 * s)).max(0.0) } else { 0.0 };
         let shift = ui.ctx().animate_value_with_time(Id::unique("shift"), shift_target, 0.3);
         let y0 = r.top() - shift;
 
@@ -1460,7 +1488,7 @@ impl App {
                     continue;
                 }
                 let appear = ease_out((appear_t - 0.05 - i as f32 * 0.04) / 0.35);
-                let rect = Rect::from_min_size(pos2(x, y0 + resume_label_y + 36.0 * s), vec2(rw, rh));
+                let rect = Rect::from_min_size(pos2(x, y0 + resume_label_y + label_gap), vec2(rw, rh));
                 let pic = self.session_pic(v);
                 let tr = self.tile(ui, &clip, Focus::Resume(i), rect, pic, &v.title, appear, clicks);
                 // Title and state over the bottom of the card.
@@ -1504,12 +1532,13 @@ impl App {
                 continue;
             }
             let appear = ease_out((appear_t - base - i as f32 * 0.035) / 0.35);
-            let rect = Rect::from_min_size(pos2(x, y0 + lib_label_y + 36.0 * s), vec2(cw, ch));
+            let rect = Rect::from_min_size(pos2(x, y0 + lib_label_y + label_gap), vec2(cw, ch));
             match self.picks.get(i).map(|&g| self.games[g].clone()) {
                 Some(g) => {
                     let pic = self.art.get(g.cover.as_deref());
                     let tr = self.tile(ui, p, Focus::Pick(i), rect, pic, &g.title, appear, clicks);
                     self.download_bar(p, tr, &g.id, s, appear);
+                    Self::caption(p, rect, &g.title, s, appear, self.focus == Focus::Pick(i));
                 }
                 None => self.all_games_tile(ui, p, Focus::Pick(i), rect, s, appear, clicks),
             }
@@ -1517,13 +1546,7 @@ impl App {
         self.downloads_card(p, r, s, overlay_k);
 
         // Bottom: hints.
-        gradient(
-            p,
-            Rect::from_min_max(pos2(r.left(), r.bottom() - 130.0 * s), r.max),
-            Color32::TRANSPARENT,
-            with_alpha(BG, 0.9),
-            false,
-        );
+        Self::hint_band(p, r, s);
         let hints: Vec<(Button, &str)> = match self.focus {
             Focus::Resume(_) => {
                 vec![
@@ -1554,6 +1577,40 @@ impl App {
         if overlay_k > 0.0 {
             p.rect_filled(r, 0.0, with_alpha(Color32::BLACK, 0.55 * overlay_k));
         }
+    }
+
+    /// While the controller drives the mouse: say so, and how to stop.
+    fn pointer_banner(&self, p: &Painter, r: Rect, s: f32) {
+        let text = "Controller mouse is on.  Guide or Menu turns it off";
+        let galley = p.layout_no_wrap(text.into(), font(16.0 * s, "semibold"), Color32::BLACK);
+        let size = galley.size() + vec2(64.0 * s, 20.0 * s);
+        let rect = Rect::from_center_size(pos2(r.center().x, r.top() + 66.0 * s), size);
+        p.rect_filled(rect, size.y / 2.0, WARN);
+        p.text(
+            rect.left_center() + vec2(22.0 * s, 0.0),
+            Align2::CENTER_CENTER,
+            I_MOUSE,
+            font(15.0 * s, "icons"),
+            Color32::BLACK,
+        );
+        p.galley(rect.min + vec2(42.0 * s, 10.0 * s), galley, Color32::BLACK);
+    }
+
+    /// A game's name under its tile, cut short with an ellipsis if it doesn't fit.
+    fn caption(p: &Painter, tile: Rect, title: &str, s: f32, alpha: f32, focused: bool) {
+        let mut job = egui::text::LayoutJob::single_section(
+            title.to_owned(),
+            egui::TextFormat::simple(font(15.0 * s, if focused { "semibold" } else { "ui" }), TEXT),
+        );
+        job.wrap = egui::text::TextWrapping {
+            max_width: tile.width(),
+            max_rows: 1,
+            break_anywhere: true,
+            overflow_character: Some('…'),
+        };
+        let galley = p.layout_job(job);
+        let c = if focused { TEXT } else { DIM };
+        p.galley(pos2(tile.center().x - galley.size().x / 2.0, tile.bottom() + 10.0 * s), galley, with_alpha(c, alpha));
     }
 
     /// A download's progress along the bottom of a game's tile.
@@ -1773,16 +1830,20 @@ impl App {
         let cols = (((view_w + gap) / (cw + gap)).floor() as usize).max(1);
         self.grid_cols = cols;
         let top = y + h + 40.0 * s;
-        let row_h = ch + gap;
+        let row_h = ch + 40.0 * s + gap;
         let sel = match self.focus {
             Focus::Grid(i) => i,
             _ => 0,
         };
-        let rows_visible = ((r.bottom() - 110.0 * s - top) / row_h).max(1.0);
+        let rows_visible = ((r.bottom() - 110.0 * s - top) / row_h).floor().max(1.0);
         let row = (sel / cols) as f32;
-        let target = (row - (rows_visible - 1.0) * 0.5).max(0.0) * row_h;
+        // Scroll a row at a time, keeping the selected row fully in view.
+        let first_row = self.grid_first.min(row).max(row - rows_visible + 1.0).max(0.0);
+        self.grid_first = first_row;
+        let target = first_row * row_h;
         let scroll = ui.ctx().animate_value_with_time(Id::unique("grid"), target, 0.25);
-        let grid_clip = p.with_clip_rect(Rect::from_min_max(pos2(r.left(), top - 30.0 * s), r.max));
+        let grid_clip = p
+            .with_clip_rect(Rect::from_min_max(pos2(r.left(), top - 30.0 * s), pos2(r.right(), r.bottom() - 96.0 * s)));
         if self.grid.is_empty() {
             let msg = if self.query.is_empty() { "Nothing here." } else { "No games match your search." };
             p.text(pos2(left, top + 10.0 * s), Align2::LEFT_TOP, msg, font(20.0 * s, "ui"), DIM);
@@ -1797,6 +1858,7 @@ impl App {
             let appear = ease_out((appear_t - 0.04 - (i - first) as f32 * 0.012) / 0.3);
             let pic = self.art.get(g.cover.as_deref());
             let tr = self.tile(ui, &grid_clip, Focus::Grid(i), rect, pic, &g.title, appear, clicks);
+            Self::caption(&grid_clip, rect, &g.title, s, appear, self.focus == Focus::Grid(i));
             if !g.installed && !self.downloads.iter().any(|d| d.id == g.id) {
                 // Not on this PC: a little darker, with a download badge.
                 grid_clip.rect_filled(tr, 14.0 * s, with_alpha(Color32::BLACK, 0.35 * appear));
@@ -1814,13 +1876,7 @@ impl App {
         }
 
         // Bottom: hints.
-        gradient(
-            p,
-            Rect::from_min_max(pos2(r.left(), r.bottom() - 130.0 * s), r.max),
-            Color32::TRANSPARENT,
-            with_alpha(BG, 0.95),
-            false,
-        );
+        Self::hint_band(p, r, s);
         let a_label = match self.focused_game() {
             Some(g) if self.shell_session_cached(g).is_some() => "Resume",
             Some(g) if g.installed => "Play",
@@ -1838,7 +1894,6 @@ impl App {
             (Button::B, "Home"),
         ];
         self.hints(p, r, s, &hints, 1.0 - overlay_k);
-        self.downloads_card(p, r, s, overlay_k.max(0.0));
         if overlay_k > 0.0 {
             p.rect_filled(r, 0.0, with_alpha(Color32::BLACK, 0.55 * overlay_k));
         }
@@ -2471,14 +2526,15 @@ impl eframe::App for App {
                 )
             });
             let typing = self.overlay == Overlay::Keyboard;
-            if !typed.is_empty() {
+            let first_pass = ctx.current_pass_index() == 0;
+            if !typed.is_empty() && first_pass {
                 if !typing {
                     self.open_overlay(Overlay::Keyboard);
                 }
                 self.query.push_str(&typed);
                 self.rebuild_lists();
             }
-            if typing || !typed.is_empty() {
+            if (typing || !typed.is_empty()) && first_pass {
                 if back {
                     self.type_key("Delete");
                 }
@@ -2548,6 +2604,14 @@ impl eframe::App for App {
             Mode::Launching { game, title } => self.launching(&p, r, s, &game, &title),
         }
         self.toast(&p, r, s);
+        let pointer = self.shell.pointer();
+        if pointer != self.pointer_was {
+            self.pointer_was = pointer;
+            self.shell.say(if pointer { "Controller mouse on" } else { "Controller mouse off" });
+        }
+        if pointer && self.mode != Mode::Away {
+            self.pointer_banner(&p, r, s);
+        }
 
         // Mouse: the last registered area under the pointer wins.
         let resp = ui.interact(r, Id::unique("canvas"), Sense::click());
@@ -2833,7 +2897,9 @@ pub fn run() {
                 tab_name: "Installed".into(),
                 sort_az: false,
                 query: String::new(),
+                pointer_was: false,
                 grid_cols: 6,
+                grid_first: 0.0,
                 kb: (1, 0),
                 brightness: 1.0,
                 devices: Default::default(),

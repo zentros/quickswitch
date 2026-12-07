@@ -97,7 +97,7 @@ other, and frozen games stay frozen.
 - **Resuming** zooms from the game's card into its last frame and holds it until the game is
   running again, so the desktop never shows in between.
 - **A** plays or resumes, **X** closes a game (press twice), **Y** opens Settings, **B** opens
-  Power. Keyboard: arrows, Enter, Esc, Delete, F1, F2, Tab (View), Page Up/Down (LB/RB). The mouse works too.
+  Power. Keyboard: arrows, Enter, Esc, Delete, F1, F2, F3 (View), Page Up/Down (LB/RB). The mouse works too.
 - **Guide button** in a game (or hold **View + Menu**, or press **Alt+F5**) pauses the game and
   opens the quick menu beside its last frame: Resume, Home, Close, switch to another game,
   Power off. Guide or B returns to the game. Starting another game pauses the one you were

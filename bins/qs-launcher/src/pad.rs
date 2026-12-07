@@ -68,7 +68,8 @@ const REPEAT_DELAY: Duration = Duration::from_millis(380);
 const REPEAT_EVERY: Duration = Duration::from_millis(110);
 
 /// Pointer mode: the controller drives the mouse (left stick moves, A clicks, B right-clicks,
-/// right stick scrolls, Y opens the on-screen keyboard). Only Guide still reaches the launcher.
+/// right stick scrolls, Y shows the touch keyboard; Menu turns it off). Only Guide still reaches
+/// the launcher.
 pub static POINTER: AtomicBool = AtomicBool::new(false);
 /// Pointer speed at full tilt, in pixels per poll (every 16 ms).
 const POINTER_SPEED: f32 = 24.0;
@@ -103,7 +104,10 @@ fn drive_pointer(p: &Gamepad, pressed: u16, released: u16, acc: &mut [f32; 3]) {
         }
     }
     if pressed & Y != 0 {
-        pointer::toggle_keyboard();
+        // The keyboard can take a moment to start; don't hold up the controller.
+        std::thread::spawn(|| {
+            let _ = pointer::toggle_keyboard();
+        });
     }
 }
 
@@ -179,6 +183,11 @@ pub fn spawn(tx: Sender<Button>, wake: impl Fn() + Send + 'static) {
                         }
                         if pressed & GUIDE != 0 {
                             let _ = tx.send(Button::Guide);
+                            sent = true;
+                        }
+                        // Menu turns it off too (Guide can be taken by Steam or Game Bar).
+                        if pressed & MENU != 0 {
+                            POINTER.store(false, Ordering::Relaxed);
                             sent = true;
                         }
                         repeat = None;
