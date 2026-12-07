@@ -9,7 +9,8 @@ or the game's desktop shortcut) and it continues from the same frame, with no lo
 > **Status: M1.5 on Windows, plus QS Launcher L1.** Tray app with freeze and resume shortcuts, a window listing frozen
 > games with their last frame, memory management, freeze-on-sleep, power-off resume, notifications
 > and a crash-safe journal. On
-> Linux, the `qs` command-line tool works (freeze / evict / thaw); the app comes later. See the
+> Linux, the `qs` command-line tool works (freeze / evict / thaw); QS Launcher in a gamescope session,
+> with per-game Proton and Wine, is planned in [docs/LINUX.md](docs/LINUX.md). See the
 > [roadmap](docs/SPEC.md#11-roadmap).
 
 ## Install (Windows)
@@ -113,6 +114,7 @@ other, and frozen games stay frozen.
 - [Spec sheet](docs/SPEC.md): what QuickSwitch does, performance budget, safety rules, roadmap
 - [Architecture](docs/ARCHITECTURE.md): how it's built, including the v2 Linux *capsule* for
   full-state, reboot-proof saves
+- [Linux plan](docs/LINUX.md): QS Launcher in a gamescope session, native Proton/Wine per game
 
 ## How it saves state
 

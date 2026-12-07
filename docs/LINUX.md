@@ -1,0 +1,148 @@
+# QS Launcher on Linux: plan
+
+Goal: a Linux gaming box that boots straight into QS Launcher inside gamescope, looks and behaves
+**identically** to the Windows launcher, freezes games for Quick Resume, and runs Windows games
+through Proton or Wine **picked per game from inside the launcher**, with no Steam client, Lutris or
+Heroic window needed to set anything up.
+
+Status (2026-12-07): the engine's Linux backend (freeze, evict, thaw) passes CI on Ubuntu 24.04.
+Nothing below is built yet.
+
+## 1. Rules
+
+1. **One UI.** `ui.rs`, `art.rs` and the layout, colours, animations, sounds, wording, hints and
+   screens are shared and unchanged. No `#[cfg]` inside painting code. Linux only swaps what sits
+   *under* the UI: windows, audio, display, controller, processes and the library sources.
+2. **Same fonts.** The launcher looks identical only with the same typefaces (Segoe UI Variable and
+   Segoe Fluent Icons). Microsoft doesn't allow redistributing them, so the order is:
+   1. the user's own copies, found automatically on a Windows partition on the same machine
+      (`/Windows/Fonts`) or dropped into `~/.local/share/qs-launcher/fonts`;
+   2. fallback: **Selawik** (Microsoft's open, metric-compatible Segoe UI stand-in, OFL) and
+      **Fluent UI System Icons** (MIT) mapped to the same icon code points. The layout stays the
+      same because the metrics match; letter shapes differ slightly.
+   Setup offers to copy the fonts once if it finds a Windows install.
+3. **Every step is CI-checked.** Each phase lands with Linux tests that run in the existing
+   `ubuntu-24.04` job (a nested headless gamescope where a phase needs one).
+
+## 2. Architecture change: a platform layer for the launcher
+
+Today `shell.rs`, `pad.rs` and a few lines of `ui.rs` call `qs_platform_windows` and `windows_sys`
+directly (about 45 call sites). They move behind one module, `bins/qs-launcher/src/os/`:
+
+| Trait / module  | Windows (today's code, moved)              | Linux (new)                                        |
+|-----------------|--------------------------------------------|----------------------------------------------------|
+| `Windows`       | foreground, focus, top/visible windows, exe of pid, taskbar | gamescope focus via X11 atoms (§3)  |
+| `Audio`         | IPolicyConfig, IAudioEndpointVolume        | PipeWire / `wpctl` (default sink, volume, mute)    |
+| `Display`       | gamma-ramp brightness                      | backlight via `brightnessctl` on a laptop panel; on a TV, a gamma/colour adjustment applied by gamescope (to be confirmed in phase 7) |
+| `Pad`           | XInput                                     | SDL3 gamepad (evdev + hidraw; Xbox, DualSense, Switch) |
+| `Pointer`       | SendInput mouse, touch keyboard            | `uinput` virtual mouse; the launcher's own on-screen keyboard (already drawn by egui) types through `uinput` |
+| `Battery`       | Bluetooth device property                  | UPower (`org.freedesktop.UPower`, gaming-input devices) |
+| `Power`         | Modern Standby sleep, power-off resume     | `systemctl suspend`; Wake-on-Bluetooth via BlueZ   |
+| `Notify`        | toast                                      | the launcher's own in-UI toast (gamescope has no notification daemon) |
+| `Clock`         | GetLocalTime                               | `chrono::Local`                                    |
+| `Downloads`     | steam.exe write counter                    | `/proc/<steam>/io` `write_bytes`                   |
+
+`qs-engine` gets the same split (it is `cfg(windows)` only today): sessions, the store, the IPC
+server and screenshots become cross-platform; the `Backend` is `LinuxBackend`.
+
+`eframe` runs as an X11 client (Xwayland inside gamescope) with the `glow` renderer, as on Windows.
+
+## 3. The gamescope session
+
+The launcher takes Steam's place in a gamescope "embedded" session:
+
+- **Session entry.** A `qs-launcher.desktop` session file for the display manager plus a
+  `qs-launcher-session` script: `gamescope -e -f --xwayland-count 2 -- qs-launcher`. Autologin into
+  it gives a console-like boot. Desktop mode is a menu item that ends the session.
+- **Focus.** gamescope only shows windows that carry the `STEAM_GAME` property. The launcher marks
+  itself with 769 (the "main app" value) and, when it starts a game, tags that game's windows with the
+  game's id and tells gamescope which one to show through the root-window focus atoms, the same way
+  Steam does. Overlays (Guide panel) use gamescope's overlay property, so the Guide button can come
+  up over a running game.
+- **Freeze inside gamescope.** Freezing a game's cgroup stops its frames. The launcher switches focus
+  to itself first, then freezes, so the screen never shows a stuck frame. Thaw is the reverse.
+- **Every game in its own scope.** Games are started by the launcher with
+  `systemd-run --user --scope --unit=qs-game-<id>`, so they are frozen as one unit, children included.
+
+## 4. Library on Linux
+
+| Source               | Installed games                                  | Owned, not installed                 |
+|----------------------|--------------------------------------------------|--------------------------------------|
+| Steam (native or Flatpak) | `~/.steam/steam/steamapps/*.acf`, `libraryfolders.vdf` (same parsers) | `localconfig.vdf` (same as Windows) |
+| Lutris               | `~/.local/share/lutris/pga.db` (SQLite: name, slug, runner, directory) | – |
+| Heroic               | `~/.config/heroic/` GOG/Epic/Amazon JSON          | Heroic's library cache              |
+| QS games (new)       | the launcher's own list (§5)                     | –                                    |
+
+Art: Steam's library cache on disk, as today; SteamGridDB lookup for non-Steam games when the user
+adds an API key (optional).
+
+Steam installs keep working as on Windows: `steam://install/<id>` with the Steam client hidden, and
+progress from the manifests plus `/proc/<steam>/io`.
+
+## 5. Native Proton and Wine, picked per game
+
+This is the Linux-only feature: run any Windows game **without** opening Steam, Lutris or Heroic.
+
+**Runners the launcher finds** (all shown in one list):
+- Proton builds Steam installed: `steamapps/common/Proton*`
+- Custom Proton: `~/.steam/steam/compatibilitytools.d/*` (GE-Proton, CachyOS Proton, ...)
+- Lutris Wine runners: `~/.local/share/lutris/runners/wine/*`
+- System Wine (`/usr/bin/wine`)
+- Runners the launcher downloaded itself (below)
+
+**Run engine.** Proton runs through **umu** (`umu-run`, bundled with the launcher), which supplies
+the Steam Linux Runtime container and protonfixes without the Steam client:
+`GAMEID=umu-<id> PROTONPATH=<runner> WINEPREFIX=<prefix> umu-run game.exe`. Plain Wine runners
+run directly with `WINEPREFIX`. Each game gets its own prefix under
+`~/.local/share/qs-launcher/prefixes/<game>`.
+
+**In the launcher (same look as every other panel):**
+- Game details → **Compatibility**: runner list with the current one highlighted, "Recommended"
+  badge (latest GE-Proton), and toggles for the common switches: DXVK/VKD3D, FSR, Esync/Fsync,
+  MangoHud, gamemode, launch arguments. Saved per game in the store.
+- Settings → **Compatibility tools**: download or remove GE-Proton and Wine-GE builds from their
+  GitHub releases, with the same progress bar and "Ready" notification as Steam installs; pick the
+  default runner.
+- Library → **Add a Windows game**: pick an installer or `.exe` with the controller file browser; the
+  launcher creates the prefix, runs the installer, then asks which `.exe` is the game.
+- **Steam games:** the same picker writes Steam's per-game compatibility tool
+  (`config.vdf` → `CompatToolMapping`). Steam rewrites that file while it runs, so the launcher
+  applies the change while Steam is closed (it closes and reopens the hidden client itself).
+- **Lutris games:** the picker overrides the runner for launches from QS; Lutris's own config is not
+  touched. Launching does not open Lutris: the launcher reads the game's Lutris YAML (exe, prefix,
+  arguments, environment) and runs it itself.
+
+## 6. Phases
+
+Each phase ends with CI green on both systems and something you can try on the box.
+
+| # | Phase | Done when |
+|---|-------|-----------|
+| 1 | Platform layer: move every Windows call in the launcher and engine behind `os/`; Windows behaviour unchanged | Windows launcher works exactly as before; workspace builds for Linux with stub `os::linux` |
+| 2 | Launcher runs on Linux in a desktop window: fonts (§1.2), clock, library from Steam/Lutris/Heroic, art | Home and Library render on Linux and match Windows screenshots pixel-for-pixel with the same fonts (CI screenshot diff) |
+| 3 | Controller: SDL3 gamepad, Guide button, controller mouse and on-screen keyboard through `uinput` | Full navigation with a controller, no mouse |
+| 4 | gamescope session: session files, `STEAM_GAME` focus, overlay panel, launch and switch games | Boot into the launcher; start, switch between and return from games |
+| 5 | Quick Resume on Linux: freeze/evict/thaw inside gamescope, session restore after reboot | Two games frozen, resume either in seconds |
+| 6 | Native Proton/Wine: runner discovery, umu, prefixes, per-game picker, add-a-Windows-game, runner downloads | A non-Steam Windows game installs and runs from the launcher alone |
+| 7 | Quick settings: PipeWire audio, brightness, battery, suspend and controller wake | Every Guide/Settings item that works on Windows works on Linux |
+| 8 | Packaging: Flatpak-free tarball and an Arch/Fedora package; setup script for autologin + session | Fresh distro to launcher on boot following the README |
+
+## 7. Your box: what helps
+
+- **Distro:** CachyOS, Bazzite or Arch (recent kernel and Mesa, gamescope packaged). Bazzite ships
+  a gamescope session already; ours replaces it.
+- **Swap** at least the size of RAM (a swap file is fine) so frozen games can be moved out of RAM.
+- **GPU:** AMD is smoothest under gamescope; NVIDIA works with the 560+ driver.
+- Grant `qs` `CAP_SYS_NICE` once (`setcap cap_sys_nice+ep`) so resume can preload a game's memory;
+  CI showed this is skipped otherwise.
+
+## 8. Open risks
+
+- **Fonts:** exact look needs Segoe from your own Windows licence (§1.2).
+- **Anti-cheat:** EAC/BattlEye games run in Proton only where the developer enabled it; freezing an
+  online game may disconnect it, as on Windows.
+- **Freezing Proton games:** wineserver and the game must sit in the same scope; covered by launching
+  every game through the launcher (§3). Games started outside the launcher are frozen per process
+  tree, as on Windows.
+- **gamescope focus protocol** is Steam's, not a documented API, and can change between gamescope
+  releases; it's pinned to a tested gamescope version and checked in CI.
