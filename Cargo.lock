@@ -2526,6 +2526,7 @@ dependencies = [
  "qs-platform-windows",
  "qs-store",
  "raw-window-handle",
+ "serde_json",
 ]
 
 [[package]]

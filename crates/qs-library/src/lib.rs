@@ -72,6 +72,21 @@ pub struct Game {
     /// Genres, as the store names them ("Action", "Racing"...).
     #[serde(default)]
     pub genres: Vec<String>,
+    /// Linux: how its store set up a Windows game (Lutris, Heroic), so the launcher can run it
+    /// the same way without the store.
+    #[serde(default)]
+    pub wine: Option<WineSetup>,
+}
+
+/// A store's Wine setup for one game.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WineSetup {
+    /// Its prefix (Proton-style ones have the Wine prefix in `pfx`).
+    pub prefix: Option<PathBuf>,
+    /// The store's runner, as a [`runners::Runner`] id (`wine:lutris-GE-Proton8-26-x86_64`).
+    pub runner: Option<String>,
+    /// Environment variables the store sets for it.
+    pub env: Vec<(String, String)>,
 }
 
 fn yes() -> bool {
@@ -175,6 +190,7 @@ pub fn scan(user_library: &Path) -> Vec<Game> {
             last_played: 0,
             installed: true,
             genres: Vec::new(),
+            wine: None,
         });
     }
     games.retain(|g| !user.hidden.contains(&g.id));
@@ -396,6 +412,7 @@ pub mod steam {
             last_played: app.str("LastPlayed").and_then(|t| t.parse().ok()).unwrap_or(0),
             installed: true,
             genres: Vec::new(),
+            wine: None,
         })
     }
 
@@ -489,6 +506,7 @@ pub mod steam {
                 last_played: 0,
                 installed: false,
                 genres: genres(Some(app)),
+                wine: None,
             });
         }
         games
@@ -595,6 +613,7 @@ pub mod epic {
             last_played: 0,
             installed: true,
             genres: Vec::new(),
+            wine: None,
         })
     }
 
@@ -642,6 +661,7 @@ pub mod gog {
                 last_played: 0,
                 installed: true,
                 genres: Vec::new(),
+                wine: None,
             });
         }
         games
@@ -725,6 +745,7 @@ mod tests {
             last_played: 0,
             installed: true,
             genres: Vec::new(),
+            wine: None,
         };
         let games = vec![g("a", r"D:\Games\A"), g("ab", r"D:\Games\A\B"), g("c", r"D:\Games\C")];
         let found = |p: &str| game_for_exe(&games, Path::new(p)).map(|g| g.id.as_str());

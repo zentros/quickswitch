@@ -32,6 +32,8 @@ pub struct Roots {
     /// `compatibilitytools.d` folders.
     pub compat_tools: Vec<PathBuf>,
     pub lutris_wine: PathBuf,
+    /// Heroic's `tools` folders (with `proton/` and `wine/` in them).
+    pub heroic_tools: Vec<PathBuf>,
     pub system_wine: Vec<PathBuf>,
     /// The launcher's own downloads.
     pub own: PathBuf,
@@ -61,6 +63,7 @@ impl Roots {
             steam_libraries,
             compat_tools,
             lutris_wine: home.join(".local/share/lutris/runners/wine"),
+            heroic_tools: crate::heroic::config_dirs(home).into_iter().map(|d| d.join("tools")).collect(),
             system_wine: vec![PathBuf::from("/usr/bin/wine"), PathBuf::from("/usr/local/bin/wine")],
             own: own_dir(home),
         }
@@ -100,6 +103,7 @@ pub fn find(roots: &Roots) -> Vec<Runner> {
         .iter()
         .map(|d| (d.clone(), "Custom"))
         .chain([(roots.own.clone(), "Downloaded")])
+        .chain(roots.heroic_tools.iter().map(|t| (t.join("proton"), "Heroic")))
         .chain(roots.steam_libraries.iter().map(|l| (l.join("steamapps/common"), "Steam")))
     {
         for d in subdirs(&dir) {
@@ -109,8 +113,11 @@ pub fn find(roots: &Roots) -> Vec<Runner> {
             }
         }
     }
-    for (dir, from) in [(&roots.own, "Downloaded"), (&roots.lutris_wine, "Lutris")] {
-        for d in subdirs(dir) {
+    let wine_dirs = [(roots.own.clone(), "Downloaded"), (roots.lutris_wine.clone(), "Lutris")]
+        .into_iter()
+        .chain(roots.heroic_tools.iter().map(|t| (t.join("wine"), "Heroic")));
+    for (dir, from) in wine_dirs {
+        for d in subdirs(&dir) {
             let wine = d.join("bin/wine");
             if wine.is_file() {
                 let name = file_name(&d);
@@ -210,6 +217,8 @@ mod tests {
         touch(&steam.join("compatibilitytools.d/GE-Proton10-4/proton"));
         touch(&home.join(".local/share/lutris/runners/wine/wine-ge-8-26-x86_64/bin/wine"));
         touch(&own_dir(home).join("GE-Proton10-1/proton"));
+        touch(&home.join(".config/heroic/tools/wine/Wine-GE-8-26/bin/wine"));
+        touch(&home.join(".config/heroic/tools/proton/GE-Proton10-4/proton"));
         let mut roots = Roots::for_home(home);
         roots.system_wine = vec![home.join("usr/bin/wine")];
         touch(&roots.system_wine[0]);
@@ -223,6 +232,7 @@ mod tests {
                 "proton:Proton 9.0 (Beta)",
                 "proton:Proton - Experimental",
                 "wine:wine-ge-8-26-x86_64",
+                "wine:Wine-GE-8-26",
                 "wine:system",
             ]
         );

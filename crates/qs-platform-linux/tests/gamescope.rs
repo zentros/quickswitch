@@ -75,7 +75,17 @@ fn dump() {
     for t in gs.card32(gs.focusable).chunks_exact(3) {
         let tag = gs.c.get_property(false, t[0], steam_game, AtomEnum::ANY, 0, 1).unwrap().reply().unwrap();
         let tag: Vec<u32> = tag.value32().map(Iterator::collect).unwrap_or_default();
-        eprintln!("window {:x} app {:x} pid {} tag {:x?} exe {:?}", t[0], t[1], t[2], tag, exe(t[2]));
+        let cmd = std::fs::read(format!("/proc/{}/cmdline", t[2])).unwrap_or_default();
+        eprintln!(
+            "window {:x} app {:x} pid {} tag {:x?} exe {:?} (as seen: {:?}) cmdline {:?}",
+            t[0],
+            t[1],
+            t[2],
+            tag,
+            exe(t[2]),
+            qs_platform_linux::desktop::exe_path(t[2]),
+            String::from_utf8_lossy(&cmd).replace('\0', " ")
+        );
     }
     // Every top-level X window, and the games' processes.
     let tree = gs.c.query_tree(gs.root).unwrap().reply().unwrap();

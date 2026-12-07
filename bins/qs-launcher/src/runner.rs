@@ -36,10 +36,16 @@ pub fn is_windows_exe(p: &Path) -> bool {
     p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))
 }
 
-/// The game's chosen runner, or the default one.
-pub fn pick<'a>(all: &'a [Runner], c: &Compat, default: Option<&str>) -> Option<&'a Runner> {
+/// The runner chosen for the game in QS Launcher, else its store's (Lutris, Heroic), else the
+/// default one from Settings, else the newest GE-Proton.
+pub fn pick<'a>(all: &'a [Runner], c: &Compat, store: Option<&str>, default: Option<&str>) -> Option<&'a Runner> {
     let by_id = |id: &str| all.iter().find(|r| r.id == id);
-    c.runner.as_deref().and_then(by_id).or_else(|| default.and_then(by_id)).or_else(|| runners::recommended(all))
+    c.runner
+        .as_deref()
+        .and_then(by_id)
+        .or_else(|| store.and_then(by_id))
+        .or_else(|| default.and_then(by_id))
+        .or_else(|| runners::recommended(all))
 }
 
 /// What to run: the program and its arguments (the game's own launch arguments go after), and
@@ -116,24 +122,137 @@ pub fn start(game: &qs_library::Game, exe: &Path, args: &str, dir: Option<&Path>
     let c = qs_store::GamePrefs::load().get(&game.id).compat;
     let all = runners::find(&runners::Roots::for_home(&home));
     let default = qs_store::Settings::load().default_runner;
-    let r = pick(&all, &c, default.as_deref()).ok_or("no Proton or Wine found: download one in Settings")?;
-    let prefix = runners::prefix_dir(&home, &game.id);
-    prepare(&prefix).map_err(|e| format!("couldn't make its Wine prefix: {e}"))?;
+    let store = game.wine.as_ref().and_then(|w| w.runner.as_deref());
+    let r = pick(&all, &c, store, default.as_deref()).ok_or("no Proton or Wine found: download one in Settings")?;
+    // The store's prefix (Lutris, Heroic), so saves and settings stay where they were.
+    let prefix =
+        game.wine.as_ref().and_then(|w| w.prefix.clone()).unwrap_or_else(|| runners::prefix_dir(&home, &game.id));
+    prepare(&prefix, r.kind == Kind::Proton).map_err(|e| format!("couldn't make its Wine prefix: {e}"))?;
     let steam_app = game.id.strip_prefix("steam:");
-    let p = plan(r, exe, &prefix, steam_app, &c, &Tools::find());
+    let mut p = plan(r, exe, &prefix, steam_app, &c, &Tools::find());
+    // The store's own variables first, so the switches chosen here win.
+    if let Some(w) = &game.wine {
+        let store_env = w.env.iter().map(|(k, v)| (k.clone(), std::ffi::OsString::from(v)));
+        p.env = store_env.chain(p.env).collect();
+    }
     eprintln!("QS Launcher: {} with {}", game.title, r.name);
     crate::os::shell::start_command(&p.argv, args, &p.env, dir).map_err(|e| e.to_string())
 }
 
-/// Makes the prefix folder, with `pfx` pointing at itself for Proton's script.
+/// Makes the prefix folder; for Proton, with `pfx` pointing at itself (Proton keeps the Wine
+/// prefix in `pfx`; a prefix that already has one is left alone).
 #[cfg(target_os = "linux")]
-fn prepare(prefix: &Path) -> std::io::Result<()> {
+fn prepare(prefix: &Path, proton: bool) -> std::io::Result<()> {
     std::fs::create_dir_all(prefix)?;
     let pfx = prefix.join("pfx");
-    if std::fs::symlink_metadata(&pfx).is_err() {
+    if proton && std::fs::symlink_metadata(&pfx).is_err() {
         std::os::unix::fs::symlink(".", &pfx)?;
     }
     Ok(())
+}
+
+// ---- Downloads (Settings, Compatibility tools) ----
+
+/// A runner build the launcher can download: GitHub repository, archive type, and a line about it.
+pub const DOWNLOADS: [(&str, &str, &str, &str); 2] = [
+    ("GE-Proton", "GloriousEggroll/proton-ge-custom", ".tar.gz", "Newest release, for most games"),
+    ("Wine-GE", "GloriousEggroll/wine-ge-custom", ".tar.xz", "Plain Wine for Lutris-style games (no longer updated)"),
+];
+
+/// One release's archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Release {
+    pub tag: String,
+    pub file: String,
+    pub url: String,
+    pub size: u64,
+    /// Its `.sha512sum`, when the release has one.
+    pub sum_url: Option<String>,
+}
+
+/// Reads GitHub's "latest release" JSON: the asset ending in `ext`, and its checksum file.
+pub fn parse_release(json: &str, ext: &str) -> Option<Release> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let assets = v["assets"].as_array()?;
+    let name = |a: &serde_json::Value| a["name"].as_str().unwrap_or_default().to_string();
+    let a = assets.iter().find(|a| name(a).ends_with(ext))?;
+    let file = name(a);
+    let sum_name = format!("{}.sha512sum", file.strip_suffix(ext).unwrap_or(&file));
+    Some(Release {
+        tag: v["tag_name"].as_str()?.to_string(),
+        url: a["browser_download_url"].as_str()?.to_string(),
+        size: a["size"].as_u64().unwrap_or(0),
+        sum_url: assets
+            .iter()
+            .find(|a| name(a) == sum_name)
+            .and_then(|a| a["browser_download_url"].as_str())
+            .map(String::from),
+        file,
+    })
+}
+
+/// The newest release of `repo` (through curl, which every distribution has).
+#[cfg(target_os = "linux")]
+pub fn latest(repo: &str, ext: &str) -> Result<Release, String> {
+    let out = std::process::Command::new("curl")
+        .args(["-fsSL", "-H", "Accept: application/vnd.github+json"])
+        .arg(format!("https://api.github.com/repos/{repo}/releases/latest"))
+        .output()
+        .map_err(|e| format!("couldn't run curl: {e}"))?;
+    if !out.status.success() {
+        return Err("couldn't reach GitHub".into());
+    }
+    parse_release(&String::from_utf8_lossy(&out.stdout), ext).ok_or_else(|| "no download in the newest release".into())
+}
+
+/// Downloads a release into `dest` (reporting bytes so far), checks it against its sha512 sum,
+/// and unpacks it there.
+#[cfg(target_os = "linux")]
+pub fn install(rel: &Release, dest: &Path, progress: impl Fn(u64)) -> Result<(), String> {
+    use std::process::Command;
+    std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+    let part = dest.join(format!(".{}.part", rel.file));
+    let mut child = Command::new("curl")
+        .args(["-fsSL", "-o"])
+        .arg(&part)
+        .arg(&rel.url)
+        .spawn()
+        .map_err(|e| format!("couldn't run curl: {e}"))?;
+    let ok = loop {
+        if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
+            break st.success();
+        }
+        progress(std::fs::metadata(&part).map_or(0, |m| m.len()));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    };
+    let result = (|| {
+        if !ok {
+            return Err("the download failed".to_string());
+        }
+        if let Some(sum) = &rel.sum_url {
+            let want = Command::new("curl").args(["-fsSL", sum]).output().map_err(|e| e.to_string())?;
+            let got = Command::new("sha512sum").arg(&part).output().map_err(|e| e.to_string())?;
+            let first = |o: &[u8]| String::from_utf8_lossy(o).split_whitespace().next().unwrap_or_default().to_string();
+            if first(&want.stdout).is_empty() || first(&want.stdout) != first(&got.stdout) {
+                return Err("the download is damaged (checksum)".into());
+            }
+        }
+        let st = Command::new("tar").arg("-xf").arg(&part).arg("-C").arg(dest).status().map_err(|e| e.to_string())?;
+        if !st.success() {
+            return Err("couldn't unpack it".into());
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(&part);
+    result
+}
+
+/// The folder of a downloaded runner (Proton: the runner's folder; Wine: two up from `bin/wine`).
+pub fn runner_dir(r: &Runner) -> PathBuf {
+    match r.kind {
+        Kind::Proton => r.path.clone(),
+        Kind::Wine => r.path.parent().and_then(Path::parent).map_or_else(|| r.path.clone(), Path::to_path_buf),
+    }
 }
 
 #[cfg(test)]
@@ -186,11 +305,27 @@ mod tests {
         let mk = |id: &str| Runner { id: id.into(), ..runner(Kind::Proton) };
         let all = [mk("proton:A"), mk("proton:GE-Proton10-4"), mk("wine:system")];
         let mut c = Compat::default();
-        assert_eq!(pick(&all, &c, Some("wine:system")).unwrap().id, "wine:system");
+        assert_eq!(pick(&all, &c, None, Some("wine:system")).unwrap().id, "wine:system");
+        assert_eq!(pick(&all, &c, Some("proton:A"), Some("wine:system")).unwrap().id, "proton:A");
         c.runner = Some("proton:A".into());
-        assert_eq!(pick(&all, &c, Some("wine:system")).unwrap().id, "proton:A");
+        assert_eq!(pick(&all, &c, Some("wine:system"), Some("wine:system")).unwrap().id, "proton:A");
         c.runner = Some("gone".into());
-        assert_eq!(pick(&all, &c, None).unwrap().id, "proton:A");
+        assert_eq!(pick(&all, &c, None, None).unwrap().id, "proton:A");
         assert!(is_windows_exe(Path::new("/g/Game.EXE")) && !is_windows_exe(Path::new("/g/game.sh")));
+    }
+
+    #[test]
+    fn reads_the_newest_release() {
+        let json = r#"{"tag_name":"GE-Proton10-4","assets":[
+            {"name":"GE-Proton10-4.sha512sum","size":151,"browser_download_url":"https://x/GE-Proton10-4.sha512sum"},
+            {"name":"GE-Proton10-4.tar.gz","size":492000000,"browser_download_url":"https://x/GE-Proton10-4.tar.gz"}]}"#;
+        let r = parse_release(json, ".tar.gz").unwrap();
+        assert_eq!(r.tag, "GE-Proton10-4");
+        assert_eq!(r.file, "GE-Proton10-4.tar.gz");
+        assert_eq!(r.size, 492_000_000);
+        assert_eq!(r.sum_url.as_deref(), Some("https://x/GE-Proton10-4.sha512sum"));
+        assert!(parse_release(json, ".tar.xz").is_none());
+        let wine = Runner { kind: Kind::Wine, path: "/o/wine-ge/bin/wine".into(), ..runner(Kind::Wine) };
+        assert_eq!(runner_dir(&wine), Path::new("/o/wine-ge"));
     }
 }

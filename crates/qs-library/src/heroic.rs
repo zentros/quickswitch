@@ -1,8 +1,10 @@
 //! Heroic Games Launcher (Linux): installed Epic (Legendary), GOG, Amazon (Nile) and side-loaded
 //! games, from Heroic's config folder (native or Flatpak).
 //!
-//! Games start through `heroic://launch?appName=..&runner=..` for now; QS Launcher runs them
-//! itself in a later phase (docs/LINUX.md §5).
+//! GOG games for Windows and games added by hand in Heroic run without Heroic: QS Launcher takes
+//! the exe (GOG's `goggame-<id>.info`), the prefix and the Wine or Proton build from Heroic's
+//! per-game settings (docs/LINUX.md §5). Epic and Amazon games need their store's sign-in, so they
+//! still start through `heroic://launch?appName=..&runner=..`.
 
 use super::*;
 use serde_json::Value;
@@ -35,6 +37,7 @@ fn game(runner: &str, app: &str, title: &str, dir: Option<&str>) -> Game {
         last_played: 0,
         installed: true,
         genres: Vec::new(),
+        wine: None,
     }
 }
 
@@ -50,6 +53,49 @@ fn titles(cache: Option<Value>) -> HashMap<String, String> {
         }
     }
     out
+}
+
+/// Heroic's settings for one game (`GamesConfig/<app>.json`): prefix, runner, environment.
+pub fn wine_setup(dir: &Path, app: &str) -> Option<WineSetup> {
+    let v = read_json(&dir.join("GamesConfig").join(format!("{app}.json")))?;
+    let g = v.get(app)?;
+    let version = g.get("wineVersion");
+    let bin = version.and_then(|w| str_of(w, &["bin"])).map(PathBuf::from);
+    let kind = version.and_then(|w| str_of(w, &["type"])).unwrap_or("wine");
+    let runner = bin.map(|b| {
+        let name = |p: Option<&Path>| p.and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned());
+        match kind {
+            "proton" => format!("proton:{}", name(b.parent()).unwrap_or_default()),
+            _ if b.starts_with("/usr") => "wine:system".to_string(),
+            _ => format!("wine:{}", name(b.parent().and_then(Path::parent)).unwrap_or_default()),
+        }
+    });
+    let env = g
+        .get("enviromentOptions")
+        .or_else(|| g.get("environmentOptions"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| Some((str_of(e, &["key"])?.to_string(), str_of(e, &["value"]).unwrap_or("").to_string())))
+        .collect();
+    Some(WineSetup { prefix: str_of(g, &["winePrefix"]).map(PathBuf::from), runner, env })
+}
+
+/// A GOG game's main program, from the `goggame-<id>.info` in its folder.
+pub fn gog_play_task(install: &Path, app: &str) -> Option<Launch> {
+    let info = read_json(&install.join(format!("goggame-{app}.info")))?;
+    let tasks = info.get("playTasks")?.as_array()?;
+    let t = tasks
+        .iter()
+        .find(|t| t.get("isPrimary").and_then(Value::as_bool) == Some(true))
+        .or_else(|| tasks.iter().find(|t| str_of(t, &["category"]) == Some("game")))?;
+    let rel = |k: &str| {
+        str_of(t, &[k])
+            .map(|p| p.split(['\\', '/']).filter(|s| !s.is_empty()).fold(install.to_path_buf(), |a, s| a.join(s)))
+    };
+    let path = rel("path")?;
+    let dir = rel("workingDir").or_else(|| path.parent().map(Path::to_path_buf));
+    Some(Launch::Exe { path, args: str_of(t, &["arguments"]).unwrap_or("").to_string(), dir })
 }
 
 /// Installed games in one Heroic config folder.
@@ -72,7 +118,14 @@ pub fn read_config(dir: &Path) -> Vec<Game> {
         for g in list.get("installed").and_then(Value::as_array).into_iter().flatten() {
             let Some(app) = str_of(g, &["appName", "app_name"]) else { continue };
             let title = gog_titles.get(app).map_or(app, String::as_str);
-            games.push(game("gog", app, title, str_of(g, &["install_path"])));
+            let mut game = game("gog", app, title, str_of(g, &["install_path"]));
+            // Windows builds run here directly; native ones keep going through Heroic.
+            let windows = str_of(g, &["platform"]).is_none_or(|p| p.eq_ignore_ascii_case("windows"));
+            if windows && let Some(launch) = game.install_dir.as_deref().and_then(|d| gog_play_task(d, app)) {
+                game.launch = launch;
+                game.wine = Some(wine_setup(dir, app).unwrap_or_default());
+            }
+            games.push(game);
         }
     }
 
@@ -93,7 +146,19 @@ pub fn read_config(dir: &Path) -> Vec<Game> {
                 continue;
             }
             let (Some(app), Some(title)) = (str_of(g, &["app_name"]), str_of(g, &["title"])) else { continue };
-            games.push(game("sideload", app, title, str_of(g, &["folder_name"])));
+            let mut game = game("sideload", app, title, str_of(g, &["folder_name"]));
+            if let Some(exe) = g.get("install").and_then(|i| str_of(i, &["executable"])).map(PathBuf::from) {
+                let windows = exe.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+                let work = exe.parent().map(Path::to_path_buf);
+                if game.install_dir.is_none() {
+                    game.install_dir.clone_from(&work);
+                }
+                game.launch = Launch::Exe { path: exe, args: String::new(), dir: work };
+                if windows {
+                    game.wine = Some(wine_setup(dir, app).unwrap_or_default());
+                }
+            }
+            games.push(game);
         }
     }
     games
@@ -145,5 +210,63 @@ mod tests {
         assert_eq!(games[1].install_dir, Some(PathBuf::from("/games/Witcher")));
         assert_eq!(games[0].launch, Launch::Uri("heroic://launch?appName=Fortnite&runner=legendary".into()));
         assert!(read_config(Path::new("/nonexistent")).is_empty());
+    }
+
+    #[test]
+    fn gog_and_hand_added_games_run_without_heroic() {
+        let dir = tempfile::tempdir().unwrap();
+        let games_dir = dir.path().join("games/Witcher");
+        let put = |p: &Path, text: &str| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        let cfg = dir.path().join("heroic");
+        put(
+            &cfg.join("gog_store/installed.json"),
+            &format!(
+                r#"{{"installed": [{{"appName": "1207658924", "platform": "windows", "install_path": {}}},
+                    {{"appName": "42", "platform": "linux", "install_path": "/games/native"}}]}}"#,
+                serde_json::to_string(&games_dir).unwrap()
+            ),
+        );
+        put(
+            &games_dir.join("goggame-1207658924.info"),
+            r#"{"playTasks": [{"category": "document", "path": "manual.pdf"},
+                {"isPrimary": true, "category": "game", "path": "bin\\witcher.exe", "arguments": "-fast", "workingDir": "bin"}]}"#,
+        );
+        put(
+            &cfg.join("GamesConfig/1207658924.json"),
+            r#"{"1207658924": {"winePrefix": "/home/u/Games/Heroic/Prefixes/Witcher",
+                "wineVersion": {"bin": "/home/u/.config/heroic/tools/proton/GE-Proton10-4/proton", "name": "Proton - GE-Proton10-4", "type": "proton"},
+                "enviromentOptions": [{"key": "DXVK_ASYNC", "value": "1"}]}}"#,
+        );
+        put(
+            &cfg.join("sideload_apps/library.json"),
+            r#"{"games": [{"app_name": "abc", "title": "Mine", "install": {"executable": "/g/mine/Mine.EXE", "platform": "Windows"}}]}"#,
+        );
+        put(
+            &cfg.join("GamesConfig/abc.json"),
+            r#"{"abc": {"winePrefix": "/p/abc", "wineVersion": {"bin": "/home/u/.config/heroic/tools/wine/Wine-GE-8-26/bin/wine", "type": "wine"}}}"#,
+        );
+        let games = read_config(&cfg);
+        assert_eq!(games.len(), 3);
+        let w = &games[0];
+        assert_eq!(
+            w.launch,
+            Launch::Exe {
+                path: games_dir.join("bin").join("witcher.exe"),
+                args: "-fast".into(),
+                dir: Some(games_dir.join("bin"))
+            }
+        );
+        let wine = w.wine.as_ref().unwrap();
+        assert_eq!(wine.prefix.as_deref(), Some(Path::new("/home/u/Games/Heroic/Prefixes/Witcher")));
+        assert_eq!(wine.runner.as_deref(), Some("proton:GE-Proton10-4"));
+        assert_eq!(wine.env, [("DXVK_ASYNC".to_string(), "1".to_string())]);
+        // A native GOG game still starts through Heroic.
+        assert!(matches!(games[1].launch, Launch::Uri(_)) && games[1].wine.is_none());
+        let m = &games[2];
+        assert_eq!(m.install_dir.as_deref(), Some(Path::new("/g/mine")));
+        assert_eq!(m.wine.as_ref().unwrap().runner.as_deref(), Some("wine:Wine-GE-8-26"));
     }
 }

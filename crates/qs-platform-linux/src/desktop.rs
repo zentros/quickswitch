@@ -86,7 +86,8 @@ pub fn exe_path(pid: u32) -> Option<PathBuf> {
 /// mapped back through the prefix's drive links.
 fn wine_exe(pid: u32) -> Option<PathBuf> {
     let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    let argv0 = String::from_utf8_lossy(cmdline.split(|b| *b == 0).next()?).into_owned();
+    let args: Vec<String> =
+        cmdline.split(|b| *b == 0).take(3).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
     let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
     let var = |k: &str| {
         environ.split(|b| *b == 0).find_map(|e| {
@@ -95,7 +96,18 @@ fn wine_exe(pid: u32) -> Option<PathBuf> {
         })
     };
     let prefix = var("WINEPREFIX").or_else(|| var("HOME").map(|h| h.join(".wine")))?;
-    wine_to_unix(&argv0, &prefix)
+    // Wine builds differ: the program is argv[0] (as a Windows path) after the preloader, or
+    // an argument after the loader (as given: a Unix path, or a Windows one).
+    args.iter().find_map(|a| {
+        let exe = a.rsplit(['/', '\\']).next().is_some_and(|n| n.to_ascii_lowercase().ends_with(".exe"));
+        if !exe {
+            return None;
+        }
+        if a.starts_with('/') {
+            return Some(PathBuf::from(a));
+        }
+        wine_to_unix(a, &prefix)
+    })
 }
 
 /// `C:\Games\x.exe` → the file under the prefix's `dosdevices/c:` link.

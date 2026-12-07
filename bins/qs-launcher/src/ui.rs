@@ -393,6 +393,8 @@ enum Overlay {
     Game,
     /// Linux: the game's runner and switches.
     Compat,
+    /// Linux: Settings → Compatibility tools (downloads, the default runner).
+    Tools,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -429,6 +431,11 @@ enum Item {
     GCompat,
     CRunner,
     CToggle(Switch),
+    /// Linux: Settings → Compatibility tools, and what is in it.
+    Tools,
+    DefaultRunner,
+    GetRunner(usize),
+    RemoveRunner(String),
 }
 
 /// A compatibility switch.
@@ -595,10 +602,23 @@ impl App {
                 Item::Refresh,
                 Item::EditLibrary,
                 Item::TrayApp,
-            ],
+                Item::Tools,
+            ]
+            .into_iter()
+            // Proton and Wine are for Linux; Windows runs its games itself.
+            .filter(|i| cfg!(target_os = "linux") || *i != Item::Tools)
+            .collect(),
             Overlay::Power => vec![Item::Desktop, Item::Sleep, Item::PowerOff, Item::Restart, Item::ShutDown],
             Overlay::Game => self.game_items(),
             Overlay::Compat => self.compat_items(),
+            Overlay::Tools => {
+                let mut v = vec![Item::DefaultRunner];
+                v.extend((0..crate::runner::DOWNLOADS.len()).map(Item::GetRunner));
+                v.extend(
+                    self.runners.iter().filter(|r| r.from == "Downloaded").map(|r| Item::RemoveRunner(r.id.clone())),
+                );
+                v
+            }
             Overlay::None | Overlay::Keyboard => vec![],
         }
     }
@@ -618,6 +638,22 @@ impl App {
     /// Left/right on a menu row that has a value.
     fn adjust(&mut self, item: &Item, dir: i32) {
         match item {
+            Item::DefaultRunner => {
+                // None (the newest GE-Proton), then every runner found, wrapping around.
+                let n = self.runners.len() as i32 + 1;
+                let cur = self.default_runner.as_deref();
+                let i = cur.and_then(|c| self.runners.iter().position(|r| r.id == c)).map_or(0, |i| i as i32 + 1);
+                let j = (i + dir).rem_euclid(n);
+                let pick = (j > 0).then(|| self.runners[j as usize - 1].id.clone());
+                self.default_runner = pick.clone();
+                let mut core = self.shell.core.lock().unwrap();
+                core.settings.default_runner = pick;
+                let saved = core.settings.save().map_err(|e| e.to_string());
+                drop(core);
+                if let Err(e) = saved {
+                    self.shell.say(e);
+                }
+            }
             Item::CRunner => {
                 // None (the default), then every runner found, wrapping around.
                 let id = self.opts_game.clone();
@@ -730,6 +766,40 @@ impl App {
             Item::GVerify => (I_VERIFY, "Verify files".into(), Some("Steam checks and repairs the install".into())),
             Item::GHide if self.is_hidden(&self.opts_game) => (I_SHOW, "Show in library".into(), None),
             Item::GHide => (I_HIDE, "Hide from library".into(), Some("The Hidden filter still lists it".into())),
+            Item::Tools => (I_WRENCH, "Compatibility tools".into(), Some("Proton and Wine for Windows games".into())),
+            Item::DefaultRunner => {
+                let name = match self.default_runner.as_deref().and_then(|id| self.runners.iter().find(|r| r.id == id))
+                {
+                    Some(r) => r.name.clone(),
+                    None => match qs_library::runners::recommended(&self.runners) {
+                        Some(r) => format!("Newest ({})", r.name),
+                        None => "Newest GE-Proton".into(),
+                    },
+                };
+                (
+                    I_WRENCH,
+                    format!("Default runner: {name}"),
+                    Some("For games with none chosen. Left and right change it".into()),
+                )
+            }
+            Item::GetRunner(i) => {
+                let (label, _, _, about) = crate::runner::DOWNLOADS[*i];
+                let id = format!("runner:{label}");
+                let sub = match self.downloads.iter().find(|d| d.id == id) {
+                    Some(d) if d.total > 0 => format!("Downloading, {}%", d.done * 100 / d.total),
+                    Some(_) => "Downloading".into(),
+                    None => about.into(),
+                };
+                (I_DOWNLOAD, format!("Download {label}"), Some(sub))
+            }
+            Item::RemoveRunner(id) => {
+                let name = self.runners.iter().find(|r| r.id == *id).map_or(id.as_str(), |r| r.name.as_str());
+                if armed {
+                    (I_DELETE, "Press again to remove".into(), Some(name.to_string()))
+                } else {
+                    (I_DELETE, format!("Remove {name}"), Some("Downloaded by QS Launcher".into()))
+                }
+            }
             Item::GCompat => {
                 let c = self.prefs.get(&self.opts_game).compat;
                 let sub = match self.chosen_runner(&c) {
@@ -745,7 +815,9 @@ impl App {
                     Some(r) => {
                         let mut sub = vec![r.from.to_string()];
                         if c.runner.is_none() {
-                            sub.insert(0, "Default".into());
+                            let store =
+                                self.opts_game().filter(|g| g.wine.as_ref().is_some_and(|w| w.runner.is_some()));
+                            sub.insert(0, store.map_or("Default".into(), |g| format!("As in {}", g.source.label())));
                         }
                         if qs_library::runners::recommended(&self.runners).is_some_and(|x| x.id == r.id) {
                             sub.push("Recommended".into());
@@ -792,12 +864,30 @@ impl App {
     fn activate(&mut self, item: Item) {
         match item {
             Item::GCompat => {
-                let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
-                self.runners = qs_library::runners::find(&qs_library::runners::Roots::for_home(&home));
-                self.default_runner = self.shell.core.lock().unwrap().settings.default_runner.clone();
+                self.find_runners();
                 self.open_overlay(Overlay::Compat);
             }
             Item::CRunner => self.adjust(&Item::CRunner, 1),
+            Item::Tools => {
+                self.find_runners();
+                self.open_overlay(Overlay::Tools);
+            }
+            Item::DefaultRunner => self.adjust(&Item::DefaultRunner, 1),
+            Item::GetRunner(_i) => {
+                #[cfg(target_os = "linux")]
+                self.spawn(move |s| s.download_runner(_i));
+            }
+            Item::RemoveRunner(ref id) => {
+                let Some(r) = self.runners.iter().find(|r| r.id == *id).cloned() else { return };
+                if self.confirm(&item, &format!("remove {}", r.name)) {
+                    match std::fs::remove_dir_all(crate::runner::runner_dir(&r)) {
+                        Ok(()) => self.shell.say(format!("Removed {}", r.name)),
+                        Err(e) => self.shell.say(format!("Couldn't remove {}: {e}", r.name)),
+                    }
+                    self.find_runners();
+                    self.sel = self.sel.min(self.overlay_items().len().saturating_sub(1));
+                }
+            }
             Item::CToggle(sw) => {
                 let id = self.opts_game.clone();
                 self.prefs.update(&id, |o| {
@@ -1259,6 +1349,8 @@ impl App {
                     self.overlay = Overlay::None;
                 } else if self.overlay == Overlay::Compat {
                     self.menu_button(b, &items, |me| me.back_to_options(Item::GCompat));
+                } else if self.overlay == Overlay::Tools {
+                    self.menu_button(b, &items, |me| me.back_to(Overlay::Settings, Item::Tools));
                 } else {
                     self.menu_button(b, &items, |me| me.overlay = Overlay::None);
                 }
@@ -1285,9 +1377,14 @@ impl App {
     /// `text` there.
     /// From a game's sub-page back to its options, on the item that opened it.
     fn back_to_options(&mut self, on: Item) {
-        self.overlay = Overlay::Game;
+        self.back_to(Overlay::Game, on);
+    }
+
+    /// Back from a sub-page to `overlay`, on the item that opened it.
+    fn back_to(&mut self, overlay: Overlay, on: Item) {
+        self.overlay = overlay;
         self.overlay_since = Instant::now();
-        self.sel = self.game_items().iter().position(|i| *i == on).unwrap_or(0);
+        self.sel = self.overlay_items().iter().position(|i| *i == on).unwrap_or(0);
     }
 
     fn close_keyboard(&mut self, text: Option<String>) {
@@ -1617,9 +1714,17 @@ impl App {
         v
     }
 
+    /// Linux: reads the runners on this PC and the default one.
+    fn find_runners(&mut self) {
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
+        self.runners = qs_library::runners::find(&qs_library::runners::Roots::for_home(&home));
+        self.default_runner = self.shell.core.lock().unwrap().settings.default_runner.clone();
+    }
+
     /// The runner a game would run with now.
     fn chosen_runner(&self, c: &qs_store::Compat) -> Option<&qs_library::runners::Runner> {
-        crate::runner::pick(&self.runners, c, self.default_runner.as_deref())
+        let store = self.opts_game().and_then(|g| g.wine.as_ref()).and_then(|w| w.runner.as_deref());
+        crate::runner::pick(&self.runners, c, store, self.default_runner.as_deref())
     }
 
     fn compat_items(&self) -> Vec<Item> {
@@ -2763,6 +2868,9 @@ impl App {
             _ => game.map(|g| self.game_details(g)),
         };
         let (title, width, anchor) = match (self.overlay, game) {
+            (Overlay::Tools, _) => {
+                ("Compatibility tools".to_string(), 640.0 * s, pos2(r.center().x - 320.0 * s, r.top() + 110.0 * s))
+            }
             (Overlay::Compat, Some(_)) => {
                 ("Compatibility".to_string(), 640.0 * s, pos2(r.center().x - 320.0 * s, r.top() + 130.0 * s))
             }
@@ -3067,6 +3175,17 @@ impl eframe::App for App {
             PREVIEW_LIBRARY.call_once(|| {
                 self.open_options(Focus::Pick(0));
                 self.activate(Item::GCompat);
+            });
+        }
+        // QS_PREVIEW_SCREEN=tools: Settings → Compatibility tools (Linux).
+        if preview().is_some()
+            && self.mode == Mode::Home
+            && !self.games.is_empty()
+            && std::env::var("QS_PREVIEW_SCREEN").is_ok_and(|v| v == "tools")
+        {
+            PREVIEW_LIBRARY.call_once(|| {
+                self.open_overlay(Overlay::Settings);
+                self.activate(Item::Tools);
             });
         }
         // QS_PREVIEW_SCREEN=options: a favourite game's options (the favourite isn't saved).
@@ -3730,6 +3849,7 @@ mod tests {
             last_played: 0,
             installed: true,
             genres: Vec::new(),
+            wine: None,
         }
     }
 

@@ -75,6 +75,8 @@ pub struct Shell {
     /// For the download Steam is working on: what Steam had written to disk, and how far the
     /// download was, when it was first seen (Steam saves no progress until it finishes).
     download_base: Mutex<Option<(String, u64, u64)>>,
+    /// Linux: Proton / Wine builds downloading (shown with the Steam downloads).
+    runner_downloads: Mutex<Vec<Download>>,
     /// Pointer mode was turned on by the launcher (for a store's window), not by the user.
     pointer_auto: AtomicBool,
     pub devices: Mutex<Devices>,
@@ -103,6 +105,7 @@ impl Shell {
             refresh_wanted: AtomicBool::new(false),
             downloads: Mutex::new(Vec::new()),
             download_base: Mutex::new(None),
+            runner_downloads: Mutex::new(Vec::new()),
             pointer_auto: AtomicBool::new(false),
             devices: Mutex::new(Devices::default()),
             repaint: Box::new(repaint),
@@ -236,6 +239,7 @@ impl Shell {
     fn poll_downloads(&self) {
         let mut now = qs_library::steam::downloads();
         self.estimate_progress(&mut now);
+        now.extend(self.runner_downloads.lock().unwrap().iter().cloned());
         let finished: Vec<Download> = {
             let mut prev = self.downloads.lock().unwrap();
             let gone = prev.iter().filter(|d| !now.iter().any(|n| n.id == d.id)).cloned().collect();
@@ -866,6 +870,53 @@ impl Shell {
         }
         self.step_aside();
         self.say(tip);
+    }
+
+    /// Linux: downloads the newest build of a runner (`runner::DOWNLOADS[which]`) into the
+    /// launcher's own runners folder, showing it with the downloads on Home.
+    #[cfg(target_os = "linux")]
+    pub fn download_runner(&self, which: usize) {
+        let (label, repo, ext, _) = crate::runner::DOWNLOADS[which];
+        let id = format!("runner:{label}");
+        if self.runner_downloads.lock().unwrap().iter().any(|d| d.id == id) {
+            return self.say(format!("{label} is already downloading"));
+        }
+        self.say(format!("Looking for the newest {label}"));
+        let rel = match crate::runner::latest(repo, ext) {
+            Ok(r) => r,
+            Err(e) => return self.say(format!("Couldn't get {label}: {e}")),
+        };
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        let dest = qs_library::runners::own_dir(&home);
+        let have = qs_library::runners::find(&qs_library::runners::Roots::for_home(&home));
+        if have.iter().any(|r| rel.file.contains(&r.name)) {
+            return self.say(format!("{} is already here", rel.tag));
+        }
+        let entry = Download {
+            id: id.clone(),
+            title: format!("{label} {}", rel.tag),
+            done: 0,
+            total: rel.size,
+            paused: false,
+            update: false,
+            active: true,
+        };
+        self.runner_downloads.lock().unwrap().push(entry);
+        self.say(format!("Downloading {}", rel.tag));
+        let result = crate::runner::install(&rel, &dest, |n| {
+            if let Some(d) = self.runner_downloads.lock().unwrap().iter_mut().find(|d| d.id == id) {
+                d.done = n;
+            }
+        });
+        self.runner_downloads.lock().unwrap().retain(|d| d.id != id);
+        match result {
+            Ok(()) => {
+                let msg = format!("{} is ready", rel.tag);
+                self.say(msg.clone());
+                qs_engine::notify::send(msg, "Pick it in a game's Compatibility");
+            }
+            Err(e) => self.say(format!("Couldn't download {}: {e}", rel.tag)),
+        }
     }
 
     /// Hides the launcher without leaving console mode (for example to show Notepad).
