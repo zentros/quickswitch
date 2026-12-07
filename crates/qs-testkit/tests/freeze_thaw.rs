@@ -29,11 +29,19 @@ fn wait_for_ticks(p: &Path) {
     }
 }
 
-/// True if the counter advances within `window`.
+/// True if the counter advances within `window`. The game rewrites the file 100 times a second,
+/// so a read can catch it empty (0): keep looking until the window ends rather than trusting one
+/// read. (A frozen game never writes, so its count always reads whole.)
 fn is_running(p: &Path, window: Duration) -> bool {
     let a = read_tick(p);
-    sleep(window);
-    read_tick(p) > a
+    let deadline = Instant::now() + window;
+    while Instant::now() < deadline {
+        sleep(Duration::from_millis(20));
+        if read_tick(p) > a {
+            return true;
+        }
+    }
+    false
 }
 
 struct Game {

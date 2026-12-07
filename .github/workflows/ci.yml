@@ -80,7 +80,7 @@ jobs:
       # ids. The launcher and its games run here, in the user session, where freezing works, and a
       # virtual controller drives them (crates/qs-platform-linux/tests/gamescope.rs).
       - name: gamescope session (Linux)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && !cancelled()
         run: |
           sh -n scripts/linux/qs-launcher-session
           sudo apt-get install -y -q x11-apps
