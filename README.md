@@ -130,8 +130,11 @@ can turn that off in Settings.
 ### Linux
 
 Each package installs QS Launcher, its gamescope session, and a rule that lets a controller wake
-the PC. QS Launcher needs `gamescope` and PipeWire (`wireplumber`); add `umu-launcher` for Windows
-games.
+the PC. Requirements:
+
+- `gamescope` and PipeWire (`wireplumber`); add `umu-launcher` for Windows games.
+- **Swap at least the size of your RAM** (a swap file is fine). Paused games are moved there, and
+  **Power off and keep my games** hibernates into it. `qs doctor` warns when swap is smaller.
 
 | Distro | Install |
 |---|---|
@@ -282,7 +285,7 @@ Quick settings work as on Windows, through what the distro already runs:
 | Sleep, Freeze on sleep | logind; games are paused before the PC sleeps and resumed on wake |
 | Controller wake | a udev rule, part of the install |
 
-Paused games are moved out of RAM to swap, so keep swap at least the size of RAM. For Steam games
+Paused games are moved out of RAM to swap (see [Requirements](#linux)). For Steam games
 (which Steam starts) and for loading a game's memory back before it resumes, QS Launcher needs the
 `cap_sys_nice` capability, which every install gives it. **Power off** in the power menu
 hibernates with every game paused, if hibernation is set up.
