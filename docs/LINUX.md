@@ -171,6 +171,27 @@ else (the power menu on Home's header, Settings from the Library header); the hi
 Favourites, hidden games and launch arguments are saved per game id in the launcher's settings,
 so they survive library rescans and are the same on both systems' settings format.
 
+## 5b. Page tabs: Home and Library (Windows and Linux)
+
+Part of phase 6, on **both** systems. Today Library opens with View and closes with B (or Guide
+goes back to Home). Instead, the top of the screen shows which page you are on, and the bumpers
+move between them, like an Xbox:
+
+- **Tabs in the header**, left of the clock: **Home** and **Library**, the current one bright with
+  a bar under it, the other dimmed; the LB and RB glyphs sit at either end, like the Library's
+  filter row today. Same font, colours and spacing as the rest of the header.
+- **LB** goes to the page on the left, **RB** to the page on the right; at either end they wrap
+  around (with two pages, either bumper switches). The page slides in from that side, using the
+  launcher's existing easing.
+- **Library filters move to LT / RT** (Installed, All, Not installed, genres, and the new
+  Favourites and Hidden), shown as "LT RT Filter" in the hint bar. View still changes the sort.
+- **View no longer opens the Library**, and the hint bar shows "LB RB Pages" instead of
+  "View Library". B on the Library still goes back to Home, as a shortcut; Guide over a game still
+  opens the panel, and its Home item goes to the Home page.
+- Each page keeps its own focus: going back to a page returns to the tile you left.
+- Mouse: clicking a tab switches to it; keyboard: Page Up / Page Down as LB / RB, and Home / End
+  as LT / RT.
+
 ## 6. Phases
 
 Each phase ends with CI green on both systems and something you can try on the box.
@@ -182,7 +203,7 @@ Each phase ends with CI green on both systems and something you can try on the b
 | 3 ✅ | Controller: gilrs gamepads (Guide = the Xbox/PS/Home button), controller mouse through `uinput`; on-screen keyboard: Onboard on a desktop, the launcher's own inside gamescope (moved to phase 4, it depends on gamescope's focus rules) | Full navigation with a controller, no mouse; CI drives a virtual Xbox pad and checks every button reaches the launcher |
 | 4 ✅ | gamescope session: session files, `STEAM_GAME` focus, Guide panel, launch and switch games, the launcher's own on-screen keyboard | Boot into the launcher; start, switch between and return from games (CI runs the launcher in a headless gamescope and drives it with a virtual controller) |
 | 5 ✅ | Quick Resume on Linux: freeze/evict/thaw inside gamescope, games in their own scopes, restore after a launcher crash, power off through hibernate | Two games frozen, resume either in seconds (CI: switch between two games, evict a 175 MB game to swap, resume after killing the launcher) |
-| 6 | Native Proton/Wine: runner discovery, umu, prefixes, per-game picker, add-a-Windows-game, runner downloads; the game options pop-up (§5a) on Windows and Linux | A non-Steam Windows game installs and runs from the launcher alone; on both systems Menu on a game opens its options (favourite, hide, uninstall, verify, launch arguments; compatibility on Linux) |
+| 6 | Native Proton/Wine: runner discovery, umu, prefixes, per-game picker, add-a-Windows-game, runner downloads; the game options pop-up (§5a) and the page tabs (§5b) on Windows and Linux | A non-Steam Windows game installs and runs from the launcher alone; on both systems Menu on a game opens its options (favourite, hide, uninstall, verify, launch arguments; compatibility on Linux), and LB / RB move between Home and Library, with the page shown in the header |
 | 7 | Quick settings: PipeWire audio, brightness, battery, suspend and controller wake | Every Guide/Settings item that works on Windows works on Linux |
 | 8 | Packaging: Flatpak-free tarball and an Arch/Fedora package; setup script for autologin + session | Fresh distro to launcher on boot following the README |
 
