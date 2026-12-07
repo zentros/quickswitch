@@ -13,15 +13,12 @@ fn entry() -> Option<PathBuf> {
 
 /// The command to run at sign-in for these settings, or `None` when nothing should start.
 pub fn command(settings: &qs_store::Settings) -> Option<String> {
-    if !settings.start_with_windows {
+    // Only the launcher: Linux has no tray app (the `qs` command line does its job).
+    if !settings.start_with_windows || !settings.boot_into_launcher {
         return None;
     }
     let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    Some(if settings.boot_into_launcher {
-        format!("\"{}\"", dir.join("QSLauncher").display())
-    } else {
-        format!("\"{}\" --background", dir.join("quickswitch").display())
-    })
+    Some(format!("\"{}\"", dir.join("QSLauncher").display()))
 }
 
 /// Makes the autostart entry match the settings.

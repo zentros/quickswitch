@@ -109,6 +109,19 @@ impl X {
         let _ = self.c.change_property32(PropMode::REPLACE, w, prop, AtomEnum::CARDINAL, values);
     }
 
+    /// gamescope's picture gain (1.0 = as is) for SDR and HDR content: it scales the whole
+    /// screen, whatever the display. A float, sent as its bits in a CARDINAL on the root window.
+    pub fn set_gain(&self, gain: f32) -> bool {
+        if !self.gamescope {
+            return false;
+        }
+        for name in ["GAMESCOPE_SDR_INPUT_GAIN", "GAMESCOPE_HDR_INPUT_GAIN"] {
+            let atom = intern(&self.c, false, name);
+            self.set_card32(self.root, atom, &[gain.to_bits()]);
+        }
+        self.c.flush().is_ok()
+    }
+
     /// Windows that can be shown, the one in front first.
     pub fn windows(&self) -> Vec<Win> {
         let mut v: Vec<Win> = if self.gamescope {

@@ -2,7 +2,8 @@
 
 use crate::desktop::WindowId;
 use qs_platform::{Error, Result};
-use std::process::Command;
+use std::io::{BufRead, BufReader};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// RAM and commit (RAM + swap) usage of the whole system.
@@ -88,9 +89,74 @@ pub enum PowerEvent {
     Resume,
 }
 
-/// Phase 7: logind's `PrepareForSleep` signal.
-pub fn on_power_events(_handler: impl Fn(PowerEvent) + Send + Sync + 'static) -> Result<()> {
-    Err(Error::Unsupported("sleep events on Linux come in a later update".into()))
+/// Sleep and wake, from logind's `PrepareForSleep` signal (`gdbus monitor` subscribes like any
+/// program; `busctl monitor` would need root). While nothing is going on the launcher holds a
+/// logind *delay* lock, so the PC waits (up to logind's `InhibitDelayMaxSec`, 5 s) for the
+/// handler to freeze games before it sleeps; the lock is let go once the handler is done, and
+/// taken again after wake.
+pub fn on_power_events(handler: impl Fn(PowerEvent) + Send + Sync + 'static) -> Result<()> {
+    let mut monitor = Command::new("gdbus")
+        .args(["monitor", "--system", "--dest", "org.freedesktop.login1", "--object-path", "/org/freedesktop/login1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| Error::os("gdbus (from GLib) to watch for sleep", e))?;
+    let out = monitor.stdout.take().ok_or_else(|| Error::Other("gdbus gave no output".into()))?;
+    std::thread::Builder::new()
+        .name("sleep".into())
+        .spawn(move || {
+            let mut lock = DelayLock::take();
+            watch_sleep(BufReader::new(out), |event| {
+                handler(event);
+                match event {
+                    PowerEvent::Suspend => lock = None,
+                    PowerEvent::Resume => lock = DelayLock::take(),
+                }
+            });
+            drop(lock);
+            let _ = monitor.kill();
+            let _ = monitor.wait();
+        })
+        .map_err(|e| Error::os("thread", e))?;
+    Ok(())
+}
+
+/// Reads `gdbus monitor` lines, calling `on` for each sleep and wake:
+/// `/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (true,)`.
+fn watch_sleep(lines: impl BufRead, mut on: impl FnMut(PowerEvent)) {
+    for line in lines.lines().map_while(std::result::Result::ok) {
+        let Some((_, args)) = line.split_once("org.freedesktop.login1.Manager.PrepareForSleep") else { continue };
+        if args.contains("true") {
+            on(PowerEvent::Suspend);
+        } else if args.contains("false") {
+            on(PowerEvent::Resume);
+        }
+    }
+}
+
+/// A logind delay lock on sleep, held by a `systemd-inhibit` child for as long as its input is
+/// open: dropping this closes it, and the child exits.
+struct DelayLock(std::process::Child);
+
+impl DelayLock {
+    fn take() -> Option<Self> {
+        Command::new("systemd-inhibit")
+            .args(["--what=sleep", "--mode=delay", "--who=QS Launcher", "--why=Pausing games before sleep", "cat"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()
+            .map(Self)
+    }
+}
+
+impl Drop for DelayLock {
+    fn drop(&mut self) {
+        drop(self.0.stdin.take());
+        let _ = self.0.wait();
+    }
 }
 
 /// Hibernate works here: systemd-logind says so (it checks for swap big enough to hold memory),
@@ -172,4 +238,21 @@ pub fn sleep(_window: isize) -> Result<()> {
 /// Hibernates.
 pub fn hibernate() -> Result<()> {
     power_down("hibernate")
+}
+
+#[cfg(test)]
+mod sleep_tests {
+    use super::*;
+
+    #[test]
+    fn reads_sleep_and_wake_from_gdbus() {
+        let text = "The name org.freedesktop.login1 is owned by :1.4
+/org/freedesktop/login1: org.freedesktop.login1.Manager.SessionNew ('3', objectpath '/org/freedesktop/login1/session/_33')
+/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (true,)
+/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (false,)
+";
+        let mut seen = Vec::new();
+        watch_sleep(text.as_bytes(), |e| seen.push(e));
+        assert_eq!(seen, [PowerEvent::Suspend, PowerEvent::Resume]);
+    }
 }

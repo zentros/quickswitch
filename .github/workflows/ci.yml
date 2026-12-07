@@ -87,6 +87,26 @@ jobs:
           sh scripts/preview.sh target/debug/QSLauncher preview-linux-compat.png compat
           sh scripts/preview.sh target/debug/QSLauncher preview-linux-tools.png tools
           sh scripts/preview.sh target/debug/QSLauncher preview-linux-files.png files
+      # Quick settings (docs/LINUX.md §5c): PipeWire with null sinks, logind's sleep lock, and the
+      # controller wake script on a fake sysfs (crates/qs-platform-linux/tests/quick_settings.rs).
+      - name: Quick settings (Linux)
+        if: runner.os == 'Linux' && !cancelled()
+        run: |
+          sudo apt-get install -y -q --no-install-recommends pipewire pipewire-bin wireplumber
+          systemctl --user daemon-reload
+          systemctl --user start pipewire.socket pipewire.service wireplumber.service
+          for _ in $(seq 1 30); do wpctl status > /dev/null 2>&1 && break; sleep 1; done
+          QS_PIPEWIRE_TEST=1 QS_SLEEP_TEST=1 cargo test -p qs-platform-linux --test quick_settings -- --nocapture
+          sh -n scripts/linux/qs-wake-device
+          udevadm verify scripts/linux/99-qs-launcher-wake.rules
+          sys=$(mktemp -d)
+          usb="$sys/devices/pci0000:00/0000:00:14.0/usb1/1-2"
+          mkdir -p "$usb/power" "$usb/1-2:1.0/input/input12"
+          touch "$usb/idVendor"
+          echo disabled > "$usb/power/wakeup"
+          sh scripts/linux/qs-wake-device "$usb/1-2:1.0/input/input12"
+          grep -qx enabled "$usb/power/wakeup"
+          echo "wake script: ok"
       # The gamescope session (docs/LINUX.md §3): gamescope runs headless in an Arch Linux
       # container (Ubuntu 24.04 doesn't package it), sharing its X socket and the host's process
       # ids. The launcher and its games run here, in the user session, where freezing works, and a

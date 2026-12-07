@@ -1,0 +1,8 @@
+# QS Launcher: a controller's button press wakes the PC from sleep, like a console.
+# Install: sudo install -m 644 99-qs-launcher-wake.rules /etc/udev/rules.d/
+#          sudo install -m 755 qs-wake-device /usr/local/bin/
+
+# Controllers (USB, or Bluetooth through the adapter they are connected to).
+ACTION=="add", SUBSYSTEM=="input", ENV{ID_INPUT_JOYSTICK}=="1", RUN+="/usr/local/bin/qs-wake-device %S%p"
+# Bluetooth adapters, so a controller that disconnected for sleep can reconnect to wake the PC.
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{bDeviceClass}=="e0", TEST=="power/wakeup", ATTR{power/wakeup}="enabled"

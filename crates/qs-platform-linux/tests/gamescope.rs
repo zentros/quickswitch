@@ -376,3 +376,25 @@ fn launcher_runs_the_gamescope_session() {
         let _ = std::fs::write(format!("/sys/fs/cgroup{path}/cgroup.kill"), "1");
     }
 }
+
+/// Brightness (docs/LINUX.md §5c): gamescope's picture gain on its root window, as a float.
+#[test]
+fn brightness_sets_gamescopes_gain() {
+    if std::env::var_os("QS_GAMESCOPE_LAUNCHER").is_none() {
+        return eprintln!("skipped: not in the gamescope session test");
+    }
+    let gs = Gs::connect();
+    let gain = |name: &str| {
+        let atom = gs.c.intern_atom(false, name.as_bytes()).unwrap().reply().unwrap().atom;
+        let r = gs.c.get_property(false, gs.root, atom, AtomEnum::CARDINAL, 0, 1).unwrap().reply().unwrap();
+        r.value32().and_then(|mut v| v.next()).map(f32::from_bits)
+    };
+    use qs_platform_linux::display::{MIN_BRIGHTNESS, set_brightness};
+    set_brightness(0, 0.7).unwrap();
+    assert_eq!(gain("GAMESCOPE_SDR_INPUT_GAIN"), Some(0.7));
+    assert_eq!(gain("GAMESCOPE_HDR_INPUT_GAIN"), Some(0.7));
+    set_brightness(0, 0.1).unwrap();
+    assert_eq!(gain("GAMESCOPE_SDR_INPUT_GAIN"), Some(MIN_BRIGHTNESS));
+    set_brightness(0, 1.0).unwrap();
+    assert_eq!(gain("GAMESCOPE_SDR_INPUT_GAIN"), Some(1.0));
+}

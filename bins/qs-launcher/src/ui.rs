@@ -625,8 +625,13 @@ impl App {
                 Item::Tools,
             ]
             .into_iter()
-            // Proton and Wine are for Linux; Windows runs its games itself.
-            .filter(|i| cfg!(target_os = "linux") || *i != Item::Tools)
+            // Proton and Wine are for Linux; Windows runs its games itself. Linux has no tray app,
+            // and gamescope only ever shows one window, so staying behind games is a given.
+            .filter(|i| match i {
+                Item::Tools => cfg!(target_os = "linux"),
+                Item::TrayApp | Item::BackdropToggle => cfg!(windows),
+                _ => true,
+            })
             .collect(),
             Overlay::Power => vec![Item::Desktop, Item::Sleep, Item::PowerOff, Item::Restart, Item::ShutDown],
             Overlay::Game => self.game_items(),
@@ -757,7 +762,10 @@ impl App {
             Item::Refresh => (I_REFRESH, "Refresh library".into(), None),
             Item::EditLibrary => (I_EDIT, "Add or hide games".into(), Some("Opens library.toml".into())),
             Item::TrayApp => (I_TRAY, "Switch to the QuickSwitch tray app".into(), None),
-            Item::Desktop => (I_DESKTOP, "Return to desktop".into(), Some("Shows the taskbar again".into())),
+            Item::Desktop => {
+                let sub = if os::shell::owns_session() { "Ends this session" } else { "Shows the taskbar again" };
+                (I_DESKTOP, "Return to desktop".into(), Some(sub.into()))
+            }
             Item::Sleep => (I_SLEEP, "Sleep".into(), None),
             Item::PowerOff => {
                 (I_SAVE, "Power off and keep my games".into(), Some("Hibernate with games paused".into()))
@@ -1092,7 +1100,8 @@ impl App {
                 s.say("Library refreshed");
             }),
             Item::EditLibrary => {
-                let _ = std::process::Command::new("notepad.exe").arg(library_file()).spawn();
+                let editor = if cfg!(windows) { "notepad.exe" } else { "xdg-open" };
+                let _ = std::process::Command::new(editor).arg(library_file()).spawn();
                 self.shell.say("Save the file, then Refresh library");
                 self.overlay = Overlay::None;
                 self.spawn(|s| s.step_aside());

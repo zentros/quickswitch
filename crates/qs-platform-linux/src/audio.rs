@@ -1,15 +1,56 @@
-//! Sound on Linux: PipeWire, in phase 7. Until then muting frozen games and the sound settings
-//! report that they aren't available.
+//! Sound on Linux: PipeWire. What is there comes from `pw-dump` (JSON); changes go through
+//! `wpctl` (WirePlumber). Both ship with PipeWire on every distro that uses it.
 
 use qs_platform::{Error, Result};
+use serde_json::Value;
+use std::process::Command;
 
-fn later() -> Error {
-    Error::Unsupported("sound settings on Linux come in a later update".into())
+const SINK: &str = "@DEFAULT_AUDIO_SINK@";
+
+fn run(cmd: &'static str, args: &[&str]) -> Result<String> {
+    let out = Command::new(cmd).args(args).output().map_err(|e| Error::os(cmd, e))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(Error::Other(format!("{cmd} {}: {}", args.join(" "), err.trim())));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn dump() -> Result<Vec<Value>> {
+    let text = run("pw-dump", &[])?;
+    serde_json::from_str(&text).map_err(|e| Error::Other(format!("pw-dump: {e}")))
+}
+
+fn props(o: &Value) -> &Value {
+    &o["info"]["props"]
+}
+
+fn class(o: &Value) -> &str {
+    props(o)["media.class"].as_str().unwrap_or_default()
+}
+
+/// A property that PipeWire writes as a number or as a string.
+fn number(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| v.as_str()?.parse().ok())
+}
+
+/// The audio streams playing from `pids`.
+fn streams_of(objects: &[Value], pids: &[u32]) -> Vec<u64> {
+    objects
+        .iter()
+        .filter(|o| class(o) == "Stream/Output/Audio")
+        .filter(|o| number(&props(o)["application.process.id"]).is_some_and(|p| pids.contains(&(p as u32))))
+        .filter_map(|o| o["id"].as_u64())
+        .collect()
 }
 
 /// Mutes or unmutes the sound of `pids`; returns how many streams changed.
-pub fn set_muted(_pids: &[u32], _muted: bool) -> Result<usize> {
-    Err(later())
+pub fn set_muted(pids: &[u32], muted: bool) -> Result<usize> {
+    let ids = streams_of(&dump()?, pids);
+    for id in &ids {
+        run("wpctl", &["set-mute", &id.to_string(), if muted { "1" } else { "0" }])?;
+    }
+    Ok(ids.len())
 }
 
 /// A sound output (speakers, headphones, a TV over HDMI).
@@ -20,23 +61,123 @@ pub struct Output {
     pub default: bool,
 }
 
-pub fn outputs() -> Result<Vec<Output>> {
-    Err(later())
+/// The `node.name` of the default sink, from the "default" metadata.
+fn default_sink(objects: &[Value]) -> Option<String> {
+    // A metadata object keeps its props at the top level (nodes keep theirs under "info").
+    let named = |o: &Value| [&o["props"], props(o)].iter().any(|p| p["metadata.name"].as_str() == Some("default"));
+    let meta = objects.iter().find(|o| o["type"].as_str() == Some("PipeWire:Interface:Metadata") && named(o))?;
+    let entry = meta["metadata"].as_array()?.iter().find(|e| e["key"].as_str() == Some("default.audio.sink"))?;
+    // The value is `{"name": "..."}`, or that as a JSON string in older versions.
+    let v = &entry["value"];
+    let v = match v.as_str() {
+        Some(s) => serde_json::from_str::<Value>(s).ok()?,
+        None => v.clone(),
+    };
+    v["name"].as_str().map(String::from)
 }
 
-pub fn set_default_output(_id: &str) -> Result<()> {
-    Err(later())
+fn parse_outputs(objects: &[Value]) -> Vec<Output> {
+    let default = default_sink(objects);
+    objects
+        .iter()
+        .filter(|o| class(o) == "Audio/Sink")
+        .filter_map(|o| {
+            let p = props(o);
+            let node = p["node.name"].as_str().unwrap_or_default();
+            let name = p["node.description"].as_str().or(p["node.nick"].as_str()).unwrap_or(node);
+            Some(Output {
+                id: o["id"].as_u64()?.to_string(),
+                name: name.to_string(),
+                default: default.as_deref() == Some(node),
+            })
+        })
+        .collect()
+}
+
+pub fn outputs() -> Result<Vec<Output>> {
+    Ok(parse_outputs(&dump()?))
+}
+
+pub fn set_default_output(id: &str) -> Result<()> {
+    run("wpctl", &["set-default", id]).map(drop)
+}
+
+/// `wpctl get-volume`: "Volume: 0.40", with " [MUTED]" when muted.
+fn parse_volume(text: &str) -> Option<(f32, bool)> {
+    let rest = text.trim().strip_prefix("Volume:")?;
+    let level: f32 = rest.split_whitespace().next()?.parse().ok()?;
+    Some((level.clamp(0.0, 1.0), rest.contains("[MUTED]")))
 }
 
 /// Master volume (0.0 to 1.0) and whether it is muted.
 pub fn volume() -> Result<(f32, bool)> {
-    Err(later())
+    let text = run("wpctl", &["get-volume", SINK])?;
+    parse_volume(&text).ok_or_else(|| Error::Other(format!("wpctl get-volume: {}", text.trim())))
 }
 
-pub fn set_volume(_level: f32) -> Result<()> {
-    Err(later())
+pub fn set_volume(level: f32) -> Result<()> {
+    run("wpctl", &["set-volume", SINK, &format!("{:.2}", level.clamp(0.0, 1.0))]).map(drop)
 }
 
-pub fn set_output_muted(_muted: bool) -> Result<()> {
-    Err(later())
+pub fn set_output_muted(muted: bool) -> Result<()> {
+    run("wpctl", &["set-mute", SINK, if muted { "1" } else { "0" }]).map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Vec<Value> {
+        serde_json::from_str(
+            r#"[
+            {"id": 0, "type": "PipeWire:Interface:Core", "info": {"props": {}}},
+            {"id": 31, "type": "PipeWire:Interface:Metadata", "props": {"metadata.name": "settings"},
+             "metadata": []},
+            {"id": 32, "type": "PipeWire:Interface:Metadata", "props": {"metadata.name": "default"},
+             "metadata": [
+                {"subject": 0, "key": "default.audio.sink", "type": "Spa:String:JSON",
+                 "value": {"name": "alsa_output.hdmi"}}
+             ]},
+            {"id": 50, "type": "PipeWire:Interface:Node", "info": {"props": {
+                "media.class": "Audio/Sink", "node.name": "alsa_output.analog",
+                "node.description": "Speakers"}}},
+            {"id": 51, "type": "PipeWire:Interface:Node", "info": {"props": {
+                "media.class": "Audio/Sink", "node.name": "alsa_output.hdmi", "node.nick": "LG TV"}}},
+            {"id": 70, "type": "PipeWire:Interface:Node", "info": {"props": {
+                "media.class": "Stream/Output/Audio", "application.process.id": "4242"}}},
+            {"id": 71, "type": "PipeWire:Interface:Node", "info": {"props": {
+                "media.class": "Stream/Output/Audio", "application.process.id": 4300}}},
+            {"id": 72, "type": "PipeWire:Interface:Node", "info": {"props": {
+                "media.class": "Stream/Input/Audio", "application.process.id": 4242}}}
+        ]"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn lists_sinks_and_the_default() {
+        let outs = parse_outputs(&sample());
+        assert_eq!(
+            outs,
+            [
+                Output { id: "50".into(), name: "Speakers".into(), default: false },
+                Output { id: "51".into(), name: "LG TV".into(), default: true },
+            ]
+        );
+    }
+
+    #[test]
+    fn finds_a_programs_playing_streams() {
+        let objects = sample();
+        assert_eq!(streams_of(&objects, &[4242]), [70]);
+        assert_eq!(streams_of(&objects, &[4242, 4300]), [70, 71]);
+        assert!(streams_of(&objects, &[1]).is_empty());
+    }
+
+    #[test]
+    fn reads_wpctl_volume() {
+        assert_eq!(parse_volume("Volume: 0.40\n"), Some((0.4, false)));
+        assert_eq!(parse_volume("Volume: 1.20 [MUTED]\n"), Some((1.0, true)));
+        assert_eq!(parse_volume("nope"), None);
+    }
 }

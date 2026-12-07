@@ -1,0 +1,14 @@
+#!/bin/sh
+# Lets the USB device a controller is on wake the PC from sleep: the controller itself (wired or
+# with its own receiver), or the Bluetooth adapter it is connected through. Called by
+# 99-qs-launcher-wake.rules with the controller's sysfs path (for example
+# /sys/devices/pci0000:00/0000:00:14.0/usb1/1-2/1-2:1.0/input/input12).
+d=$1
+while :; do
+    case $d in /sys | /sys/devices | / | "" | .) exit 0 ;; esac
+    if [ -f "$d/idVendor" ] && [ -f "$d/power/wakeup" ]; then
+        echo enabled > "$d/power/wakeup"
+        exit 0
+    fi
+    d=$(dirname "$d")
+done

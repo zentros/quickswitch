@@ -213,6 +213,26 @@ move between them, like an Xbox:
 - Mouse: clicking a tab switches to it; keyboard: Page Up / Page Down as LB / RB, and Home / End
   as LT / RT.
 
+## 5c. Quick settings on Linux (phase 7)
+
+The same Settings and Guide-panel items as on Windows, backed by what every gaming distro
+already runs. Nothing extra to install.
+
+| Item | Windows | Linux |
+|------|---------|-------|
+| Sound output | Core Audio default endpoint | PipeWire: sinks read from `pw-dump` (JSON), the default set with `wpctl set-default` |
+| Volume, mute | Endpoint volume | `wpctl get-volume` / `set-volume` / `set-mute` on `@DEFAULT_AUDIO_SINK@` |
+| Muting a frozen game | Its audio sessions | Its PipeWire streams (`application.process.id` in the game's scope), `wpctl set-mute` |
+| Brightness | Gamma ramp on the launcher's monitor (works on TVs) | gamescope's `GAMESCOPE_SDR_INPUT_GAIN` root-window property (a float): gamescope scales every SDR picture, so it works on TVs too. Outside gamescope: not available, as on an HDR display on Windows |
+| Controller battery | Bluetooth battery property | `/sys/class/power_supply/*` with `scope = Device` (Xbox, PlayStation, Switch drivers report there): `capacity`, or `capacity_level` mapped to a percentage |
+| Sleep | `SetSuspendState`, then sleep/wake events | `systemctl suspend` (done); sleep/wake from logind's `PrepareForSleep` signal (`busctl monitor`). The launcher holds a logind *delay* lock (`systemd-inhibit --mode=delay`) so "Freeze on sleep" freezes the games before the PC sleeps, then releases it; after wake it resumes them and takes the lock again |
+| Controller wake | The controller's own driver | `scripts/linux/99-qs-launcher-wake.rules`: a udev rule that sets `power/wakeup = enabled` on USB controllers and Bluetooth adapters, so a button press wakes the PC (Bluetooth wake also needs the adapter to stay powered in suspend, which most do) |
+
+**Tests.** Parsers (pw-dump, wpctl, power_supply, busctl) are unit-tested on every system. CI runs
+PipeWire with a null sink and checks outputs, volume, mute and muting one program's stream; sends a
+fake `PrepareForSleep` on the system bus and checks the launcher freezes and resumes; and runs the
+wake script on a fake sysfs.
+
 ## 6. Phases
 
 Each phase ends with CI green on both systems and something you can try on the box.
