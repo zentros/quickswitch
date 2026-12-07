@@ -86,7 +86,9 @@ The launcher takes Steam's place in a gamescope "embedded" session:
   (`GAMESCOPE_FOCUSED_WINDOW`), and takes orders the way Steam gives them:
   `GAMESCOPECTRL_BASELAYER_WINDOW` (the window to show) and `GAMESCOPECTRL_BASELAYER_APPID` (app ids
   to fall back on). The launcher tags every window's `STEAM_GAME`: its own with its app id
-  (`0x51530000`), every other window with its process id. Showing a game sets that game's window
+  (`0x51530000`), a Steam game's with its Steam app id (as gamescope does, from the
+  `reaper SteamLaunch AppId=<id>` it runs under: a different tag would clash with gamescope's),
+  every other window with its process id. Showing a game sets that game's window
   with the launcher as the fallback, so a game that closes uncovers Home, never a black screen.
   The Guide panel needs no overlay: the game is frozen first, then the launcher is shown with the
   game's last frame (read from its X window) behind the panel, exactly as on Windows.

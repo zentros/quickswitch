@@ -125,7 +125,11 @@ impl X {
     /// Windows that can be shown, the one in front first.
     pub fn windows(&self) -> Vec<Win> {
         let mut v: Vec<Win> = if self.gamescope {
-            self.card32(self.root, self.atoms.focusable).chunks_exact(3).map(|t| (t[0], t[1], t[2])).collect()
+            // gamescope lists 0 for a window that doesn't say its pid: ask the X server then.
+            self.card32(self.root, self.atoms.focusable)
+                .chunks_exact(3)
+                .map(|t| (t[0], t[1], if t[2] != 0 { t[2] } else { self.client_pid(t[0]).unwrap_or(0) }))
+                .collect()
         } else {
             let mut list = self.card32(self.root, self.atoms.net_stacking);
             list.reverse(); // the stacking list is bottom first
@@ -150,13 +154,18 @@ impl X {
     }
 
     pub fn pid(&self, w: u32) -> Option<u32> {
-        // gamescope lists 0 for a window that doesn't say its pid: ask the X server then.
         if self.gamescope
             && let Some(p) = self.windows().iter().find(|t| t.0 == w).map(|t| t.2).filter(|p| *p != 0)
         {
             return Some(p);
         }
         self.client_pid(w)
+    }
+
+    /// The app id gamescope gives a window, from its list (0 if it isn't listed or has none).
+    fn listed_app(&self, w: u32) -> u32 {
+        let list = self.card32(self.root, self.atoms.focusable);
+        list.chunks_exact(3).find(|t| t[0] == w).map_or(0, |t| t[1])
     }
 
     /// The process that made a window: `_NET_WM_PID` if it says, otherwise the X server's own
@@ -195,6 +204,11 @@ impl X {
         if let Some(id) = self.card32(w, self.atoms.steam_game).first().copied().filter(|id| *id != 0) {
             return id;
         }
+        // gamescope found one itself (a Steam game's app id).
+        let listed = self.listed_app(w);
+        if listed != 0 {
+            return listed;
+        }
         let pid = self.client_pid(w).unwrap_or(0);
         let id = tag_for(pid);
         if id != 0 {
@@ -219,7 +233,9 @@ impl X {
                 continue; // looked at again once it is shown
             }
             known.insert(w);
-            if self.card32(w, self.atoms.steam_game).first().is_some_and(|id| *id != 0) {
+            // Tagged already, or gamescope has an app id for it (a Steam game's): another tag
+            // would only clash with it.
+            if self.card32(w, self.atoms.steam_game).first().is_some_and(|id| *id != 0) || self.listed_app(w) != 0 {
                 continue;
             }
             let id = tag_for(self.client_pid(w).unwrap_or(0));
@@ -299,11 +315,59 @@ impl X {
     }
 }
 
-/// The app id for a process's windows: the launcher's own, or the pid.
+/// The app id for a process's windows: the launcher's own; for a game Steam started, its Steam
+/// app id (what gamescope gives it too: a different one makes gamescope log "appid clash" and
+/// switch the window's app id under the launcher); otherwise the pid.
 fn tag_for(pid: u32) -> u32 {
     match pid {
         0 => 0,
         p if p == std::process::id() => LAUNCHER_APPID,
-        p => p,
+        p => steam_app_of(p).unwrap_or(p),
+    }
+}
+
+/// The Steam app id a process runs under: Steam starts every game through its reaper,
+/// `reaper SteamLaunch AppId=<id> -- ...`, so it is in the command line of the process or one
+/// of its parents. gamescope looks it up the same way.
+pub fn steam_app_of(pid: u32) -> Option<u32> {
+    let mut p = pid;
+    for _ in 0..64 {
+        if p <= 1 {
+            return None;
+        }
+        if let Ok(cmd) = std::fs::read(format!("/proc/{p}/cmdline"))
+            && let Some(id) = steam_launch_app(&cmd)
+        {
+            return Some(id);
+        }
+        p = parent_of(p)?;
+    }
+    None
+}
+
+/// The app id in a `SteamLaunch AppId=<id>` command line (arguments separated by NUL bytes).
+pub fn steam_launch_app(cmdline: &[u8]) -> Option<u32> {
+    let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
+    let launch = args.iter().position(|a| *a == b"SteamLaunch")?;
+    args[launch + 1..].iter().take_while(|a| *a != b"--").find_map(|a| {
+        let id = a.strip_prefix(b"AppId=")?;
+        std::str::from_utf8(id).ok()?.parse().ok().filter(|id| *id != 0)
+    })
+}
+
+fn parent_of(pid: u32) -> Option<u32> {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    s[s.rfind(')')? + 1..].split_whitespace().nth(1)?.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn steam_launch_app_ids() {
+        let cmd = b"/home/u/.steam/steam/ubuntu12_32/reaper\0SteamLaunch\0AppId=1174180\0--\0/x/proton\0";
+        assert_eq!(super::steam_launch_app(cmd), Some(1174180));
+        assert_eq!(super::steam_launch_app(b"reaper\0SteamLaunch\0--\0AppId=5\0"), None);
+        assert_eq!(super::steam_launch_app(b"game.exe\0AppId=5\0"), None);
+        assert_eq!(super::steam_launch_app(b""), None);
     }
 }

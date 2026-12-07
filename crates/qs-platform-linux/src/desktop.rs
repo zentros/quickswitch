@@ -52,6 +52,16 @@ pub fn top_windows() -> Vec<(WindowId, u32)> {
     x.windows().into_iter().filter(|w| w.2 != 0).map(|w| (w.0 as WindowId, w.2)).collect()
 }
 
+/// Whether Steam is still starting (or running) the game with Steam app id `app`: its reaper,
+/// `reaper SteamLaunch AppId=<app>`, lives from the launch until the game exits. Steam can spend
+/// minutes on that before the game opens a window (processing shaders, the game's own launcher).
+pub fn steam_launching(app: u32) -> bool {
+    let Ok(rd) = std::fs::read_dir("/proc") else { return false };
+    rd.flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())))
+        .any(|e| std::fs::read(e.path().join("cmdline")).is_ok_and(|c| crate::x11::steam_launch_app(&c) == Some(app)))
+}
+
 /// gamescope shows one window at a time, so a game's windows never need hiding.
 pub fn hide_windows(_pids: &[u32], _timeout: Duration) -> Vec<WindowId> {
     Vec::new()

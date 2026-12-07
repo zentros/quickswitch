@@ -698,11 +698,7 @@ impl App {
                 let v = ((self.devices.volume * 20.0).round() + dir as f32).clamp(0.0, 20.0) / 20.0;
                 self.devices.volume = v;
                 self.devices.muted = false;
-                self.spawn(move |s| {
-                    if let Err(e) = os::audio::set_volume(v) {
-                        s.say(format!("Couldn't change the volume: {e}"));
-                    }
-                });
+                self.shell.set_volume(v);
             }
             Item::Brightness => {
                 let min = os::display::MIN_BRIGHTNESS;
@@ -1068,20 +1064,13 @@ impl App {
                     for o in &mut self.devices.outputs {
                         o.default = o.id == id;
                     }
-                    self.spawn(move |s| match os::audio::set_default_output(&id) {
-                        Ok(()) => s.poll_devices(false),
-                        Err(e) => s.say(format!("Couldn't switch the sound output: {e}")),
-                    });
+                    self.shell.set_output(id);
                 }
             }
             Item::Volume => {
                 let muted = !self.devices.muted;
                 self.devices.muted = muted;
-                self.spawn(move |s| {
-                    if let Err(e) = os::audio::set_output_muted(muted) {
-                        s.say(format!("Couldn't mute: {e}"));
-                    }
-                });
+                self.shell.set_muted(muted);
             }
             // A: dim to 60 %, or back to full.
             Item::Brightness => self.adjust(&Item::Brightness, if self.brightness < 1.0 { 10 } else { -4 }),

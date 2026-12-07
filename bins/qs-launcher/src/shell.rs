@@ -12,8 +12,17 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// How long to wait for a started game to open its window (Steam may need to start first).
+/// How long to wait for a started game to open its window (Steam may need to start first). On
+/// Linux the wait goes on while Steam is still busy starting the game.
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(180);
+/// How long a started game is watched for at most: it is still picked up when it opens its
+/// window after the launch screen gave up (Steam processing shaders, a publisher's launcher).
+const WATCH_FOR: Duration = Duration::from_secs(20 * 60);
+/// Guide presses this soon after the screen changed are dropped: a second press while the first
+/// one is still freezing the game would otherwise close the panel it just opened.
+const GUIDE_SETTLE: Duration = Duration::from_millis(600);
+/// How long sound readings are ignored after the volume, mute or output was changed here.
+const SOUND_HOLD: Duration = Duration::from_millis(2500);
 /// How long a message stays on screen.
 const STATUS_FOR: Duration = Duration::from_secs(5);
 /// How long to wait for Steam's install dialog to be answered.
@@ -62,6 +71,9 @@ pub struct Shell {
     console: AtomicBool,
     /// Held while Guide is being handled, so a double press can't run it twice at once.
     guide_busy: Mutex<()>,
+    /// Held by Guide and by the watch over the game in front while they act on games, so they
+    /// take turns. Guide waits for the watch rather than being dropped.
+    acting: Mutex<()>,
     hwnd: AtomicIsize,
     /// The game last seen in front while the launcher was away (to notice it closing or crashing).
     front: Mutex<Option<u64>>,
@@ -80,6 +92,13 @@ pub struct Shell {
     /// Pointer mode was turned on by the launcher (for a store's window), not by the user.
     pointer_auto: AtomicBool,
     pub devices: Mutex<Devices>,
+    /// When sound settings were last changed here: readings taken around then may still show the
+    /// old ones, so they don't replace what the menu shows.
+    devices_set_at: Mutex<Option<Instant>>,
+    /// Volume and mute changes waiting to be applied (only the newest of each matters), and a
+    /// lock so they are applied one at a time, in order.
+    sound_wanted: Mutex<(Option<f32>, Option<bool>)>,
+    sound_busy: Mutex<()>,
     repaint: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -99,6 +118,7 @@ impl Shell {
             status: Mutex::new((String::new(), Instant::now())),
             console: AtomicBool::new(false),
             guide_busy: Mutex::new(()),
+            acting: Mutex::new(()),
             hwnd: AtomicIsize::new(0),
             front: Mutex::new(None),
             launch_aside: AtomicBool::new(false),
@@ -108,6 +128,9 @@ impl Shell {
             runner_downloads: Mutex::new(Vec::new()),
             pointer_auto: AtomicBool::new(false),
             devices: Mutex::new(Devices::default()),
+            devices_set_at: Mutex::new(None),
+            sound_wanted: Mutex::new((None, None)),
+            sound_busy: Mutex::new(()),
             repaint: Box::new(repaint),
         })
     }
@@ -189,21 +212,35 @@ impl Shell {
 
     /// The library thread: rereads the library when asked, and follows Steam downloads, saying
     /// when one finishes. Never returns.
+    ///
+    /// While a game is in front (the launcher is away) the sound settings and the controller's
+    /// battery aren't read at all (nothing shows them), and downloads only every half minute,
+    /// so a finished one is still announced. Coming back reads everything at once.
     pub fn library_loop(&self) {
         let mut last_poll = Instant::now() - Duration::from_secs(10);
         let mut last_battery = Instant::now() - Duration::from_secs(60);
+        let mut was_showing = true;
         loop {
             if self.refresh_wanted.swap(false, Ordering::Relaxed) {
                 self.refresh_library();
             }
-            if last_poll.elapsed() >= Duration::from_secs(2) {
+            let showing = self.mode() != Mode::Away;
+            if showing && !was_showing {
+                last_poll = Instant::now() - Duration::from_secs(60);
+                last_battery = last_poll;
+            }
+            was_showing = showing;
+            let every = if showing { Duration::from_secs(2) } else { Duration::from_secs(30) };
+            if last_poll.elapsed() >= every {
                 last_poll = Instant::now();
                 self.poll_downloads();
-                let battery = last_battery.elapsed() >= Duration::from_secs(20);
-                if battery {
-                    last_battery = Instant::now();
+                if showing {
+                    let battery = last_battery.elapsed() >= Duration::from_secs(20);
+                    if battery {
+                        last_battery = Instant::now();
+                    }
+                    self.poll_devices(battery);
                 }
-                self.poll_devices(battery);
             }
             std::thread::sleep(Duration::from_millis(200));
         }
@@ -235,13 +272,82 @@ impl Shell {
             audio::outputs().unwrap_or_default().into_iter().filter(|o| !o.name.contains("Steam Streaming")).collect();
         let (volume, muted) = audio::volume().unwrap_or((1.0, false));
         let battery = battery.then(os::battery::controller);
+        let held = self.devices_set_at.lock().unwrap().is_some_and(|t| t.elapsed() < SOUND_HOLD);
         let mut d = self.devices.lock().unwrap();
-        d.outputs = outputs;
-        d.volume = volume;
-        d.muted = muted;
+        if !held {
+            d.outputs = outputs;
+            d.volume = volume;
+            d.muted = muted;
+        }
         if let Some(b) = battery {
             d.battery = b;
         }
+    }
+
+    /// Sets the volume (0-1) and unmutes. The menu shows it at once; the system gets it on
+    /// another thread.
+    pub fn set_volume(self: &Arc<Self>, v: f32) {
+        self.change_devices(|d| {
+            d.volume = v;
+            d.muted = false;
+        });
+        // A volume change after a mute unmutes again.
+        *self.sound_wanted.lock().unwrap() = (Some(v), None);
+        self.apply_sound();
+    }
+
+    pub fn set_muted(self: &Arc<Self>, muted: bool) {
+        self.change_devices(|d| d.muted = muted);
+        self.sound_wanted.lock().unwrap().1 = Some(muted);
+        self.apply_sound();
+    }
+
+    /// Switches the sound output.
+    pub fn set_output(self: &Arc<Self>, id: String) {
+        self.change_devices(|d| {
+            for o in &mut d.outputs {
+                o.default = o.id == id;
+            }
+        });
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let _busy = me.sound_busy.lock().unwrap();
+            if let Err(e) = os::audio::set_default_output(&id) {
+                me.say(format!("Couldn't switch the sound output: {e}"));
+            }
+            *me.devices_set_at.lock().unwrap() = Some(Instant::now());
+        });
+    }
+
+    fn change_devices(&self, f: impl FnOnce(&mut Devices)) {
+        f(&mut self.devices.lock().unwrap());
+        *self.devices_set_at.lock().unwrap() = Some(Instant::now());
+        (self.repaint)();
+    }
+
+    /// Applies the newest wanted volume and mute, one change at a time: presses in quick
+    /// succession end on the last one, never on an older one that happened to finish later.
+    fn apply_sound(self: &Arc<Self>) {
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let _busy = me.sound_busy.lock().unwrap();
+            let (volume, muted) = std::mem::take(&mut *me.sound_wanted.lock().unwrap());
+            if let Some(v) = volume
+                && let Err(e) = os::audio::set_volume(v)
+            {
+                me.say(format!("Couldn't change the volume: {e}"));
+            }
+            // Setting the volume unmutes; an explicit mute or unmute comes after it.
+            let muted = muted.or(volume.map(|_| false));
+            if let Some(m) = muted
+                && let Err(e) = os::audio::set_output_muted(m)
+            {
+                me.say(format!("Couldn't mute: {e}"));
+            }
+            if volume.is_some() || muted.is_some() {
+                *me.devices_set_at.lock().unwrap() = Some(Instant::now());
+            }
+        });
     }
 
     fn poll_downloads(&self) {
@@ -452,7 +558,7 @@ impl Shell {
             *self.front.lock().unwrap() = None;
             return;
         }
-        let Ok(_busy) = self.guide_busy.try_lock() else { return };
+        let Ok(_busy) = self.acting.try_lock() else { return };
         match self.game_in_front() {
             Some(id) => {
                 *self.front.lock().unwrap() = Some(id);
@@ -479,7 +585,16 @@ impl Shell {
     /// Guide / Alt+F5. Over a game: freeze it in place and open the panel. On the panel: back to
     /// the game. Anywhere else: Home.
     pub fn guide(self: &Arc<Self>) {
-        let Ok(_busy) = self.guide_busy.try_lock() else { return };
+        let Ok(_busy) = self.guide_busy.try_lock() else {
+            eprintln!("QS Launcher: Guide: still busy with the last press");
+            return;
+        };
+        if self.mode_at().elapsed() < GUIDE_SETTLE {
+            eprintln!("QS Launcher: Guide: the screen just changed");
+            return;
+        }
+        let _acting = self.acting.lock().unwrap();
+        eprintln!("QS Launcher: Guide in {:?}, in front: {:?}", self.mode(), desktop::foreground());
         // Controller mouse on: Guide turns it off. Over the launcher's own screens that's all it
         // does; over a store's window it also brings the launcher back.
         if self.pointer() {
@@ -536,6 +651,7 @@ impl Shell {
 
     fn open_panel(&self) {
         let Some(id) = self.game_in_front() else {
+            eprintln!("QS Launcher: Guide: no game in front, Home");
             return self.show_home();
         };
         // The game's frame is captured here, before the panel covers it.
@@ -623,12 +739,28 @@ impl Shell {
                             .map(|s| s.rec.members.iter().map(|m| m.pid).collect())
                             .unwrap_or_else(|| vec![pid])
                     };
-                    std::thread::sleep(Duration::from_millis(80));
-                    let w = desktop::visible_windows(&pids).first().copied();
-                    if let Some(w) = w {
-                        desktop::focus(w);
+                    // A game just thawed can take a moment to show its window again.
+                    let mut w = None;
+                    for _ in 0..25 {
+                        std::thread::sleep(Duration::from_millis(80));
+                        w = desktop::visible_windows(&pids).first().copied();
+                        if w.is_some() {
+                            break;
+                        }
                     }
-                    me.hide_under(w);
+                    match w {
+                        Some(w) => {
+                            desktop::focus(w);
+                            me.hide_under(Some(w));
+                        }
+                        // Nothing to show: Home, rather than the launcher staying on screen
+                        // while it waits for a game that isn't there.
+                        None if os::shell::owns_session() => {
+                            eprintln!("QS Launcher: resumed pid {pid}, but none of {pids:?} has a window");
+                            me.show_home();
+                        }
+                        None => me.hide_under(None),
+                    }
                 });
             }
             Err(e) => {
@@ -761,20 +893,36 @@ impl Shell {
             self.set_mode(Mode::Away);
             return self.hide();
         };
-        let deadline = Instant::now() + LAUNCH_TIMEOUT;
-        while Instant::now() < deadline {
+        let started = Instant::now();
+        // The launch screen gave up waiting (Home is showing again).
+        let mut gave_up = false;
+        // Steam was seen starting it.
+        let mut seen_busy = false;
+        let mut store_busy = false;
+        let mut round = 0u32;
+        while started.elapsed() < WATCH_FOR {
             // A cancelled launch can't stop the store from starting the game, so keep watching:
             // the game still gets tracked (and shows under Running), it just doesn't take over.
-            let cancelled = match self.mode() {
-                Mode::Typing { back, .. } => *back != launching,
-                m => m != launching,
+            let mode = self.mode();
+            let cancelled = match &mode {
+                Mode::Typing { back, .. } => **back != launching,
+                m => *m != launching,
             };
+            // Once Home is back, Steam is asked about the game every 5 s rather than every 0.5 s.
+            if !gave_up || round % 10 == 0 {
+                store_busy = store_launching(&game);
+            }
+            round = round.wrapping_add(1);
+            seen_busy |= store_busy;
             if let Some((window, pid)) = running_in(&dir) {
                 let tracked = self.core.lock().unwrap().track(pid, game.title.clone(), Some(game.id.clone()));
                 if let Err(e) = tracked {
                     self.say(e);
                 }
-                if !cancelled {
+                eprintln!("QS Launcher: {} opened its window after {:?}", game.title, started.elapsed());
+                // After the launch screen gave up, the game still comes to the front if Home is
+                // just sitting there.
+                if !cancelled || (gave_up && mode == Mode::Home) {
                     self.pointer_off_for_game();
                     self.set_mode(Mode::Away);
                     desktop::focus(window);
@@ -789,6 +937,17 @@ impl Shell {
                 if desktop::foreground().is_some_and(|(pid, _, _)| pid != ours) {
                     self.place_full(false);
                 }
+            }
+            if !gave_up && !store_busy && started.elapsed() > LAUNCH_TIMEOUT {
+                gave_up = true;
+                if self.mode() == launching {
+                    self.say(format!("{} didn't open a window", game.title));
+                    self.show_home();
+                }
+            }
+            // Steam started it and is done with it (the game exited) and Home is back.
+            if gave_up && seen_busy && !store_busy {
+                return;
             }
             std::thread::sleep(Duration::from_millis(500));
         }
@@ -948,6 +1107,17 @@ impl Shell {
         self.set_mode(Mode::Away);
         self.hide();
     }
+}
+
+/// Whether the game's store is still busy starting it (Linux: Steam's reaper for the game is
+/// running), so the launch screen keeps waiting past [`LAUNCH_TIMEOUT`].
+fn store_launching(game: &Game) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Some(app) = game.id.strip_prefix("steam:").and_then(|a| a.parse().ok()) {
+        return desktop::steam_launching(app);
+    }
+    let _ = game;
+    false
 }
 
 /// A window (and its process) belonging to a program inside `dir`, other than the launcher.
