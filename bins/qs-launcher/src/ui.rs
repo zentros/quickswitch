@@ -2699,8 +2699,12 @@ fn register_key(mgr: &Option<GlobalHotKeyManager>, text: &str, id: &AtomicU32) -
     }
 }
 
+/// Fallback icons: Fluent UI System Icons (MIT, Microsoft) at Segoe Fluent Icons code points.
+const QS_ICONS: &[u8] = include_bytes!("../assets/qs-icons.ttf");
+
 /// Segoe UI Variable for text, Segoe Fluent Icons for icons (both ship with Windows 11; older
-/// Segoe fonts are the fallback). Every family is defined even if a file is missing.
+/// Segoe fonts are the fallback, then built-in fonts and [`QS_ICONS`]). Every family is defined
+/// even if a file is missing.
 fn fonts(ctx: &egui::Context) {
     let mut defs = egui::FontDefinitions::default();
     // QS_FONT_DIRS replaces the font folders (empty: egui's built-in fonts), for previews.
@@ -2722,7 +2726,13 @@ fn fonts(ctx: &egui::Context) {
     let has_bold = add("bold", &["segoeuib.ttf"]);
     let has_semi = add("semibold", &["seguisb.ttf"]);
     let has_light = add("light", &["segoeuil.ttf", "segoeuisl.ttf"]);
-    let has_icons = add("icons", &["SegoeIcons.ttf", "segmdl2.ttf"]);
+    let mut has_icons = add("icons", &["SegoeIcons.ttf", "segmdl2.ttf"]);
+    if !has_icons {
+        // Without Segoe (Linux, or older Windows): the same icons from Fluent UI System Icons,
+        // at the same code points (assets/qs-icons.ttf, built by scripts/fonts/qs-icons.py).
+        defs.font_data.insert("icons".into(), Arc::new(egui::FontData::from_static(QS_ICONS)));
+        has_icons = true;
+    }
     let base = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     let with = |first: Option<&str>| -> Vec<String> {
         let mut v: Vec<String> = first.map(|f| vec![f.to_string()]).unwrap_or_default();

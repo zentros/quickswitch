@@ -119,8 +119,10 @@ Lutris and Heroic libraries, and opens full screen (`QS_WINDOWED=1` for a window
 shipped with it. With Windows on another drive of the same PC (dual boot) they're found
 automatically. Otherwise copy these from `C:\Windows\Fonts` on a Windows PC you own to
 `~/.local/share/qs-launcher/fonts/`: `SegUIVar.ttf`, `segoeui.ttf`, `segoeuib.ttf`, `seguisb.ttf`,
-`segoeuil.ttf` and `SegoeIcons.ttf`. Without them the launcher uses built-in fonts and icons are
-missing.
+`segoeuil.ttf` and `SegoeIcons.ttf`. Without them the launcher uses built-in fonts for text, and
+its icons come from a small built-in font made from Microsoft's open
+[Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) (MIT licence, see
+`bins/qs-launcher/assets/qs-icons.LICENSE.txt`), sized and placed like the Segoe ones.
 
 **Preview.** `scripts/preview.sh <QSLauncher> out.png [home|library]` (Linux, needs `xvfb-run`) and
 `scripts\preview.ps1` (Windows) render a screen with a sample library and built-in fonts. CI renders
