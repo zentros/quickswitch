@@ -23,18 +23,18 @@ pub fn place_full(w: WindowId, _topmost: bool) {
 pub fn drop_topmost(_w: WindowId) {}
 
 /// The launcher stays behind `under`: gamescope falls back to it if the game's windows go away.
-pub fn place_behind(_w: WindowId, under: Option<WindowId>) {
+pub fn place_behind(w: WindowId, under: Option<WindowId>) {
     match under {
         Some(u) => {
             desktop::focus(u);
         }
-        None => release(),
+        None => release(w),
     }
 }
 
 /// Lets another program's window come up (a store's dialog).
-pub fn send_to_back(_w: WindowId) {
-    release();
+pub fn send_to_back(w: WindowId) {
+    release(w);
 }
 
 pub fn fills_monitor(_w: WindowId) -> bool {
@@ -42,13 +42,13 @@ pub fn fills_monitor(_w: WindowId) -> bool {
 }
 
 /// Gets out of the way: gamescope shows the newest window instead (a game, a store's dialog).
-pub fn hide(_w: WindowId) {
-    release();
+pub fn hide(w: WindowId) {
+    release(w);
 }
 
-fn release() {
+fn release(launcher: WindowId) {
     if let Some(x) = x() {
-        x.release();
+        x.release_soon(launcher as u32);
     }
 }
 

@@ -127,7 +127,21 @@ its icons come from a small built-in font made from Microsoft's open
 **Controllers.** Xbox, PlayStation, Switch and most other controllers work, wired or Bluetooth;
 the Xbox/PS/Home button is Guide. The controller mouse needs `/dev/uinput` to be writable, which
 Steam's udev rules (package `steam-devices`) already allow. On a desktop, Y in controller-mouse
-mode shows [Onboard](https://launchpad.net/onboard) if it's installed.
+mode shows [Onboard](https://launchpad.net/onboard) if it's installed; in the gamescope session it
+shows the launcher's own keyboard, and Done types the text into the window underneath.
+
+**Console session (gamescope).** To boot straight into the launcher, like a console:
+
+```sh
+sudo install -m 755 target/release/QSLauncher scripts/linux/qs-launcher-session /usr/local/bin/
+sudo install -m 644 scripts/linux/qs-launcher.desktop /usr/share/wayland-sessions/
+```
+
+Then pick **QS Launcher** on the login screen (or set it as the autologin session). It runs
+gamescope with the launcher as its main app; games show full screen one at a time, and Guide brings
+up the panel over any of them. Extra gamescope options (resolution, refresh rate, HDR) go on one
+line in `~/.config/qs-launcher/gamescope.conf`, for example `-W 3840 -H 2160 -r 120`. "Return to
+desktop" in the power menu ends the session.
 
 **Preview.** `scripts/preview.sh <QSLauncher> out.png [home|library]` (Linux, needs `xvfb-run`) and
 `scripts\preview.ps1` (Windows) render a screen with a sample library and built-in fonts. CI renders

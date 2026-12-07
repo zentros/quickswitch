@@ -58,13 +58,45 @@ impl Gs {
     }
 }
 
+/// The launcher's state folder, for its activity log.
+static STATE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// What gamescope and the launcher were doing, when a step times out.
+fn dump() {
+    let gs = Gs::connect();
+    let atom = |n: &str| gs.c.intern_atom(true, n.as_bytes()).unwrap().reply().unwrap().atom;
+    eprintln!("shown window: {:x?}", gs.card32(gs.focused));
+    for name in ["GAMESCOPECTRL_BASELAYER_WINDOW", "GAMESCOPECTRL_BASELAYER_APPID", "GAMESCOPE_FOCUSED_APP"] {
+        eprintln!("{name}: {:x?}", gs.card32(atom(name)));
+    }
+    let steam_game = atom("STEAM_GAME");
+    for t in gs.card32(gs.focusable).chunks_exact(3) {
+        let tag = gs.c.get_property(false, t[0], steam_game, AtomEnum::ANY, 0, 1).unwrap().reply().unwrap();
+        let tag: Vec<u32> = tag.value32().map(Iterator::collect).unwrap_or_default();
+        eprintln!("window {:x} app {:x} pid {} tag {:x?} exe {:?}", t[0], t[1], t[2], tag, exe(t[2]));
+    }
+    if let Some(dir) = STATE.get() {
+        for f in ["activity.log", "crash.log"] {
+            if let Ok(log) = std::fs::read_to_string(dir.join(f)) {
+                eprintln!(
+                    "--- {f}
+{log}"
+                );
+            }
+        }
+    }
+}
+
 fn wait_until<T>(what: &str, secs: u64, mut f: impl FnMut() -> Option<T>) -> T {
     let t0 = Instant::now();
     loop {
         if let Some(v) = f() {
             return v;
         }
-        assert!(t0.elapsed() < Duration::from_secs(secs), "timed out waiting for: {what}");
+        if t0.elapsed() >= Duration::from_secs(secs) {
+            dump();
+            panic!("timed out waiting for: {what}");
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -139,6 +171,7 @@ fn launcher_runs_the_gamescope_session() {
     let Some(mut pad) = virtual_pad() else {
         return skip("/dev/uinput isn't writable");
     };
+    let _ = STATE.set(dir.join("state"));
     let launcher = Kill(
         Command::new(&bin)
             .env("QS_CONFIG_DIR", &config)

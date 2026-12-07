@@ -151,7 +151,10 @@ impl Shell {
     }
 
     pub fn say(&self, msg: impl Into<String>) {
-        *self.status.lock().unwrap() = (msg.into(), Instant::now());
+        let msg = msg.into();
+        // Also on stderr, for logs (the launcher has no console on Windows).
+        eprintln!("QS Launcher: {msg}");
+        *self.status.lock().unwrap() = (msg, Instant::now());
         (self.repaint)();
     }
 

@@ -208,6 +208,19 @@ impl X {
         self.c.flush().is_ok()
     }
 
+    /// The launcher steps aside: unless something else is put on screen within a moment (the
+    /// launcher usually shows the game it is going to right after), gamescope is left to show the
+    /// newest window, such as a store's dialog that is about to open. Releasing straight away
+    /// would flash whatever window is newest, possibly another, frozen game.
+    pub fn release_soon(&'static self, launcher: u32) {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            if self.card32(self.root, self.atoms.ctrl_window).first() == Some(&launcher) {
+                self.release();
+            }
+        });
+    }
+
     /// Stops steering gamescope: it shows the newest window (the launcher if there is none).
     pub fn release(&self) {
         if self.gamescope {
