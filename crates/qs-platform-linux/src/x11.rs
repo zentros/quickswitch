@@ -1,0 +1,248 @@
+//! Windows and focus through X11 (docs/LINUX.md §3).
+//!
+//! Inside gamescope, gamescope decides which window is on screen. It publishes the windows it
+//! could show on the root window (`GAMESCOPE_FOCUSABLE_WINDOWS`: window, app id and pid for each)
+//! and the one it shows (`GAMESCOPE_FOCUSED_WINDOW`), and lets one program steer it, as Steam
+//! does: `GAMESCOPECTRL_BASELAYER_WINDOW` names the window to show and
+//! `GAMESCOPECTRL_BASELAYER_APPID` lists app ids to fall back on, in order. Every window carries
+//! an app id in `STEAM_GAME`: the launcher tags its own windows with [`LAUNCHER_APPID`] and every
+//! other window with its process id, so a game's next window (or, when the game is gone, the
+//! launcher) shows instead of a black screen.
+//!
+//! On a regular X11 desktop the same functions use the window manager's EWMH properties.
+
+use std::sync::OnceLock;
+use std::time::Duration;
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{
+    AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, ImageFormat, MapState, PropMode, Window,
+};
+use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
+
+/// The launcher's app id inside gamescope ("QS" and two zero bytes: above any process id, and not
+/// Steam's 769, which gamescope treats specially).
+pub const LAUNCHER_APPID: u32 = 0x5153_0000;
+
+struct Atoms {
+    focusable: u32,
+    focused: u32,
+    ctrl_window: u32,
+    ctrl_appid: u32,
+    steam_game: u32,
+    net_wm_pid: u32,
+    net_wm_name: u32,
+    utf8: u32,
+    net_active: u32,
+    net_stacking: u32,
+}
+
+pub struct X {
+    c: RustConnection,
+    root: Window,
+    atoms: Atoms,
+    /// Running inside gamescope.
+    pub gamescope: bool,
+}
+
+/// One window: (window, app id, pid). The app id is 0 outside gamescope; the pid is 0 when unknown.
+pub type Win = (u32, u32, u32);
+
+/// The X server the launcher runs on (`DISPLAY`), if any.
+pub fn x() -> Option<&'static X> {
+    static X: OnceLock<Option<X>> = OnceLock::new();
+    X.get_or_init(|| {
+        std::env::var_os("DISPLAY")?;
+        let (c, screen) = x11rb::connect(None).ok()?;
+        let root = c.setup().roots.get(screen)?.root;
+        // gamescope creates its atoms when it starts; a desktop never has them.
+        let gamescope = intern(&c, true, "GAMESCOPE_FOCUSABLE_WINDOWS") != 0;
+        let atoms = Atoms {
+            focusable: intern(&c, false, "GAMESCOPE_FOCUSABLE_WINDOWS"),
+            focused: intern(&c, false, "GAMESCOPE_FOCUSED_WINDOW"),
+            ctrl_window: intern(&c, false, "GAMESCOPECTRL_BASELAYER_WINDOW"),
+            ctrl_appid: intern(&c, false, "GAMESCOPECTRL_BASELAYER_APPID"),
+            steam_game: intern(&c, false, "STEAM_GAME"),
+            net_wm_pid: intern(&c, false, "_NET_WM_PID"),
+            net_wm_name: intern(&c, false, "_NET_WM_NAME"),
+            utf8: intern(&c, false, "UTF8_STRING"),
+            net_active: intern(&c, false, "_NET_ACTIVE_WINDOW"),
+            net_stacking: intern(&c, false, "_NET_CLIENT_LIST_STACKING"),
+        };
+        let x = X { c, root, atoms, gamescope };
+        if gamescope {
+            std::thread::Builder::new().name("gamescope tags".into()).spawn(tag_loop).ok()?;
+        }
+        Some(x)
+    })
+    .as_ref()
+}
+
+fn intern(c: &RustConnection, only_if_exists: bool, name: &str) -> u32 {
+    c.intern_atom(only_if_exists, name.as_bytes()).ok().and_then(|r| r.reply().ok()).map_or(0, |r| r.atom)
+}
+
+/// Tags new windows with an app id, a few times a second, so gamescope can fall back to them.
+fn tag_loop() {
+    loop {
+        if let Some(x) = x() {
+            x.tag_new();
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+impl X {
+    fn card32(&self, w: Window, prop: u32) -> Vec<u32> {
+        let Ok(cookie) = self.c.get_property(false, w, prop, AtomEnum::ANY, 0, 1 << 16) else { return Vec::new() };
+        cookie.reply().ok().and_then(|r| r.value32().map(Iterator::collect)).unwrap_or_default()
+    }
+
+    fn set_card32(&self, w: Window, prop: u32, values: &[u32]) {
+        let _ = self.c.change_property32(PropMode::REPLACE, w, prop, AtomEnum::CARDINAL, values);
+    }
+
+    /// Windows that can be shown, the one in front first.
+    pub fn windows(&self) -> Vec<Win> {
+        let mut v: Vec<Win> = if self.gamescope {
+            self.card32(self.root, self.atoms.focusable).chunks_exact(3).map(|t| (t[0], t[1], t[2])).collect()
+        } else {
+            let mut list = self.card32(self.root, self.atoms.net_stacking);
+            list.reverse(); // the stacking list is bottom first
+            list.into_iter()
+                .filter(|w| self.mapped(*w) == Some(true))
+                .map(|w| (w, 0, self.card32(w, self.atoms.net_wm_pid).first().copied().unwrap_or(0)))
+                .collect()
+        };
+        if let Some(f) = self.focused()
+            && let Some(i) = v.iter().position(|w| w.0 == f)
+        {
+            let w = v.remove(i);
+            v.insert(0, w);
+        }
+        v
+    }
+
+    /// The window on screen (gamescope) or with focus (desktop).
+    pub fn focused(&self) -> Option<u32> {
+        let prop = if self.gamescope { self.atoms.focused } else { self.atoms.net_active };
+        self.card32(self.root, prop).first().copied().filter(|w| *w != 0)
+    }
+
+    pub fn pid(&self, w: u32) -> Option<u32> {
+        if self.gamescope
+            && let Some(p) = self.windows().iter().find(|t| t.0 == w).map(|t| t.2)
+        {
+            return Some(p).filter(|p| *p != 0);
+        }
+        self.card32(w, self.atoms.net_wm_pid).first().copied().filter(|p| *p != 0)
+    }
+
+    pub fn title(&self, w: u32) -> String {
+        for (prop, kind) in
+            [(self.atoms.net_wm_name, self.atoms.utf8), (AtomEnum::WM_NAME.into(), AtomEnum::STRING.into())]
+        {
+            let r = self.c.get_property(false, w, prop, kind, 0, 1024).ok().and_then(|c| c.reply().ok());
+            if let Some(r) = r
+                && !r.value.is_empty()
+            {
+                return String::from_utf8_lossy(&r.value).into_owned();
+            }
+        }
+        String::new()
+    }
+
+    /// Whether the window is mapped; `None` if it doesn't exist.
+    pub fn mapped(&self, w: u32) -> Option<bool> {
+        let a = self.c.get_window_attributes(w).ok()?.reply().ok()?;
+        Some(a.map_state == MapState::VIEWABLE)
+    }
+
+    /// The app id a window is shown under, tagging it first if it has none.
+    fn app_of(&self, w: u32) -> u32 {
+        if let Some(id) = self.card32(w, self.atoms.steam_game).first().copied().filter(|id| *id != 0) {
+            return id;
+        }
+        let pid = self.pid(w).unwrap_or(0);
+        let id = tag_for(pid);
+        if id != 0 {
+            self.set_card32(w, self.atoms.steam_game, &[id]);
+        }
+        id
+    }
+
+    fn tag_new(&self) {
+        let mut tagged = false;
+        for (w, app, pid) in self.windows() {
+            let id = tag_for(pid);
+            if app == 0 && id != 0 {
+                self.set_card32(w, self.atoms.steam_game, &[id]);
+                tagged = true;
+            }
+        }
+        if tagged {
+            let _ = self.c.flush();
+        }
+    }
+
+    /// Shows `w` (gamescope) or activates it (desktop).
+    pub fn focus(&self, w: u32) -> bool {
+        if self.mapped(w).is_none() {
+            return false;
+        }
+        if self.gamescope {
+            let app = self.app_of(w);
+            let mut apps = vec![app];
+            if app != LAUNCHER_APPID {
+                apps.push(LAUNCHER_APPID);
+            }
+            apps.retain(|a| *a != 0);
+            self.set_card32(self.root, self.atoms.ctrl_appid, &apps);
+            self.set_card32(self.root, self.atoms.ctrl_window, &[w]);
+        } else {
+            // Source 2: a pager, which window managers obey without focus-stealing checks.
+            let ev = ClientMessageEvent::new(32, w, self.atoms.net_active, [2u32, 0, 0, 0, 0]);
+            let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+            let _ = self.c.send_event(false, self.root, mask, ev);
+        }
+        self.c.flush().is_ok()
+    }
+
+    /// Stops steering gamescope: it shows the newest window (the launcher if there is none).
+    pub fn release(&self) {
+        if self.gamescope {
+            let _ = self.c.delete_property(self.root, self.atoms.ctrl_window);
+            let _ = self.c.delete_property(self.root, self.atoms.ctrl_appid);
+            let _ = self.c.flush();
+        }
+    }
+
+    /// The window's pixels, as RGBA.
+    pub fn capture(&self, w: u32) -> Option<(u32, u32, Vec<u8>)> {
+        let g = self.c.get_geometry(w).ok()?.reply().ok()?;
+        let (width, height) = (g.width, g.height);
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let img = self.c.get_image(ImageFormat::Z_PIXMAP, w, 0, 0, width, height, !0).ok()?.reply().ok()?;
+        let n = usize::from(width) * usize::from(height);
+        if img.data.len() < n * 4 {
+            return None; // not a 24/32-bit window
+        }
+        // BGRX, little-endian.
+        let mut rgba = Vec::with_capacity(n * 4);
+        for px in img.data.chunks_exact(4).take(n) {
+            rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+        }
+        Some((width.into(), height.into(), rgba))
+    }
+}
+
+/// The app id for a process's windows: the launcher's own, or the pid.
+fn tag_for(pid: u32) -> u32 {
+    match pid {
+        0 => 0,
+        p if p == std::process::id() => LAUNCHER_APPID,
+        p => p,
+    }
+}

@@ -71,6 +71,17 @@ fn invocation() -> windows::core::Result<tip::ITipInvocation> {
     }
 }
 
+/// Whether the launcher shows its own keyboard for the controller mouse. Not on Windows: the
+/// touch keyboard (`toggle_keyboard`) types into any window.
+pub fn own_keyboard() -> bool {
+    false
+}
+
+/// Only used where the launcher shows its own keyboard (Linux's gamescope session).
+pub fn type_text(_text: &str) -> qs_platform::Result<()> {
+    Err(qs_platform::Error::Unsupported("Windows types through its touch keyboard".into()))
+}
+
 /// Shows Windows' touch keyboard, or hides it if it is showing. It never takes focus, so it
 /// types into whichever window is in front, and the controller mouse can press its keys and
 /// close it. (The older On-Screen Keyboard, osk.exe, runs with raised rights: the controller

@@ -32,6 +32,10 @@ pub enum Mode {
     Launching { game: String, title: String },
     /// The launcher is hidden: a game (or the desktop) is in front.
     Away,
+    /// The controller mouse's keyboard, where the system has none (inside gamescope): the
+    /// launcher's keyboard comes up, and Done types the text into `window`. `back` is the mode
+    /// to return to.
+    Typing { window: WindowId, back: Box<Mode> },
 }
 
 /// Sound outputs, volume and the controller's battery, read every few seconds on the library
@@ -139,7 +143,7 @@ impl Shell {
     pub fn wants_input(&self) -> bool {
         match self.mode() {
             Mode::Away => false,
-            Mode::Panel { .. } | Mode::Resuming { .. } => true,
+            Mode::Panel { .. } | Mode::Resuming { .. } | Mode::Typing { .. } => true,
             Mode::Home | Mode::Launching { .. } => {
                 desktop::foreground().is_none_or(|(pid, _, _)| pid == std::process::id())
             }
@@ -274,6 +278,37 @@ impl Shell {
         }
     }
 
+    /// The controller mouse's Y where the system has no on-screen keyboard: the launcher's own
+    /// keyboard comes up over the window in front, for typing into it.
+    pub fn start_typing(&self) {
+        let Some((pid, window, _)) = desktop::foreground() else { return };
+        let back = self.mode();
+        if pid == std::process::id() || matches!(back, Mode::Typing { .. }) {
+            return;
+        }
+        // The controller is the keyboard's until Done (or B); the mouse comes back after.
+        crate::pad::POINTER.store(false, Ordering::Relaxed);
+        self.set_mode(Mode::Typing { window, back: Box::new(back) });
+        self.place_full(true);
+    }
+
+    /// Done (`Some`, with the text) or B: back to the window, typing the text into it, with the
+    /// controller mouse on again.
+    pub fn finish_typing(&self, text: Option<String>) {
+        let Mode::Typing { window, back } = self.mode() else { return };
+        self.set_mode(*back);
+        desktop::focus(window);
+        crate::pad::POINTER.store(true, Ordering::Relaxed);
+        (self.repaint)();
+        if let Some(t) = text.filter(|t| !t.is_empty()) {
+            // Let the window take the keyboard first.
+            std::thread::sleep(Duration::from_millis(150));
+            if let Err(e) = os::pointer::type_text(&t) {
+                self.say(e.to_string());
+            }
+        }
+    }
+
     /// The last frame of a game, full size, if QuickSwitch has one.
     pub fn frame(&self, id: u64) -> Option<Arc<Shot>> {
         self.core.lock().unwrap().shot_for(id)
@@ -301,6 +336,13 @@ impl Shell {
     /// "Return to desktop": taskbar back, launcher hidden. Guide or Alt+F5 still work, and
     /// showing Home again returns to console mode.
     pub fn return_to_desktop(&self) {
+        if os::shell::owns_session() {
+            // The launcher is the session (gamescope): ending it goes back to the login screen,
+            // where the desktop is picked. Frozen games stay frozen, as on a handover.
+            let _core = self.core.lock().unwrap();
+            self.restore_desktop();
+            std::process::exit(0);
+        }
         self.console.store(false, Ordering::Relaxed);
         desktop::set_taskbar_visible(true);
         self.set_mode(Mode::Away);
@@ -433,6 +475,7 @@ impl Shell {
             }
         }
         match self.mode() {
+            Mode::Typing { .. } => self.finish_typing(None),
             Mode::Panel { id } => self.back_to_game(id),
             // Starting a game: back to the launch screen (from a store window in front).
             Mode::Launching { .. } => {
@@ -703,7 +746,10 @@ impl Shell {
         while Instant::now() < deadline {
             // A cancelled launch can't stop the store from starting the game, so keep watching:
             // the game still gets tracked (and shows under Running), it just doesn't take over.
-            let cancelled = self.mode() != launching;
+            let cancelled = match self.mode() {
+                Mode::Typing { back, .. } => *back != launching,
+                m => m != launching,
+            };
             if let Some((window, pid)) = running_in(&dir) {
                 let tracked = self.core.lock().unwrap().track(pid, game.title.clone(), Some(game.id.clone()));
                 if let Err(e) = tracked {

@@ -33,6 +33,7 @@ pub mod gamepad;
 pub mod pointer;
 pub mod shell;
 pub mod system;
+pub mod x11;
 
 /// The process backend under its cross-platform name.
 pub type Backend = LinuxBackend;

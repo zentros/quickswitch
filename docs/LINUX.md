@@ -39,7 +39,7 @@ Windows-only files (`autostart`, `instance`, `notify`, `cover`) have Linux versi
 
 | Module          | Windows (today's code, moved)              | Linux (new)                                        |
 |-----------------|--------------------------------------------|----------------------------------------------------|
-| `Windows`       | foreground, focus, top/visible windows, exe of pid, taskbar | gamescope focus via X11 atoms (§3)  |
+| `desktop`       | foreground, focus, top/visible windows, exe of pid, taskbar | gamescope focus via X11 atoms (§3); EWMH on an X11 desktop |
 | `Audio`         | IPolicyConfig, IAudioEndpointVolume        | PipeWire / `wpctl` (default sink, volume, mute)    |
 | `Display`       | gamma-ramp brightness                      | backlight via `brightnessctl` on a laptop panel; on a TV, a gamma/colour adjustment applied by gamescope (to be confirmed in phase 7) |
 | `gamepad`       | XInput                                     | gilrs: evdev with SDL's controller database (Xbox, DualSense, Switch...) |
@@ -59,14 +59,24 @@ server and screenshots become cross-platform; the `Backend` is `LinuxBackend`.
 
 The launcher takes Steam's place in a gamescope "embedded" session:
 
-- **Session entry.** A `qs-launcher.desktop` session file for the display manager plus a
-  `qs-launcher-session` script: `gamescope -e -f --xwayland-count 2 -- qs-launcher`. Autologin into
-  it gives a console-like boot. Desktop mode is a menu item that ends the session.
-- **Focus.** gamescope only shows windows that carry the `STEAM_GAME` property. The launcher marks
-  itself with 769 (the "main app" value) and, when it starts a game, tags that game's windows with the
-  game's id and tells gamescope which one to show through the root-window focus atoms, the same way
-  Steam does. Overlays (Guide panel) use gamescope's overlay property, so the Guide button can come
-  up over a running game.
+- **Session entry.** `scripts/linux/qs-launcher.desktop` (a session for the display manager) runs
+  `scripts/linux/qs-launcher-session`: `gamescope -e -- QSLauncher`, with extra gamescope options
+  from `~/.config/qs-launcher/gamescope.conf`. One Xwayland: the launcher and every game share it.
+  Autologin into the session gives a console-like boot. "Return to desktop" ends the session (the
+  display manager then offers the desktop); a crashed launcher is started again.
+- **Focus.** gamescope lists the windows it can show on the root window
+  (`GAMESCOPE_FOCUSABLE_WINDOWS`: window, app id, pid) and the one it shows
+  (`GAMESCOPE_FOCUSED_WINDOW`), and takes orders the way Steam gives them:
+  `GAMESCOPECTRL_BASELAYER_WINDOW` (the window to show) and `GAMESCOPECTRL_BASELAYER_APPID` (app ids
+  to fall back on). The launcher tags every window's `STEAM_GAME`: its own with its app id
+  (`0x51530000`), every other window with its process id. Showing a game sets that game's window
+  with the launcher as the fallback, so a game that closes uncovers Home, never a black screen.
+  The Guide panel needs no overlay: the game is frozen first, then the launcher is shown with the
+  game's last frame (read from its X window) behind the panel, exactly as on Windows.
+- **On-screen keyboard.** Nothing can be shown over a game inside gamescope except gamescope's own
+  overlays, so in controller-mouse mode Y brings up the launcher's own keyboard (the one the
+  Library search uses) over the window in front; Done types the text into that window through a
+  virtual keyboard (`/dev/uinput`, like the controller mouse).
 - **Freeze inside gamescope.** Freezing a game's cgroup stops its frames. The launcher switches focus
   to itself first, then freezes, so the screen never shows a stuck frame. Thaw is the reverse.
 - **Every game in its own scope.** Games are started by the launcher with
@@ -129,7 +139,7 @@ Each phase ends with CI green on both systems and something you can try on the b
 | 1 ✅ | Platform layer: move every Windows call in the launcher and engine behind `os`; Windows behaviour unchanged | Windows launcher works exactly as before; workspace builds for Linux with placeholder platform functions |
 | 2 ✅ | Launcher runs on Linux in a desktop window: fonts (§1.2), clock, library from Steam/Lutris/Heroic, art | Home and Library render on Linux and match Windows screenshots pixel-for-pixel with the same fonts (CI screenshot diff) |
 | 3 ✅ | Controller: gilrs gamepads (Guide = the Xbox/PS/Home button), controller mouse through `uinput`; on-screen keyboard: Onboard on a desktop, the launcher's own inside gamescope (moved to phase 4, it depends on gamescope's focus rules) | Full navigation with a controller, no mouse; CI drives a virtual Xbox pad and checks every button reaches the launcher |
-| 4 | gamescope session: session files, `STEAM_GAME` focus, overlay panel, launch and switch games | Boot into the launcher; start, switch between and return from games |
+| 4 ✅ | gamescope session: session files, `STEAM_GAME` focus, Guide panel, launch and switch games, the launcher's own on-screen keyboard | Boot into the launcher; start, switch between and return from games (CI runs the launcher in a headless gamescope and drives it with a virtual controller) |
 | 5 | Quick Resume on Linux: freeze/evict/thaw inside gamescope, session restore after reboot | Two games frozen, resume either in seconds |
 | 6 | Native Proton/Wine: runner discovery, umu, prefixes, per-game picker, add-a-Windows-game, runner downloads | A non-Steam Windows game installs and runs from the launcher alone |
 | 7 | Quick settings: PipeWire audio, brightness, battery, suspend and controller wake | Every Guide/Settings item that works on Windows works on Linux |

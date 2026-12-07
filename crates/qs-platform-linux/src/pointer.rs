@@ -1,5 +1,6 @@
-//! The controller mouse on Linux: a virtual mouse made through `/dev/uinput`. gamescope, X11
-//! and Wayland desktops all treat it like a real mouse.
+//! The controller mouse on Linux: a virtual mouse (and, for the launcher's on-screen keyboard
+//! inside gamescope, a virtual keyboard) made through `/dev/uinput`. gamescope, X11 and Wayland
+//! desktops all treat them like real devices.
 //!
 //! `/dev/uinput` must be writable by the user. Steam's udev rules (the `steam-devices` package,
 //! installed with Steam on most distros) already allow it for the signed-in user.
@@ -18,6 +19,7 @@ const REL_Y: u16 = 1;
 const REL_WHEEL: u16 = 8;
 const BTN_LEFT: u16 = 0x110;
 const BTN_RIGHT: u16 = 0x111;
+const KEY_LEFTSHIFT: u16 = 42;
 const BUS_VIRTUAL: u16 = 0x06;
 
 // ioctl numbers from <linux/uinput.h> (`_IOW('U', n, int)` and friends).
@@ -58,23 +60,25 @@ fn ioctl(f: &File, req: libc::c_ulong, arg: libc::c_ulong) -> std::io::Result<()
     Ok(())
 }
 
-fn create() -> std::io::Result<File> {
+fn create(name: &str, product: u16, keys: &[u16], rel: bool) -> std::io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     let f = OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open("/dev/uinput")?;
     ioctl(&f, UI_SET_EVBIT, EV_KEY.into())?;
-    ioctl(&f, UI_SET_KEYBIT, BTN_LEFT.into())?;
-    ioctl(&f, UI_SET_KEYBIT, BTN_RIGHT.into())?;
-    ioctl(&f, UI_SET_EVBIT, EV_REL.into())?;
-    for rel in [REL_X, REL_Y, REL_WHEEL] {
-        ioctl(&f, UI_SET_RELBIT, rel.into())?;
+    for k in keys {
+        ioctl(&f, UI_SET_KEYBIT, (*k).into())?;
+    }
+    if rel {
+        ioctl(&f, UI_SET_EVBIT, EV_REL.into())?;
+        for r in [REL_X, REL_Y, REL_WHEEL] {
+            ioctl(&f, UI_SET_RELBIT, r.into())?;
+        }
     }
     let mut setup = UinputSetup {
-        id: InputId { bustype: BUS_VIRTUAL, vendor: 0x5153, product: 0x0001, version: 1 },
+        id: InputId { bustype: BUS_VIRTUAL, vendor: 0x5153, product, version: 1 },
         name: [0; 80],
         ff_effects_max: 0,
     };
-    let name = b"QS Launcher controller mouse";
-    setup.name[..name.len()].copy_from_slice(name);
+    setup.name[..name.len()].copy_from_slice(name.as_bytes());
     ioctl(&f, UI_DEV_SETUP, &setup as *const UinputSetup as libc::c_ulong)?;
     ioctl(&f, UI_DEV_CREATE, 0)?;
     // The desktop needs a moment to notice the new device before the first event.
@@ -83,13 +87,24 @@ fn create() -> std::io::Result<File> {
 }
 
 /// The virtual mouse, made on first use; `None` if `/dev/uinput` can't be used.
-fn device() -> Option<&'static Mutex<File>> {
+fn mouse() -> Option<&'static Mutex<File>> {
     static DEV: OnceLock<Option<Mutex<File>>> = OnceLock::new();
-    DEV.get_or_init(|| create().ok().map(Mutex::new)).as_ref()
+    DEV.get_or_init(|| create("QS Launcher controller mouse", 1, &[BTN_LEFT, BTN_RIGHT], true).ok().map(Mutex::new))
+        .as_ref()
 }
 
-fn send(events: &[(u16, u16, i32)]) {
-    let Some(dev) = device() else { return };
+/// The virtual keyboard, made on first use.
+fn keyboard() -> Option<&'static Mutex<File>> {
+    static DEV: OnceLock<Option<Mutex<File>>> = OnceLock::new();
+    DEV.get_or_init(|| {
+        let keys: Vec<u16> = (1..=88).collect(); // the main block of a US keyboard
+        create("QS Launcher keyboard", 2, &keys, false).ok().map(Mutex::new)
+    })
+    .as_ref()
+}
+
+fn send_to(dev: Option<&Mutex<File>>, events: &[(u16, u16, i32)]) -> bool {
+    let Some(dev) = dev else { return false };
     let mut bytes = Vec::with_capacity((events.len() + 1) * size_of::<InputEvent>());
     for &(kind, code, value) in events.iter().chain([&(EV_SYN, SYN_REPORT, 0)]) {
         let ev = InputEvent { time: libc::timeval { tv_sec: 0, tv_usec: 0 }, kind, code, value };
@@ -98,7 +113,11 @@ fn send(events: &[(u16, u16, i32)]) {
             std::slice::from_raw_parts((&ev as *const InputEvent).cast::<u8>(), size_of::<InputEvent>())
         });
     }
-    let _ = dev.lock().unwrap().write_all(&bytes);
+    dev.lock().unwrap().write_all(&bytes).is_ok()
+}
+
+fn send(events: &[(u16, u16, i32)]) {
+    send_to(mouse(), events);
 }
 
 /// Moves the pointer by `dx`, `dy` pixels.
@@ -120,9 +139,74 @@ pub fn scroll(amount: i32) {
     }
 }
 
-/// Shows or hides an on-screen keyboard. On a desktop this toggles Onboard (it never takes focus,
-/// so typing goes to the window underneath). Inside the gamescope session the launcher brings its
-/// own (docs/LINUX.md, phase 4).
+/// Whether the launcher shows its own keyboard for the controller mouse (`type_text` types what
+/// it gives): inside gamescope, where no other on-screen keyboard can be shown over a game.
+pub fn own_keyboard() -> bool {
+    crate::shell::owns_session()
+}
+
+/// The key (Linux input code) and whether Shift is held, for a character on a US keyboard.
+pub fn key_for(c: char) -> Option<(u16, bool)> {
+    const ROWS: [(&str, u16); 3] = [("qwertyuiop", 16), ("asdfghjkl", 30), ("zxcvbnm", 44)];
+    let lower = c.to_ascii_lowercase();
+    if let Some(code) = ROWS.iter().find_map(|(row, first)| row.find(lower).map(|i| first + i as u16)) {
+        return Some((code, c.is_ascii_uppercase()));
+    }
+    Some(match c {
+        '1'..='9' => (c as u16 - '1' as u16 + 2, false),
+        '0' => (11, false),
+        '-' => (12, false),
+        '_' => (12, true),
+        '=' => (13, false),
+        '+' => (13, true),
+        '\'' => (40, false),
+        '"' => (40, true),
+        ',' => (51, false),
+        '.' => (52, false),
+        '/' => (53, false),
+        '?' => (53, true),
+        ';' => (39, false),
+        ':' => (39, true),
+        ' ' => (57, false),
+        '\n' => (28, false),
+        '!' => (2, true),
+        '@' => (3, true),
+        '#' => (4, true),
+        '$' => (5, true),
+        '%' => (6, true),
+        '&' => (8, true),
+        '*' => (9, true),
+        '(' => (10, true),
+        ')' => (11, true),
+        _ => return None,
+    })
+}
+
+/// Types `text` into the window that has the keyboard, through the virtual keyboard.
+/// Characters a US keyboard can't type are skipped.
+pub fn type_text(text: &str) -> qs_platform::Result<()> {
+    let dev =
+        keyboard().ok_or_else(|| qs_platform::Error::Unsupported("the on-screen keyboard needs /dev/uinput".into()))?;
+    for (code, shift) in text.chars().filter_map(key_for) {
+        let mut down = Vec::new();
+        if shift {
+            down.push((EV_KEY, KEY_LEFTSHIFT, 1));
+        }
+        down.push((EV_KEY, code, 1));
+        send_to(Some(dev), &down);
+        let mut up = vec![(EV_KEY, code, 0)];
+        if shift {
+            up.push((EV_KEY, KEY_LEFTSHIFT, 0));
+        }
+        send_to(Some(dev), &up);
+        // Programs read key events in batches; a short gap keeps every press separate.
+        std::thread::sleep(std::time::Duration::from_millis(8));
+    }
+    Ok(())
+}
+
+/// Shows or hides an on-screen keyboard on a desktop: Onboard (it never takes focus, so typing
+/// goes to the window underneath). Inside gamescope the launcher shows its own (`own_keyboard`).
 pub fn toggle_keyboard() -> qs_platform::Result<()> {
     use qs_platform::Error;
     use std::process::{Command, Stdio};
@@ -134,4 +218,22 @@ pub fn toggle_keyboard() -> qs_platform::Result<()> {
         Command::new("onboard").stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(drop)
     };
     result.map(drop).map_err(|_| Error::Unsupported("install Onboard for an on-screen keyboard".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::key_for;
+
+    #[test]
+    fn characters_map_to_us_keys() {
+        assert_eq!(key_for('q'), Some((16, false)));
+        assert_eq!(key_for('L'), Some((38, true)));
+        assert_eq!(key_for('m'), Some((50, false)));
+        assert_eq!(key_for('1'), Some((2, false)));
+        assert_eq!(key_for('9'), Some((10, false)));
+        assert_eq!(key_for('0'), Some((11, false)));
+        assert_eq!(key_for('&'), Some((8, true)));
+        assert_eq!(key_for('@'), Some((3, true)));
+        assert_eq!(key_for('é'), None);
+    }
 }

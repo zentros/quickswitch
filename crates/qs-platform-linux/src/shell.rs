@@ -1,26 +1,56 @@
-//! What a full-screen launcher needs from the session. Inside gamescope (phase 4) the launcher
-//! is the main app and gamescope decides what is shown, so placement is mostly focus; on a
-//! regular desktop these do nothing yet.
+//! What a full-screen launcher needs from the session. Inside gamescope the launcher is the main
+//! app and gamescope shows one window at a time, so "placing" the launcher means asking gamescope
+//! to show it (see `x11.rs`); on a desktop the window manager places it.
 
-use crate::desktop::WindowId;
+use crate::desktop::{self, WindowId};
+use crate::x11::x;
 use std::path::{Path, PathBuf};
 
 /// gamescope (or the desktop) places the launcher's window; it just asks for full screen.
 pub const PLACES_WINDOW: bool = false;
 
-pub fn place_full(_w: WindowId, _topmost: bool) {}
+/// Whether the launcher is the session (it runs inside gamescope): leaving it for the desktop
+/// means ending the session.
+pub fn owns_session() -> bool {
+    x().is_some_and(|x| x.gamescope)
+}
+
+/// Shows the launcher.
+pub fn place_full(w: WindowId, _topmost: bool) {
+    desktop::focus(w);
+}
 
 pub fn drop_topmost(_w: WindowId) {}
 
-pub fn place_behind(_w: WindowId, _under: Option<WindowId>) {}
+/// The launcher stays behind `under`: gamescope falls back to it if the game's windows go away.
+pub fn place_behind(_w: WindowId, under: Option<WindowId>) {
+    match under {
+        Some(u) => {
+            desktop::focus(u);
+        }
+        None => release(),
+    }
+}
 
-pub fn send_to_back(_w: WindowId) {}
+/// Lets another program's window come up (a store's dialog).
+pub fn send_to_back(_w: WindowId) {
+    release();
+}
 
 pub fn fills_monitor(_w: WindowId) -> bool {
     true
 }
 
-pub fn hide(_w: WindowId) {}
+/// Gets out of the way: gamescope shows the newest window instead (a game, a store's dialog).
+pub fn hide(_w: WindowId) {
+    release();
+}
+
+fn release() {
+    if let Some(x) = x() {
+        x.release();
+    }
+}
 
 /// Opens a link (`steam://...`) with the program registered for it.
 pub fn open_uri(uri: &str) -> Result<(), String> {

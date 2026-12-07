@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=QS Launcher
+Comment=Console-like game launcher with Quick Resume, in gamescope
+Exec=qs-launcher-session
+Type=Application
+DesktopNames=gamescope

@@ -69,9 +69,10 @@ pub fn client_rect_on_screen(_w: WindowId) -> Option<RECT> {
     None
 }
 
-/// Phase 5: a frame of the game, taken through gamescope before freezing.
-pub fn capture_window(_w: WindowId) -> Option<Shot> {
-    None
+/// A window's pixels (the Guide panel and Quick Resume show a game's last frame).
+pub fn capture_window(w: WindowId) -> Option<Shot> {
+    let (width, height, rgba) = crate::x11::x()?.capture(w as u32)?;
+    Some(Shot { width, height, rgba })
 }
 
 /// Under gamescope every game is full screen.

@@ -368,6 +368,8 @@ struct App {
     grid_first: f32,
     /// The key the on-screen keyboard's focus is on (row, column).
     kb: (usize, usize),
+    /// What the keyboard has typed for another program's window (`Mode::Typing`).
+    typed: String,
     /// Last brightness set from the menus (the screen keeps it).
     brightness: f32,
     devices: crate::shell::Devices,
@@ -885,6 +887,7 @@ impl App {
         }
         match self.mode.clone() {
             Mode::Away | Mode::Resuming { .. } => {}
+            Mode::Typing { .. } => self.keyboard_button(b),
             Mode::Launching { .. } => match b {
                 Button::B => self.shell.cancel_launch(),
                 Button::X => self.spawn(|s| s.show_store()),
@@ -917,7 +920,36 @@ impl App {
         }
     }
 
+    fn typing(&self) -> bool {
+        matches!(self.mode, Mode::Typing { .. })
+    }
+
+    /// Leaves the keyboard: for the search, or (typing into another window) back to it, typing
+    /// `text` there.
+    fn close_keyboard(&mut self, text: Option<String>) {
+        if self.typing() {
+            self.spawn(move |s| s.finish_typing(text));
+        } else {
+            self.overlay = Overlay::None;
+        }
+    }
+
     fn type_key(&mut self, key: &str) {
+        if self.typing() {
+            match key {
+                "Space" => self.typed.push(' '),
+                "Delete" => {
+                    self.typed.pop();
+                }
+                "Clear" => self.typed.clear(),
+                "Done" => {
+                    let text = std::mem::take(&mut self.typed);
+                    self.close_keyboard(Some(text));
+                }
+                k => self.typed.push_str(k),
+            }
+            return;
+        }
         match key {
             "Space" => self.query.push(' '),
             "Delete" => {
@@ -944,7 +976,7 @@ impl App {
             }
             Button::X => self.type_key("Delete"),
             Button::Y => self.type_key("Space"),
-            Button::B | Button::Menu => self.overlay = Overlay::None,
+            Button::B | Button::Menu => self.close_keyboard(None),
             _ => {}
         }
     }
@@ -1943,17 +1975,26 @@ impl App {
         // What's typed so far.
         let field = Rect::from_min_size(card.min + vec2(24.0 * s, 24.0 * s), vec2(w - 48.0 * s, 56.0 * s));
         p.rect_filled(field, 14.0 * s, with_alpha(Color32::from_white_alpha(20), k));
+        // The Library search, or (typing into another program's window) plain text.
+        let typing = self.typing();
+        let (text, hint, note) = if typing {
+            (&self.typed, "Type, then Done", "Done types it into the window".to_string())
+        } else {
+            (&self.query, "Type a game's name", format!("{} found", self.grid.len()))
+        };
+        if !typing {
+            p.text(
+                field.left_center() + vec2(20.0 * s, 0.0),
+                Align2::LEFT_CENTER,
+                I_SEARCH,
+                font(18.0 * s, "icons"),
+                with_alpha(DIM, k),
+            );
+        }
+        let shown = if text.is_empty() { hint.to_string() } else { format!("{text}|") };
+        let c = if text.is_empty() { DIM } else { TEXT };
         p.text(
-            field.left_center() + vec2(20.0 * s, 0.0),
-            Align2::LEFT_CENTER,
-            I_SEARCH,
-            font(18.0 * s, "icons"),
-            with_alpha(DIM, k),
-        );
-        let shown = if self.query.is_empty() { "Type a game's name".to_string() } else { format!("{}|", self.query) };
-        let c = if self.query.is_empty() { DIM } else { TEXT };
-        p.text(
-            field.left_center() + vec2(54.0 * s, 0.0),
+            field.left_center() + vec2(if typing { 20.0 } else { 54.0 } * s, 0.0),
             Align2::LEFT_CENTER,
             shown,
             font(22.0 * s, "ui"),
@@ -1962,7 +2003,7 @@ impl App {
         p.text(
             field.right_center() - vec2(20.0 * s, 0.0),
             Align2::RIGHT_CENTER,
-            format!("{} found", self.grid.len()),
+            note,
             font(15.0 * s, "ui"),
             with_alpha(DIM, k),
         );
@@ -2490,6 +2531,9 @@ impl eframe::App for App {
             self.sel = 0;
             self.armed = None;
             self.finishing = false;
+            if matches!(was, Mode::Typing { .. }) {
+                self.overlay = Overlay::None;
+            }
             match &mode {
                 Mode::Home => {
                     self.overlay = Overlay::None;
@@ -2503,6 +2547,11 @@ impl eframe::App for App {
                 Mode::Panel { id } => {
                     let id = *id;
                     self.load_frame(id);
+                }
+                Mode::Typing { .. } => {
+                    self.typed.clear();
+                    self.kb = (1, 0);
+                    self.open_overlay(Overlay::Keyboard);
                 }
                 Mode::Resuming { from_panel: true, .. } => {
                     // Continue from the open panel: run the panel animation backwards.
@@ -2603,7 +2652,7 @@ impl eframe::App for App {
         let mut clicks: Vec<(Rect, Click)> = Vec::new();
         self.tile_rects.clear();
         match self.mode.clone() {
-            Mode::Home | Mode::Away => {
+            Mode::Home | Mode::Away | Mode::Typing { .. } => {
                 match self.screen {
                     Screen::Home => self.home(ui, &p, r, s, &mut clicks),
                     Screen::Library => self.library(ui, &p, r, s, &mut clicks),
@@ -2676,7 +2725,9 @@ impl eframe::App for App {
                     }
                 }
                 Click::Dismiss => {
-                    if self.overlay != Overlay::None {
+                    if self.typing() {
+                        self.close_keyboard(None);
+                    } else if self.overlay != Overlay::None {
                         self.overlay = Overlay::None;
                     }
                 }
@@ -2847,6 +2898,10 @@ pub fn run() {
                     // buttons that follow must keep flowing.
                     let s = s.clone();
                     std::thread::spawn(move || s.guide());
+                } else if b == Button::Y && s.pointer() {
+                    // The controller mouse's keyboard, where the system has none (gamescope).
+                    let s = s.clone();
+                    std::thread::spawn(move || s.start_typing());
                 } else if s.wants_input() {
                     let _ = ui_tx.send((b, Instant::now()));
                     repaint();
@@ -2992,6 +3047,7 @@ pub fn run() {
                 tint: [ACCENT.r() as f32, ACCENT.g() as f32, ACCENT.b() as f32],
                 t0: now,
                 finishing: false,
+                typed: String::new(),
             }))
         }),
     );

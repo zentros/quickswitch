@@ -1,7 +1,8 @@
-//! Windows, focus and process groups on Linux. Window management happens inside gamescope
-//! through X11 properties (docs/LINUX.md §3, phase 4); until then these report no windows, and
-//! everything else works per process.
+//! Windows, focus and process groups on Linux. Windows and focus go through X11: gamescope's
+//! focus properties inside the gamescope session, the window manager's on a desktop (see
+//! `x11.rs`). Without an X server there are no windows, and everything else works per process.
 
+use crate::x11::x;
 use qs_platform::{Error, ProcKey, Result};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -9,54 +10,64 @@ use std::time::Duration;
 /// An X11 window id, stored as an integer like a Windows HWND.
 pub type WindowId = isize;
 
-/// The window in front: (pid, window, title). Phase 4.
+fn xid(w: WindowId) -> u32 {
+    w as u32
+}
+
+/// The window in front: (pid, window, title).
 pub fn foreground() -> Option<(u32, WindowId, String)> {
-    None
+    let x = x()?;
+    let w = x.focused()?;
+    Some((x.pid(w)?, w as WindowId, x.title(w)))
 }
 
-pub fn window_title(_w: WindowId) -> String {
-    String::new()
+pub fn window_title(w: WindowId) -> String {
+    x().map(|x| x.title(xid(w))).unwrap_or_default()
 }
 
-pub fn window_pid(_w: WindowId) -> Option<u32> {
-    None
+pub fn window_pid(w: WindowId) -> Option<u32> {
+    x()?.pid(xid(w))
 }
 
-pub fn is_window(_w: WindowId) -> bool {
-    false
+pub fn is_window(w: WindowId) -> bool {
+    x().and_then(|x| x.mapped(xid(w))).is_some()
 }
 
-pub fn is_visible(_w: WindowId) -> bool {
-    false
+pub fn is_visible(w: WindowId) -> bool {
+    x().and_then(|x| x.mapped(xid(w))).unwrap_or(false)
 }
 
-/// Visible top-level windows of `pids`, front first. Phase 4.
-pub fn visible_windows(_pids: &[u32]) -> Vec<WindowId> {
-    Vec::new()
+/// Visible top-level windows of `pids`, front first.
+pub fn visible_windows(pids: &[u32]) -> Vec<WindowId> {
+    let Some(x) = x() else { return Vec::new() };
+    x.windows().into_iter().filter(|w| pids.contains(&w.2)).map(|w| w.0 as WindowId).collect()
 }
 
 /// There is no taskbar in the gamescope session.
 pub fn set_taskbar_visible(_show: bool) {}
 
-/// Top-level windows with their pids, front first. Phase 4.
+/// Top-level windows with their pids, front first.
 pub fn top_windows() -> Vec<(WindowId, u32)> {
-    Vec::new()
+    let Some(x) = x() else { return Vec::new() };
+    x.windows().into_iter().filter(|w| w.2 != 0).map(|w| (w.0 as WindowId, w.2)).collect()
 }
 
+/// gamescope shows one window at a time, so a game's windows never need hiding.
 pub fn hide_windows(_pids: &[u32], _timeout: Duration) -> Vec<WindowId> {
     Vec::new()
 }
 
 pub fn show_windows(_windows: &[WindowId]) {}
 
-pub fn focus(_w: WindowId) -> bool {
-    false
+/// Puts a window on screen (gamescope) or in front (desktop).
+pub fn focus(w: WindowId) -> bool {
+    x().is_some_and(|x| x.focus(xid(w)))
 }
 
 pub fn allow_any_foreground() {}
 
-pub fn focus_process(_pids: &[u32]) -> bool {
-    false
+pub fn focus_process(pids: &[u32]) -> bool {
+    visible_windows(pids).first().is_some_and(|w| focus(*w))
 }
 
 /// The program a process runs.

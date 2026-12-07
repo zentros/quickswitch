@@ -1,0 +1,216 @@
+//! The gamescope session end to end (docs/LINUX.md §3, phase 4): QS Launcher runs inside a real
+//! gamescope with two games in its library, a virtual Xbox controller drives it, and gamescope's
+//! own `GAMESCOPE_FOCUSED_WINDOW` says what is on screen at every step: Home, a game, the Guide
+//! panel (with the game frozen), back into the game, a second game, switching between them, and
+//! closing one.
+//!
+//! Runs when `QS_GAMESCOPE_LAUNCHER` names the launcher, `QS_GAMESCOPE_GAME` an X11 program to use
+//! as both games, and `DISPLAY` is gamescope's Xwayland (CI starts gamescope headless in a
+//! container); skipped otherwise.
+#![cfg(target_os = "linux")]
+
+mod common;
+
+use common::*;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
+use x11rb::rust_connection::RustConnection;
+
+struct Kill(Child);
+
+impl Drop for Kill {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+struct Gs {
+    c: RustConnection,
+    root: u32,
+    focused: u32,
+    focusable: u32,
+}
+
+impl Gs {
+    fn connect() -> Gs {
+        let (c, screen) = x11rb::connect(None).expect("connect to gamescope's Xwayland");
+        let root = c.setup().roots[screen].root;
+        let atom = |n: &str| c.intern_atom(true, n.as_bytes()).unwrap().reply().unwrap().atom;
+        let (focused, focusable) = (atom("GAMESCOPE_FOCUSED_WINDOW"), atom("GAMESCOPE_FOCUSABLE_WINDOWS"));
+        assert!(focusable != 0, "DISPLAY isn't gamescope's");
+        Gs { c, root, focused, focusable }
+    }
+
+    fn card32(&self, prop: u32) -> Vec<u32> {
+        let r = self.c.get_property(false, self.root, prop, AtomEnum::ANY, 0, 1 << 16).unwrap().reply().unwrap();
+        r.value32().map(Iterator::collect).unwrap_or_default()
+    }
+
+    /// The process whose window gamescope shows.
+    fn shown_pid(&self) -> Option<u32> {
+        let w = *self.card32(self.focused).first()?;
+        self.card32(self.focusable).chunks_exact(3).find(|t| t[0] == w).map(|t| t[2])
+    }
+}
+
+fn wait_until<T>(what: &str, secs: u64, mut f: impl FnMut() -> Option<T>) -> T {
+    let t0 = Instant::now();
+    loop {
+        if let Some(v) = f() {
+            return v;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(secs), "timed out waiting for: {what}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn exe(pid: u32) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+}
+
+/// Whether the process's cgroup is frozen.
+fn frozen(pid: u32) -> bool {
+    let Ok(cg) = std::fs::read_to_string(format!("/proc/{pid}/cgroup")) else { return false };
+    let path = cg.lines().find_map(|l| l.strip_prefix("0::")).unwrap_or("/").to_string();
+    std::fs::read_to_string(format!("/sys/fs/cgroup{path}/cgroup.events")).is_ok_and(|e| e.contains("frozen 1"))
+}
+
+/// Gone, or a zombie waiting for its parent.
+fn ended(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .map_or(true, |s| s.rsplit_once(')').is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')))
+}
+
+const HAT_X: u16 = 0x10;
+const HAT_Y: u16 = 0x11;
+
+fn press(pad: &mut File, what: &str) {
+    let (kind, code, value) = match what {
+        "A" => (EV_KEY, BTN_SOUTH, 1),
+        "B" => (EV_KEY, BTN_EAST, 1),
+        "Guide" => (EV_KEY, BTN_MODE, 1),
+        "Down" => (EV_ABS, HAT_Y, 1),
+        "Right" => (EV_ABS, HAT_X, 1),
+        _ => panic!("no button {what}"),
+    };
+    eprintln!("press {what}");
+    emit(pad, &[(kind, code, value)]);
+    std::thread::sleep(Duration::from_millis(90));
+    emit(pad, &[(kind, code, 0)]);
+    std::thread::sleep(Duration::from_millis(400));
+}
+
+/// Lets an animation (zoom, panel slide) finish before the next press.
+fn settle() {
+    std::thread::sleep(Duration::from_millis(1500));
+}
+
+#[test]
+fn launcher_runs_the_gamescope_session() {
+    let (Some(bin), Some(game)) = (std::env::var_os("QS_GAMESCOPE_LAUNCHER"), std::env::var_os("QS_GAMESCOPE_GAME"))
+    else {
+        return eprintln!("skipped: QS_GAMESCOPE_LAUNCHER and QS_GAMESCOPE_GAME aren't set");
+    };
+    let gs = Gs::connect();
+    let dir = std::env::temp_dir().join(format!("qs-gamescope-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (one, two) = (dir.join("games/one/game"), dir.join("games/two/game"));
+    for exe in [&one, &two] {
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::copy(&game, exe).unwrap();
+    }
+    let config = dir.join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("library.toml"),
+        format!(
+            "[[game]]\ntitle = \"Alpha Test\"\nexe = \"{}\"\n\n[[game]]\ntitle = \"Bravo Test\"\nexe = \"{}\"\n",
+            one.display(),
+            two.display()
+        ),
+    )
+    .unwrap();
+
+    let Some(mut pad) = virtual_pad() else {
+        return skip("/dev/uinput isn't writable");
+    };
+    let launcher = Kill(
+        Command::new(&bin)
+            .env("QS_CONFIG_DIR", &config)
+            .env("QS_STATE_DIR", dir.join("state"))
+            .env("QS_NO_STORES", "1")
+            .spawn()
+            .expect("start the launcher"),
+    );
+    let me = launcher.0.id();
+    let is = |p: &Path, pid: u32| exe(pid).is_some_and(|e| e == p);
+
+    wait_until("Home on screen", 60, || (gs.shown_pid() == Some(me)).then_some(()));
+    // The launcher finds the controller through udev.
+    std::thread::sleep(Duration::from_secs(3));
+
+    // Home: A on the first Quick pick starts Alpha.
+    press(&mut pad, "A");
+    let alpha = wait_until("Alpha on screen", 60, || gs.shown_pid().filter(|p| is(&one, *p)));
+    settle();
+
+    // Guide: the panel over Alpha, frozen; B goes back into it.
+    press(&mut pad, "Guide");
+    wait_until("the Guide panel over Alpha", 15, || (gs.shown_pid() == Some(me)).then_some(()));
+    wait_until("Alpha frozen", 10, || frozen(alpha).then_some(()));
+    settle();
+    press(&mut pad, "B");
+    wait_until("back in Alpha", 15, || (gs.shown_pid() == Some(alpha)).then_some(()));
+    wait_until("Alpha running", 10, || (!frozen(alpha)).then_some(()));
+    settle();
+
+    // Guide → Home (second item), then the second Quick pick starts Bravo; Alpha stays frozen.
+    press(&mut pad, "Guide");
+    wait_until("the Guide panel again", 15, || (gs.shown_pid() == Some(me)).then_some(()));
+    settle();
+    press(&mut pad, "Down");
+    press(&mut pad, "A");
+    settle();
+    assert_eq!(gs.shown_pid(), Some(me), "Home should be on screen");
+    press(&mut pad, "Down");
+    press(&mut pad, "Right");
+    press(&mut pad, "A");
+    let bravo = wait_until("Bravo on screen", 60, || gs.shown_pid().filter(|p| is(&two, *p)));
+    assert!(frozen(alpha), "Alpha should stay frozen while Bravo plays");
+    settle();
+
+    // Guide over Bravo → "Switch to Alpha" (fourth item): Alpha comes back, Bravo freezes.
+    press(&mut pad, "Guide");
+    wait_until("the Guide panel over Bravo", 15, || (gs.shown_pid() == Some(me)).then_some(()));
+    settle();
+    for _ in 0..3 {
+        press(&mut pad, "Down");
+    }
+    press(&mut pad, "A");
+    wait_until("switched to Alpha", 20, || (gs.shown_pid() == Some(alpha)).then_some(()));
+    wait_until("Bravo frozen", 10, || frozen(bravo).then_some(()));
+    assert!(!frozen(alpha), "Alpha should run");
+    settle();
+
+    // Guide → Close (third item, pressed twice to confirm): Alpha ends and Home comes back.
+    press(&mut pad, "Guide");
+    wait_until("the Guide panel over Alpha", 15, || (gs.shown_pid() == Some(me)).then_some(()));
+    settle();
+    press(&mut pad, "Down");
+    press(&mut pad, "Down");
+    press(&mut pad, "A");
+    press(&mut pad, "A");
+    wait_until("Alpha closed", 15, || ended(alpha).then_some(()));
+    wait_until("Home after closing", 15, || (gs.shown_pid() == Some(me)).then_some(()));
+    assert!(!ended(bravo), "Bravo should still be there, frozen");
+    drop(launcher);
+    for pid in [alpha, bravo] {
+        // SAFETY: plain syscall.
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    }
+}

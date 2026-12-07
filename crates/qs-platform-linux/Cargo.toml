@@ -11,6 +11,7 @@ qs-core.workspace = true
 qs-platform.workspace = true
 libc.workspace = true
 gilrs = "0.11"
+x11rb = "0.13"
 
 [lints]
 workspace = true
