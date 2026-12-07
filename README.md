@@ -94,102 +94,17 @@ from a sample library, with original cover art (`scripts/preview/`).
 
 ## How it works
 
-### A game's life
+A game is never closed to switch away from it: it's paused in place, its memory moves to disk
+while it waits, and it's loaded back before it continues. Every step is written to a crash-safe
+journal first, so if anything crashes, the next start resumes the game.
 
-A game is never closed to switch away from it. It's paused in place, its memory moves to disk
-while it waits, and it's loaded back before it continues.
+<p align="center"><img src="docs/images/lifecycle.svg" alt="A game's life: Playing, Frozen, On disk, Hibernated" width="100%"></p>
 
-```mermaid
-stateDiagram-v2
-    direction LR
-    [*] --> Playing: start from QuickSwitch,<br/>QS Launcher or a shortcut
-    Playing --> Frozen: Alt+F5, Guide,<br/>another game, sleep
-    Frozen --> Evicted: RAM gets tight<br/>(or right away)
-    Frozen --> Playing: resume
-    Evicted --> Playing: prefetch, then resume
-    Frozen --> Hibernated: Power off and<br/>keep my games
-    Evicted --> Hibernated
-    Hibernated --> Frozen: PC turned on
-    Playing --> [*]: quit
-```
+<p align="center"><img src="docs/images/freeze-resume.svg" alt="The steps of freezing and resuming, with the Windows and Linux tools for each" width="100%"></p>
 
-### Freezing and resuming
+<p align="center"><img src="docs/images/platform.svg" alt="Architecture: the apps, qs-engine, qs-library, qs-platform and the Windows and Linux backends" width="100%"></p>
 
-Every step is written to a crash-safe journal first, so a game is never left frozen by accident:
-if anything crashes, the next start resumes it.
-
-```mermaid
-sequenceDiagram
-    autonumber
-    actor You
-    participant App as QuickSwitch / QS Launcher
-    participant Engine as qs-engine
-    participant OS as Windows / Linux
-    participant Game
-
-    You->>App: Alt+F5 or Guide
-    App->>Engine: freeze
-    Engine->>OS: capture the last frame
-    Engine->>OS: mute the game's sound
-    Engine->>OS: suspend every process of the game
-    OS-->>Game: paused: no CPU, no GPU work
-    Engine->>OS: move its memory to disk
-    Note over Game: Frozen, using no CPU and almost no RAM
-    You->>App: Resume
-    App->>OS: cover the screen with the last frame
-    Engine->>OS: load the memory back (prefetch)
-    Engine->>OS: resume the processes, unmute
-    OS-->>Game: running from the same frame
-    App->>You: the cover fades, you're playing
-```
-
-### One engine, two systems
-
-The apps never call the operating system directly. A platform layer gives both systems the same
-interface, built on each one's native tools.
-
-```mermaid
-flowchart TB
-    subgraph apps["Apps"]
-        tray["QuickSwitch<br/><i>tray app</i>"]
-        launcher["QS Launcher<br/><i>console mode</i>"]
-        cli["qs<br/><i>command line</i>"]
-    end
-    engine["qs-engine<br/>freeze · resume · memory manager · sleep · journal"]
-    library["qs-library<br/>Steam · Epic · GOG · Lutris · Heroic · your games"]
-    platform{{"qs-platform<br/>one interface"}}
-    subgraph win["Windows backend"]
-        w1["NtSuspendProcess<br/>per process"]
-        w2["Working-set trim<br/>→ pagefile"]
-        w3["PrefetchVirtualMemory"]
-        w4["WASAPI mute · GDI capture<br/>Job Objects · hibernate"]
-    end
-    subgraph lin["Linux backend"]
-        l1["cgroup v2 freezer<br/>whole game at once"]
-        l2["memory.reclaim<br/>→ swap"]
-        l3["process_madvise<br/>MADV_WILLNEED"]
-        l4["PipeWire mute · X11 capture<br/>systemd scopes · logind"]
-    end
-    tray --> engine
-    launcher --> engine
-    launcher --> library
-    cli --> engine
-    engine --> platform
-    platform --> win
-    platform --> lin
-```
-
-### How fast
-
-Measured on Windows 11 with a test game holding 313 MiB:
-
-```mermaid
-xychart-beta
-    title "Time to freeze, move to disk and resume (ms, lower is better)"
-    x-axis ["Freeze", "Move 313 MiB to disk", "Resume"]
-    y-axis "milliseconds" 0 --> 100
-    bar [13, 80, 20]
-```
+<p align="center"><img src="docs/images/timings.svg" alt="Freeze 13 ms, move 313 MiB to disk 80 ms, resume 20 ms" width="100%"></p>
 
 | Tier | What happens | Survives | Status |
 |---|---|---|---|
@@ -234,16 +149,7 @@ Then, to boot straight into the launcher like a console:
 sudo qs-launcher-setup         # sudo qs-launcher-setup --off to undo
 ```
 
-```mermaid
-flowchart LR
-    boot(["PC turns on"]) --> dm["Display manager<br/>SDDM · GDM · LightDM · greetd<br/>signs you in automatically"]
-    dm --> session["qs-launcher-session"]
-    session --> gs["gamescope<br/>one full-screen app at a time"]
-    gs --> ql["QS Launcher"]
-    ql -- "A on a game" --> game["Game in its own systemd scope<br/>native, Proton (umu) or Wine"]
-    game -- "Guide" --> ql
-    ql -- "Return to desktop" --> login(["Login screen:<br/>pick your desktop"])
-```
+<p align="center"><img src="docs/images/linux-boot.svg" alt="Boot: PC turns on, display manager, gamescope, QS Launcher, your game" width="100%"></p>
 
 Without a display manager, `qs-launcher-setup` signs you in on the first console and starts the
 session from there. Without `qs-launcher-setup`, pick **QS Launcher** on the login screen.
@@ -437,6 +343,8 @@ powershell -File scripts\e2e-memory.ps1    # memory manager under real memory pr
 - **Previews:** `scripts/preview.sh <QSLauncher> out.png [home|library|options|compat|tools|files]`
   (Linux, needs `xvfb-run`) and `scripts\preview.ps1` (Windows) render a screen with the sample
   library. CI renders them on every push (artifact `launcher-preview-linux`).
+- **README images:** the screenshots come from those renders; `docs/images/diagrams.py` draws the
+  diagrams and `scripts/preview/make-covers.py` the sample games' covers.
 - **CI** runs the tests on Windows and Linux, drives QS Launcher inside a headless gamescope with a
   virtual controller, tests PipeWire and sleep handling, and builds, installs and removes each
   Linux package.
