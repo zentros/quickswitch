@@ -1444,6 +1444,10 @@ impl App {
         self.files = list_dir(&dir);
         self.files_dir = dir;
         self.open_overlay(Overlay::Files);
+        // On the first entry, not on Up a folder.
+        if self.files.len() > 1 && self.files[0].0 == ".." {
+            self.sel = 1;
+        }
     }
 
     /// B in the file browser: back to Settings, on Add a game.
