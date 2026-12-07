@@ -75,13 +75,28 @@ fn dump() {
         let tag: Vec<u32> = tag.value32().map(Iterator::collect).unwrap_or_default();
         eprintln!("window {:x} app {:x} pid {} tag {:x?} exe {:?}", t[0], t[1], t[2], tag, exe(t[2]));
     }
+    // A picture of what gamescope shows, for the CI artifact (PPM: no image library needed).
+    if let (Some(out), Some(&w)) = (std::env::var_os("QS_GAMESCOPE_SHOTS"), gs.card32(gs.focused).first()) {
+        let g = gs.c.get_geometry(w).unwrap().reply().unwrap();
+        let img =
+            gs.c.get_image(x11rb::protocol::xproto::ImageFormat::Z_PIXMAP, w, 0, 0, g.width, g.height, !0)
+                .unwrap()
+                .reply();
+        if let Ok(img) = img {
+            let mut ppm = format!("P6 {} {} 255\n", g.width, g.height).into_bytes();
+            for px in img.data.chunks_exact(4) {
+                ppm.extend_from_slice(&[px[2], px[1], px[0]]);
+            }
+            let path = Path::new(&out).join(format!("shown-{w:x}.ppm"));
+            let _ = std::fs::create_dir_all(&out);
+            let _ = std::fs::write(&path, ppm);
+            eprintln!("saved {}", path.display());
+        }
+    }
     if let Some(dir) = STATE.get() {
         for f in ["activity.log", "crash.log"] {
             if let Ok(log) = std::fs::read_to_string(dir.join(f)) {
-                eprintln!(
-                    "--- {f}
-{log}"
-                );
+                eprintln!("--- {f}\n{log}");
             }
         }
     }

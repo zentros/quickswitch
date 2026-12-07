@@ -84,7 +84,8 @@ jobs:
         run: |
           sh -n scripts/linux/qs-launcher-session
           sudo apt-get install -y -q x11-apps
-          docker run -d --name gamescope --privileged --pid=host --network=host --ipc=host             -v /tmp/.X11-unix:/tmp/.X11-unix archlinux:latest sh -c '
+          docker run -d --name gamescope --privileged --pid=host --network=host --ipc=host \
+            -v /tmp/.X11-unix:/tmp/.X11-unix archlinux:latest sh -c '
               pacman -Syu --noconfirm --needed gamescope vulkan-swrast xorg-xhost > /tmp/pacman.log 2>&1 || { cat /tmp/pacman.log; exit 1; }
               pacman -Q gamescope
               mkdir -p -m 700 /tmp/rt
@@ -98,10 +99,20 @@ jobs:
           docker logs gamescope 2>&1 | tail -30
           display=$(docker exec gamescope cat /tmp/rt/display)
           echo "gamescope's Xwayland is $display"
-          systemd-run --user --scope --quiet env DISPLAY="$display"             QS_GAMESCOPE_LAUNCHER="$PWD/target/debug/QSLauncher" QS_GAMESCOPE_GAME=/usr/bin/xeyes             cargo test -p qs-platform-linux --test gamescope -- --nocapture
+          systemd-run --user --scope --quiet env DISPLAY="$display" \
+            QS_GAMESCOPE_LAUNCHER="$PWD/target/debug/QSLauncher" QS_GAMESCOPE_GAME=/usr/bin/xeyes \
+            QS_GAMESCOPE_SHOTS="$PWD/gamescope-shots" \
+            cargo test -p qs-platform-linux --test gamescope -- --nocapture
       - name: gamescope log (Linux, on failure)
         if: runner.os == 'Linux' && failure()
         run: docker logs gamescope 2>&1 | tail -200 || true
+      - name: Upload what gamescope showed (Linux, on failure)
+        if: runner.os == 'Linux' && failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: gamescope-shots
+          path: gamescope-shots/
+          if-no-files-found: ignore
       - name: Upload the rendering (Linux)
         if: runner.os == 'Linux'
         uses: actions/upload-artifact@v7

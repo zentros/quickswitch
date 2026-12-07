@@ -103,6 +103,8 @@ pub fn spawn(tx: Sender<Button>, wake: impl Fn() + Send + 'static) {
         .spawn(move || {
             let mut prev = [0u16; SLOTS as usize];
             let mut connected = [true; SLOTS as usize];
+            // Connected as last logged.
+            let mut seen = [false; SLOTS as usize];
             let mut last_probe = Instant::now();
             let mut repeat: Option<(u16, Instant)> = None;
             let mut combo_since: Option<Instant> = None;
@@ -121,6 +123,14 @@ pub fn spawn(tx: Sender<Button>, wake: impl Fn() + Send + 'static) {
                         continue;
                     }
                     let pad = pads.read(slot);
+                    if pad.is_some() != seen[i] {
+                        seen[i] = pad.is_some();
+                        eprintln!(
+                            "QS Launcher: controller {} {}",
+                            slot + 1,
+                            if pad.is_some() { "connected" } else { "disconnected" }
+                        );
+                    }
                     connected[i] = pad.is_some();
                     let now = pad.as_ref().map_or(0, held);
                     let pressed = now & !prev[i];
