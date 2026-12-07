@@ -5,6 +5,9 @@
 use crate::desktop::WindowId;
 use std::path::{Path, PathBuf};
 
+/// gamescope (or the desktop) places the launcher's window; it just asks for full screen.
+pub const PLACES_WINDOW: bool = false;
+
 pub fn place_full(_w: WindowId, _topmost: bool) {}
 
 pub fn drop_topmost(_w: WindowId) {}
@@ -74,16 +77,39 @@ pub fn local_time() -> (u8, u8) {
 }
 
 /// Folders to look for the launcher's fonts in, most preferred first (docs/LINUX.md §1.2):
-/// the launcher's own font folder, then a Windows install on another drive.
+/// the launcher's own font folder, a Windows install on a mounted drive (dual boot), then the
+/// user's and the system's font folders (Segoe in any of them is used as is).
 pub fn font_dirs() -> Vec<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let data =
+        std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).or_else(|| home.as_ref().map(|h| h.join(".local/share")));
+    let user = std::env::var("USER").unwrap_or_default();
     let mut dirs = Vec::new();
-    let data = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")));
-    if let Some(d) = data {
+    if let Some(d) = &data {
         dirs.push(d.join("qs-launcher/fonts"));
     }
+    for mounts in ["/mnt".to_string(), format!("/media/{user}"), format!("/run/media/{user}"), "/media".into()] {
+        dirs.extend(windows_fonts_under(Path::new(&mounts)));
+    }
+    if let Some(d) = &data {
+        dirs.push(d.join("fonts"));
+    }
+    if let Some(h) = &home {
+        dirs.push(h.join(".fonts"));
+    }
+    dirs.push("/usr/local/share/fonts".into());
+    dirs.push("/usr/share/fonts".into());
     dirs
+}
+
+/// `<drive>/Windows/Fonts` for every drive mounted under `mounts`.
+fn windows_fonts_under(mounts: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(mounts) else { return Vec::new() };
+    entries
+        .flatten()
+        .flat_map(|e| ["Windows/Fonts", "WINDOWS/Fonts"].map(|f| e.path().join(f)))
+        .filter(|p| p.is_dir())
+        .collect()
 }
 
 #[cfg(test)]

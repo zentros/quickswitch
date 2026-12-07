@@ -1,10 +1,12 @@
 //! Installed games for QS Launcher, from every store on the PC plus games added by hand.
 //!
 //! Sources: Steam (`libraryfolders.vdf` + `appmanifest_*.acf`, cover art from Steam's local
-//! library cache), Epic (`.item` manifests), GOG (registry), and `library.toml` in the config
-//! folder for manual entries and hidden games.
+//! library cache), Epic (`.item` manifests) and GOG (registry) on Windows, Lutris and Heroic on
+//! Linux, and `library.toml` in the config folder for manual entries and hidden games.
 
 pub mod appinfo;
+pub mod heroic;
+pub mod lutris;
 pub mod vdf;
 
 use serde::{Deserialize, Serialize};
@@ -15,6 +17,8 @@ pub enum Source {
     Steam,
     Epic,
     Gog,
+    Lutris,
+    Heroic,
     Manual,
 }
 
@@ -24,6 +28,8 @@ impl Source {
             Source::Steam => "Steam",
             Source::Epic => "Epic",
             Source::Gog => "GOG",
+            Source::Lutris => "Lutris",
+            Source::Heroic => "Heroic",
             Source::Manual => "Added",
         }
     }
@@ -122,11 +128,19 @@ impl UserLibrary {
 pub fn scan(user_library: &Path) -> Vec<Game> {
     let user = UserLibrary::load(user_library);
     let mut games = Vec::new();
-    #[cfg(windows)]
-    {
+    // QS_NO_STORES: only games added by hand (UI previews compare the same library everywhere).
+    if std::env::var_os("QS_NO_STORES").is_none() {
         games.extend(steam::scan());
-        games.extend(epic::scan());
-        games.extend(gog::scan());
+        #[cfg(windows)]
+        {
+            games.extend(epic::scan());
+            games.extend(gog::scan());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            games.extend(lutris::scan());
+            games.extend(heroic::scan());
+        }
     }
     for (i, m) in user.games.iter().enumerate() {
         games.push(Game {
@@ -259,13 +273,30 @@ pub mod steam {
             || n.contains("redistributable")
     }
 
+    #[cfg(windows)]
     pub fn steam_dir() -> Option<PathBuf> {
-        #[cfg(windows)]
         if let Some(p) = reg::string(reg::HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath") {
             return Some(PathBuf::from(p.replace('/', "\\")));
         }
         let default = PathBuf::from(r"C:\Program Files (x86)\Steam");
         default.exists().then_some(default)
+    }
+
+    /// Native Steam (`~/.steam/steam` links to wherever it lives), then the Flatpak and Snap ones.
+    #[cfg(not(windows))]
+    pub fn steam_dir() -> Option<PathBuf> {
+        let home = PathBuf::from(std::env::var_os("HOME")?);
+        linux_dirs(&home).into_iter().find(|d| d.join("steamapps").is_dir())
+    }
+
+    /// Where Steam keeps its files on Linux, most common first.
+    pub fn linux_dirs(home: &Path) -> Vec<PathBuf> {
+        vec![
+            home.join(".steam/steam"),
+            home.join(".local/share/Steam"),
+            home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
+            home.join("snap/steam/common/.local/share/Steam"),
+        ]
     }
 
     /// Pictures from Steam's library cache.

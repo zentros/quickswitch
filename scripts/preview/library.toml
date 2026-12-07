@@ -1,0 +1,24 @@
+# The library shown in UI previews (see scripts/preview.sh and scripts/preview.ps1).
+[[game]]
+title = "Red Planet Racing"
+exe = "/opt/games/rpr/rpr"
+
+[[game]]
+title = "Hollow Keep"
+exe = "/opt/games/hollow/keep"
+
+[[game]]
+title = "Starfall Tactics"
+exe = "/opt/games/starfall/tactics"
+
+[[game]]
+title = "Lantern Bay"
+exe = "/opt/games/lantern/bay"
+
+[[game]]
+title = "Iron Orchard"
+exe = "/opt/games/iron/orchard"
+
+[[game]]
+title = "Paper Skies"
+exe = "/opt/games/paper/skies"

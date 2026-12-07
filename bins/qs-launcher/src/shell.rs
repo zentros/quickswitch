@@ -323,6 +323,12 @@ impl Shell {
         (self.repaint)();
     }
 
+    /// Home without touching the desktop (preview mode: no console mode, no window placement).
+    pub fn preview_home(&self) {
+        self.refresh_soon();
+        self.set_mode(Mode::Home);
+    }
+
     /// Home, full screen, in console mode.
     pub fn show_home(&self) {
         self.refresh_soon();

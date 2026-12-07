@@ -33,6 +33,34 @@ static UI_CTX: OnceLock<egui::Context> = OnceLock::new();
 static GUIDE_KEY: AtomicU32 = AtomicU32::new(0);
 static RESUME_KEY: AtomicU32 = AtomicU32::new(0);
 
+/// Preview mode (`QS_SCREENSHOT=<file.png>`): draws Home for a few seconds, saves a screenshot and
+/// exits, touching nothing else on the PC (no engine handover, shortcuts, taskbar or sign-in
+/// entry). CI uses it to check the UI renders the same on Windows and Linux.
+fn preview() -> Option<&'static std::path::Path> {
+    static PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    PATH.get_or_init(|| std::env::var_os("QS_SCREENSHOT").map(Into::into)).as_deref()
+}
+
+/// Preview mode: once Home has settled, saves a screenshot and exits.
+fn preview_tick(ctx: &egui::Context) {
+    static START: OnceLock<Instant> = OnceLock::new();
+    static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(path) = preview() else { return };
+    if START.get_or_init(Instant::now).elapsed() > Duration::from_secs(5) && !ASKED.swap(true, Ordering::Relaxed) {
+        ctx.request_screenshot(move |img| {
+            let [w, h] = img.resolution();
+            let bytes: Vec<u8> = img.pixels().iter().flat_map(|c| c.to_array()).collect();
+            let saved = image::RgbaImage::from_raw(w as u32, h as u32, bytes).map(|i| i.save(path));
+            if let Some(Ok(())) = saved {
+                std::process::exit(0);
+            }
+            eprintln!("couldn't save the screenshot: {saved:?}");
+            std::process::exit(1);
+        });
+    }
+    ctx.request_repaint();
+}
+
 // ---- Look ----
 
 const BG: Color32 = Color32::from_rgb(7, 9, 15);
@@ -2384,6 +2412,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        preview_tick(&ctx);
         let dt = ctx.input(|i| i.stable_dt).min(0.1);
         if ctx.input(|i| i.viewport().close_requested()) {
             // Alt+F4 steps aside; the launcher keeps running for Guide.
@@ -2665,7 +2694,11 @@ fn register_key(mgr: &Option<GlobalHotKeyManager>, text: &str, id: &AtomicU32) -
 /// Segoe fonts are the fallback). Every family is defined even if a file is missing.
 fn fonts(ctx: &egui::Context) {
     let mut defs = egui::FontDefinitions::default();
-    let dirs = os::shell::font_dirs();
+    // QS_FONT_DIRS replaces the font folders (empty: egui's built-in fonts), for previews.
+    let dirs: Vec<std::path::PathBuf> = match std::env::var_os("QS_FONT_DIRS") {
+        Some(v) => std::env::split_paths(&v).filter(|p| !p.as_os_str().is_empty()).collect(),
+        None => os::shell::font_dirs(),
+    };
     let read = |file: &str| dirs.iter().find_map(|d| std::fs::read(d.join(file)).ok());
     let mut add = |name: &str, files: &[&str]| -> bool {
         match files.iter().find_map(|f| read(f)) {
@@ -2716,7 +2749,8 @@ pub fn run() {
         desktop::set_taskbar_visible(true);
         prev(info);
     }));
-    if !instance::single(r"Local\QS-Launcher-app") {
+    let preview = preview().is_some();
+    if !preview && !instance::single(r"Local\QS-Launcher-app") {
         // Already running: bring it up.
         if let Ok(f) = pipe::connect(&pipe::name(), Duration::from_secs(2)) {
             let mut c = Conn::new(f);
@@ -2726,7 +2760,7 @@ pub fn run() {
         return;
     }
     // The QuickSwitch tray app may be running the engine: it hands over and exits.
-    if !instance::claim(Duration::from_secs(8)) {
+    if !preview && !instance::claim(Duration::from_secs(8)) {
         eprintln!("QuickSwitch didn't hand over the engine");
         return;
     }
@@ -2738,36 +2772,40 @@ pub fn run() {
         }
     };
     let settings = core.lock().unwrap().settings.clone();
-    let _ = autostart::apply(&settings);
-    qs_engine::setup_notifications();
+    if !preview {
+        let _ = autostart::apply(&settings);
+        qs_engine::setup_notifications();
+    }
     let shell = Shell::new(core.clone(), repaint);
 
     let s = shell.clone();
     let s2 = shell.clone();
-    server::spawn(
-        core.clone(),
-        Hooks {
-            show: Box::new(move || s.show_home()),
-            handover: Box::new(move || {
-                s2.restore_desktop();
-                std::process::exit(0)
-            }),
-        },
-    );
-    qs_engine::start_background(core.clone(), repaint);
+    if !preview {
+        server::spawn(
+            core.clone(),
+            Hooks {
+                show: Box::new(move || s.show_home()),
+                handover: Box::new(move || {
+                    s2.restore_desktop();
+                    std::process::exit(0)
+                }),
+            },
+        );
+        qs_engine::start_background(core.clone(), repaint);
 
-    // Console mode: keep the taskbar hidden (Explorer brings it back now and then).
-    let s = shell.clone();
-    std::thread::Builder::new()
-        .name("console".into())
-        .spawn(move || {
-            loop {
-                s.enforce_console();
-                s.watch();
-                std::thread::sleep(Duration::from_millis(1500));
-            }
-        })
-        .expect("spawn console thread");
+        // Console mode: keep the taskbar hidden (Explorer brings it back now and then).
+        let s = shell.clone();
+        std::thread::Builder::new()
+            .name("console".into())
+            .spawn(move || {
+                loop {
+                    s.enforce_console();
+                    s.watch();
+                    std::thread::sleep(Duration::from_millis(1500));
+                }
+            })
+            .expect("spawn console thread");
+    }
 
     // The library (read again when asked), Steam downloads, sound outputs and the controller's battery.
     let s = shell.clone();
@@ -2777,7 +2815,9 @@ pub fn run() {
     // everything else goes to the UI while it is showing.
     let (pad_tx, pad_rx) = channel();
     let (ui_tx, ui_rx) = channel();
-    pad::spawn(pad_tx, || {});
+    if !preview {
+        pad::spawn(pad_tx, || {});
+    }
     let s = shell.clone();
     std::thread::Builder::new()
         .name("input".into())
@@ -2818,17 +2858,23 @@ pub fn run() {
         })
         .expect("spawn frames thread");
 
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("QS Launcher")
-            .with_decorations(false)
-            // Starts hidden: the shell shows it (Home) or tucks it behind the game in front
-            // without taking focus from it.
-            .with_visible(false)
-            .with_inner_size([1280.0, 720.0])
-            .with_icon(egui::IconData { rgba: icon::rgba(64), width: 64, height: 64 }),
-        ..Default::default()
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("QS Launcher")
+        .with_decorations(false)
+        .with_inner_size([1280.0, 720.0])
+        .with_icon(egui::IconData { rgba: icon::rgba(64), width: 64, height: 64 });
+    viewport = if preview {
+        // A 1920x1080 screen at 125%, like a laptop on a TV.
+        viewport.with_visible(true).with_position([0.0, 0.0]).with_inner_size([1536.0, 864.0])
+    } else if os::shell::PLACES_WINDOW {
+        // Starts hidden: the shell shows it (Home) or tucks it behind the game in front
+        // without taking focus from it.
+        viewport.with_visible(false)
+    } else {
+        // gamescope (or the desktop) places it: full screen from the start.
+        viewport.with_visible(true).with_fullscreen(std::env::var_os("QS_WINDOWED").is_none())
     };
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
     let result = eframe::run_native(
         "QS Launcher",
         options,
@@ -2841,14 +2887,16 @@ pub fn run() {
             }
             // Started while a game is being played (e.g. handed over from the tray app): stay out
             // of the way until Guide. Otherwise open Home. Either way, console mode.
-            if shell.game_is_in_front() {
+            if preview {
+                shell.preview_home();
+            } else if shell.game_is_in_front() {
                 shell.enter_console();
                 shell.step_aside();
             } else {
                 shell.show_home();
             }
 
-            let hotkeys = GlobalHotKeyManager::new().ok();
+            let hotkeys = if preview { None } else { GlobalHotKeyManager::new().ok() };
             let mut failed = Vec::new();
             if !register_key(&hotkeys, &settings.hotkey, &GUIDE_KEY) {
                 failed.push(settings.hotkey.clone());
