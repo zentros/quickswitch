@@ -102,6 +102,20 @@ impl UserLibrary {
         std::fs::read_to_string(path).ok().and_then(|s| toml::from_str(&s).ok()).unwrap_or_default()
     }
 
+    /// Takes a game added by hand (`manual:<n>:<title>`) out of the file. The file is rewritten,
+    /// so its comments go.
+    pub fn remove_game(path: &Path, id: &str) -> Result<(), String> {
+        let mut lib = Self::load(path);
+        let (n, title) = id.strip_prefix("manual:").and_then(|r| r.split_once(':')).ok_or("it wasn't added by hand")?;
+        let i: usize = n.parse().map_err(|_| "it wasn't added by hand")?;
+        if lib.games.get(i).is_none_or(|g| g.title != title) {
+            return Err("library.toml changed; refresh the library".into());
+        }
+        lib.games.remove(i);
+        let text = toml::to_string_pretty(&lib).map_err(|e| e.to_string())?;
+        std::fs::write(path, text).map_err(|e| e.to_string())
+    }
+
     /// Writes a commented example if the file doesn't exist yet, so it's easy to edit.
     pub fn create_example(path: &Path) -> std::io::Result<()> {
         if path.exists() {
@@ -729,5 +743,30 @@ mod tests {
         let lib = UserLibrary::load(&p);
         assert_eq!(lib.hidden, vec!["steam:1"]);
         assert_eq!(lib.games[0].title, "Mine");
+    }
+
+    #[test]
+    fn removes_a_game_added_by_hand() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("library.toml");
+        std::fs::write(
+            &p,
+            "hidden = [\"steam:1\"]
+[[game]]
+title = \"A\"
+exe = 'a.exe'
+[[game]]
+title = \"B\"
+exe = 'b.exe'
+",
+        )
+        .unwrap();
+        assert!(UserLibrary::remove_game(&p, "manual:1:A").is_err());
+        assert!(UserLibrary::remove_game(&p, "steam:1").is_err());
+        UserLibrary::remove_game(&p, "manual:0:A").unwrap();
+        let lib = UserLibrary::load(&p);
+        assert_eq!(lib.hidden, vec!["steam:1"]);
+        assert_eq!(lib.games.len(), 1);
+        assert_eq!(lib.games[0].title, "B");
     }
 }

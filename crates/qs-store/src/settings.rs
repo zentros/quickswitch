@@ -10,7 +10,7 @@ fn err(op: &'static str) -> impl FnOnce(std::io::Error) -> qs_platform::Error {
 }
 
 /// Writes via a temp file + rename so a crash never leaves a half-written file.
-fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(err("create config dir"))?;
     }

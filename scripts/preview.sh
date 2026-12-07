@@ -1,7 +1,7 @@
 #!/bin/sh
 # Renders QS Launcher's Home screen to a PNG without touching the desktop: a 1920x1080 screen
 # at 125%, egui's built-in fonts, and only the games in scripts/preview/library.toml.
-# Usage: scripts/preview.sh <launcher binary> <out.png> [home|library]   (needs xvfb-run)
+# Usage: scripts/preview.sh <launcher binary> <out.png> [home|library|options]   (needs xvfb-run)
 set -eu
 bin=$1
 out=$2

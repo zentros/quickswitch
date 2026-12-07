@@ -4,8 +4,10 @@
 //! Replaying the journal tells us exactly what is still frozen, so `qs panic` can undo it even
 //! after a crash. M0 uses JSON lines for easy inspection; M1 switches to fixed binary records.
 
+pub mod games;
 pub mod settings;
 
+pub use games::{GameOptions, GamePrefs};
 pub use settings::{SessionRecord, SessionStore, Settings};
 
 use qs_platform::{FreezeJournal, FreezeTarget, Result};

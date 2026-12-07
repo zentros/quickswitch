@@ -852,6 +852,22 @@ impl Shell {
         os::system::sleep(w).map_err(|e| e.to_string())
     }
 
+    /// Opens a store's own dialog (verify, uninstall) with the controller driving the mouse.
+    /// Guide comes back.
+    pub fn store_action(&self, uri: &str, tip: &str) {
+        if self.mode() != Mode::Home {
+            return;
+        }
+        if let Err(e) = os::shell::open_uri(uri) {
+            return self.say(format!("Couldn't open the store: {e}"));
+        }
+        if !self.pointer() {
+            self.set_pointer(true, true);
+        }
+        self.step_aside();
+        self.say(tip);
+    }
+
     /// Hides the launcher without leaving console mode (for example to show Notepad).
     pub fn step_aside(&self) {
         self.set_mode(Mode::Away);

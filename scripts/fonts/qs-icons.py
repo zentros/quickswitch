@@ -16,6 +16,8 @@ SEGOE_TO_FLUENT = {
     0xE7F8: "laptop", 0xE8F1: "library", 0xE721: "search", 0xE896: "arrow_download",
     0xE767: "speaker_2", 0xE74F: "speaker_mute", 0xE7F5: "speaker_1", 0xE706: "brightness_high",
     0xE962: "cursor_click", 0xE750: "backspace",
+    0xE734: "star", 0xE74D: "delete", 0xED1A: "eye_off", 0xE7B3: "eye", 0xE765: "keyboard",
+    0xE90F: "wrench", 0xE946: "info", 0xE930: "checkmark_circle",
     **{0xE850 + i: f"battery_{i}" for i in range(10)}, 0xE83F: "battery_10",
 }
 

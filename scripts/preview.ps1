@@ -1,6 +1,6 @@
 # Renders QS Launcher's Home screen to a PNG, as scripts/preview.sh does on Linux: same library,
 # egui's built-in fonts. The window shows for about five seconds. Needs a 1920x1080 screen at 125%.
-# Usage: powershell -File scripts\preview.ps1 <launcher exe> <out.png> [home|library]
+# Usage: powershell -File scripts\preview.ps1 <launcher exe> <out.png> [home|library|options]
 param([string]$Bin, [string]$Out, [string]$Screen = 'home')
 $ErrorActionPreference = 'Stop'
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("qs-preview-" + [Guid]::NewGuid())

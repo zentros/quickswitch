@@ -18,7 +18,7 @@ use os::system::MemoryStatus;
 use qs_engine::server::{self, Hooks};
 use qs_engine::{SessionView, autostart, icon, instance, now_ms, shots};
 use qs_ipc::{Conn, Reply, Request, pipe};
-use qs_library::Game;
+use qs_library::{Game, Launch};
 use qs_platform::human_bytes;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::collections::HashMap;
@@ -101,6 +101,12 @@ const I_SPEAKER: &str = "\u{E7F5}";
 const I_BRIGHTNESS: &str = "\u{E706}";
 const I_MOUSE: &str = "\u{E962}";
 const I_BACKSPACE: &str = "\u{E750}";
+const I_STAR: &str = "\u{E734}";
+const I_DELETE: &str = "\u{E74D}";
+const I_HIDE: &str = "\u{ED1A}";
+const I_SHOW: &str = "\u{E7B3}";
+const I_KEYBOARD: &str = "\u{E765}";
+const I_VERIFY: &str = "\u{E930}";
 
 /// Segoe battery glyphs: 0–90 % in tens, then full.
 fn battery_glyph(percent: u8) -> &'static str {
@@ -123,6 +129,8 @@ const STALE_PRESS: Duration = Duration::from_millis(600);
 const CONFIRM: Duration = Duration::from_secs(4);
 /// Panel slide and dim.
 const PANEL_T: f32 = 0.30;
+/// A page sliding in after LB / RB.
+const SLIDE_T: f32 = 0.28;
 /// Zoom from a tile into the game.
 const ZOOM_T: f32 = 0.50;
 
@@ -251,6 +259,64 @@ fn spinner(p: &Painter, center: Pos2, r: f32, t: f32, color: Color32) {
     p.add(Shape::line(pts, Stroke::new(r * 0.16, color)));
 }
 
+/// A Steam game's app id.
+fn steam_appid(g: &Game) -> Option<&str> {
+    g.id.strip_prefix("steam:").filter(|_| g.source == qs_library::Source::Steam)
+}
+
+/// The game with its launch arguments added: after the exe's own, or (Steam) through
+/// `steam://run/<id>//<args>/`.
+fn with_args(g: &Game, extra: &str) -> Game {
+    let mut g = g.clone();
+    let extra = extra.trim();
+    if extra.is_empty() {
+        return g;
+    }
+    let app = steam_appid(&g).map(String::from);
+    match &mut g.launch {
+        Launch::Exe { args, .. } => {
+            if !args.is_empty() {
+                args.push(' ');
+            }
+            args.push_str(extra);
+        }
+        Launch::Uri(uri) => {
+            if let Some(app) = app {
+                let enc: String = extra
+                    .bytes()
+                    .map(|b| {
+                        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                            (b as char).to_string()
+                        } else {
+                            format!("%{b:02X}")
+                        }
+                    })
+                    .collect();
+                *uri = format!("steam://run/{app}//{enc}/");
+            }
+        }
+    }
+    g
+}
+
+/// Bytes in a folder and everything under it (links not followed).
+fn dir_size(dir: &std::path::Path) -> u64 {
+    let mut total = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let Ok(t) = e.file_type() else { continue };
+            if t.is_dir() {
+                stack.push(e.path());
+            } else if t.is_file() {
+                total += e.metadata().map_or(0, |m| m.len());
+            }
+        }
+    }
+    total
+}
+
 fn ago(ms: u64) -> String {
     let s = now_ms().saturating_sub(ms) / 1000;
     match s {
@@ -300,8 +366,10 @@ enum Overlay {
     None,
     Settings,
     Power,
-    /// The on-screen keyboard, typing into the Library search.
+    /// The on-screen keyboard, typing into the Library search (or a game's launch arguments).
     Keyboard,
+    /// A game's options (`opts_game`), from Menu on its tile.
+    Game,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -327,6 +395,13 @@ enum Item {
     PowerOff,
     Restart,
     ShutDown,
+    // A game's options (the game is `opts_game`).
+    GPlay,
+    GFavourite,
+    GArgs,
+    GVerify,
+    GHide,
+    GUninstall,
 }
 
 /// Something under the mouse this frame, and what clicking it does.
@@ -354,6 +429,17 @@ struct App {
     /// Each page's focus while the other page is shown.
     home_focus: Option<Focus>,
     library_focus: Option<Focus>,
+    /// The last page switch, and the side the new page comes in from (-1 left, 1 right).
+    page_since: Option<(Instant, f32)>,
+    /// Favourite, hidden and launch arguments per game.
+    prefs: qs_store::GamePrefs,
+    /// The game whose options are open, the tile they were opened from, and its size on disk
+    /// (measured in the background).
+    opts_game: String,
+    opts_from: Focus,
+    opts_size: Arc<Mutex<Option<u64>>>,
+    /// Typing a game's launch arguments (into `typed`) rather than the Library search.
+    args_for: Option<String>,
     /// What the focus is on, so it stays on the same game when the rows reorder.
     focus_session: Option<u64>,
     focus_game: Option<String>,
@@ -471,6 +557,7 @@ impl App {
                 Item::TrayApp,
             ],
             Overlay::Power => vec![Item::Desktop, Item::Sleep, Item::PowerOff, Item::Restart, Item::ShutDown],
+            Overlay::Game => self.game_items(),
             Overlay::None | Overlay::Keyboard => vec![],
         }
     }
@@ -572,11 +659,115 @@ impl App {
                 (I_POWER, "Press again to shut down".into(), Some("Paused games will close".into()))
             }
             Item::ShutDown => (I_POWER, "Shut down".into(), None),
+            Item::GPlay => {
+                let label = match self.opts_game() {
+                    Some(g) if self.session_of(g).is_some() => "Resume",
+                    Some(g) if g.installed => "Play",
+                    _ => "Install",
+                };
+                (I_PLAY, label.into(), None)
+            }
+            Item::GFavourite if self.is_favourite(&self.opts_game) => (I_STAR, "Remove from favourites".into(), None),
+            Item::GFavourite => (I_STAR, "Add to favourites".into(), Some("First in Quick picks".into())),
+            Item::GArgs => {
+                let a = self.prefs.get(&self.opts_game).args;
+                (I_KEYBOARD, "Launch arguments".into(), Some(if a.is_empty() { "None".into() } else { a }))
+            }
+            Item::GVerify => (I_VERIFY, "Verify files".into(), Some("Steam checks and repairs the install".into())),
+            Item::GHide if self.is_hidden(&self.opts_game) => (I_SHOW, "Show in library".into(), None),
+            Item::GHide => (I_HIDE, "Hide from library".into(), Some("The Hidden filter still lists it".into())),
+            Item::GUninstall => {
+                let g = self.opts_game();
+                match g.map(|g| g.source) {
+                    Some(qs_library::Source::Manual) if armed => {
+                        (I_DELETE, "Press again to remove".into(), g.map(|g| g.title.clone()))
+                    }
+                    Some(qs_library::Source::Manual) => (
+                        I_DELETE,
+                        "Remove from library".into(),
+                        Some("Takes it off the list; no files are deleted".into()),
+                    ),
+                    Some(qs_library::Source::Steam) => (I_DELETE, "Uninstall".into(), Some("Steam asks first".into())),
+                    Some(src) => (I_DELETE, "Uninstall".into(), Some(format!("From {}", src.label()))),
+                    None => (I_DELETE, "Uninstall".into(), None),
+                }
+            }
         }
     }
 
     fn activate(&mut self, item: Item) {
         match item {
+            Item::GPlay => {
+                self.overlay = Overlay::None;
+                if let Some(g) = self.opts_game().cloned() {
+                    self.play_or_install(g, self.opts_from);
+                }
+            }
+            Item::GFavourite => {
+                let id = self.opts_game.clone();
+                self.prefs.update(&id, |o| o.favourite = !o.favourite);
+                self.save_prefs();
+                self.rebuild_lists();
+            }
+            Item::GHide => {
+                let id = self.opts_game.clone();
+                self.prefs.update(&id, |o| o.hidden = !o.hidden);
+                self.save_prefs();
+                self.overlay = Overlay::None;
+                self.shell.say(if self.is_hidden(&id) {
+                    "Hidden. The Library's Hidden filter lists it"
+                } else {
+                    "Back in the library"
+                });
+                self.rebuild_lists();
+            }
+            Item::GArgs => {
+                self.typed = self.prefs.get(&self.opts_game).args;
+                self.args_for = Some(self.opts_game.clone());
+                self.open_overlay(Overlay::Keyboard);
+            }
+            Item::GVerify => {
+                if let Some(app) = self.opts_game().and_then(steam_appid).map(String::from) {
+                    self.overlay = Overlay::None;
+                    self.spawn(move |s| {
+                        s.store_action(&format!("steam://validate/{app}"), "Steam checks the files. Guide comes back.")
+                    });
+                }
+            }
+            Item::GUninstall => {
+                let Some(g) = self.opts_game().cloned() else { return };
+                match g.source {
+                    qs_library::Source::Steam => {
+                        if let Some(app) = steam_appid(&g).map(String::from) {
+                            self.overlay = Overlay::None;
+                            self.spawn(move |s| {
+                                s.store_action(
+                                    &format!("steam://uninstall/{app}"),
+                                    "Confirm in Steam. Guide comes back.",
+                                )
+                            });
+                        }
+                    }
+                    qs_library::Source::Manual => {
+                        if self.confirm(&item, &format!("remove {}", g.title)) {
+                            self.overlay = Overlay::None;
+                            match qs_library::UserLibrary::remove_game(&library_file(), &g.id) {
+                                Ok(()) => {
+                                    self.prefs.games.remove(&g.id);
+                                    self.save_prefs();
+                                    let title = g.title.clone();
+                                    self.spawn(move |s| {
+                                        s.refresh_library();
+                                        s.say(format!("Removed {title}"));
+                                    });
+                                }
+                                Err(e) => self.shell.say(format!("Couldn't remove {}: {e}", g.title)),
+                            }
+                        }
+                    }
+                    src => self.shell.say(format!("Uninstall {} from {}", g.title, src.label())),
+                }
+            }
             Item::BackToGame(id) => self.spawn(move |s| s.back_to_game(id)),
             Item::Home(id) => self.spawn(move |s| s.panel_home(id)),
             Item::Close(id) => {
@@ -793,10 +984,16 @@ impl App {
     /// Home's Quick picks, the Library's filters and its grid, from the library as it is now.
     fn rebuild_lists(&mut self) {
         let games = &self.games;
-        // The library comes most recently played first.
-        self.picks = (0..games.len()).filter(|&i| games[i].installed).take(PICKS).collect();
+        let prefs = &self.prefs.games;
+        let hidden = |i: usize| prefs.get(&games[i].id).is_some_and(|o| o.hidden);
+        let fav = |i: usize| prefs.get(&games[i].id).is_some_and(|o| o.favourite);
+        // The library comes most recently played first; favourites go first.
+        let mut picks: Vec<usize> = (0..games.len()).filter(|&i| games[i].installed && !hidden(i)).collect();
+        picks.sort_by_key(|&i| !fav(i));
+        picks.truncate(PICKS);
+        self.picks = picks;
         let mut genres: HashMap<&str, usize> = HashMap::new();
-        for g in games {
+        for g in (0..games.len()).filter(|&i| !hidden(i)).map(|i| &games[i]) {
             for x in &g.genres {
                 *genres.entry(x.as_str()).or_default() += 1;
             }
@@ -804,7 +1001,13 @@ impl App {
         let mut by_count: Vec<(&str, usize)> = genres.into_iter().collect();
         by_count.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
         let mut tabs: Vec<String> = ["Installed", "All", "Not installed"].map(String::from).to_vec();
+        if (0..games.len()).any(|i| fav(i) && !hidden(i)) {
+            tabs.push("Favourites".into());
+        }
         tabs.extend(by_count.into_iter().map(|(g, _)| g.to_string()));
+        if (0..games.len()).any(hidden) {
+            tabs.push("Hidden".into());
+        }
         if !tabs.contains(&self.tab_name) {
             self.tab_name = tabs[0].clone();
         }
@@ -814,6 +1017,9 @@ impl App {
             .filter(|&i| {
                 let g = &games[i];
                 let shown = match tab {
+                    "Hidden" => hidden(i),
+                    _ if hidden(i) => false,
+                    "Favourites" => fav(i),
                     "Installed" => g.installed,
                     "All" => true,
                     "Not installed" => !g.installed,
@@ -878,10 +1084,14 @@ impl App {
         const PAGES: [Screen; 2] = [Screen::Home, Screen::Library];
         let i = PAGES.iter().position(|&p| p == self.screen).unwrap_or(0);
         let j = if right { (i + 1) % PAGES.len() } else { (i + PAGES.len() - 1) % PAGES.len() };
-        self.go_to_page(PAGES[j]);
+        self.go_to_page(PAGES[j], right);
     }
 
-    fn go_to_page(&mut self, page: Screen) {
+    /// `from_right`: the page slides in from the right.
+    fn go_to_page(&mut self, page: Screen, from_right: bool) {
+        if page != self.screen {
+            self.page_since = Some((Instant::now(), if from_right { 1.0 } else { -1.0 }));
+        }
         match page {
             Screen::Home => self.close_library(),
             Screen::Library => self.open_library(),
@@ -895,6 +1105,7 @@ impl App {
             self.load_frame(id);
         }
         if game.installed {
+            let game = with_args(&game, &self.prefs.get(&game.id).args);
             self.spawn(move |s| s.play(&game));
         } else if self.downloads.iter().any(|d| d.id == game.id) {
             self.shell.say(format!("{} is downloading", game.title));
@@ -964,13 +1175,23 @@ impl App {
     fn close_keyboard(&mut self, text: Option<String>) {
         if self.typing() {
             self.spawn(move |s| s.finish_typing(text));
+        } else if let Some(id) = self.args_for.take() {
+            // Back to the game's options, on Launch arguments.
+            if let Some(t) = text {
+                self.prefs.update(&id, |o| o.args = t.trim().to_string());
+                self.save_prefs();
+            }
+            self.typed.clear();
+            self.overlay = Overlay::Game;
+            self.overlay_since = Instant::now();
+            self.sel = self.game_items().iter().position(|i| *i == Item::GArgs).unwrap_or(0);
         } else {
             self.overlay = Overlay::None;
         }
     }
 
     fn type_key(&mut self, key: &str) {
-        if self.typing() {
+        if self.typing() || self.args_for.is_some() {
             match key {
                 "Space" => self.typed.push(' '),
                 "Delete" => {
@@ -1023,6 +1244,7 @@ impl App {
         match (self.focus, b) {
             (_, Button::B) => self.close_library(),
             (_, Button::Y) => self.open_overlay(Overlay::Keyboard),
+            (Focus::Grid(_), Button::Menu) if self.game_at(self.focus).is_some() => self.open_options(self.focus),
             (_, Button::Menu) => self.open_overlay(Overlay::Settings),
             (_, Button::View) => {
                 self.sort_az = !self.sort_az;
@@ -1109,6 +1331,9 @@ impl App {
             if nr > 0 { Focus::Resume(self.last_resume.min(nr - 1)) } else { Focus::Pick(self.last_pick.min(nl - 1)) };
         match (self.focus, b) {
             (_, Button::Y) => self.open_overlay(Overlay::Settings),
+            (Focus::Resume(_) | Focus::Pick(_), Button::Menu) if self.game_at(self.focus).is_some() => {
+                self.open_options(self.focus)
+            }
             (_, Button::B | Button::Menu) => self.open_overlay(Overlay::Power),
             (_, Button::Lb | Button::Rb) => self.next_page(b == Button::Rb),
             (Focus::Header(i), Button::Left) => self.set_focus(Focus::Header(i.saturating_sub(1))),
@@ -1201,6 +1426,92 @@ impl App {
     }
 
     /// The library game under the focus (Quick picks or the Library grid).
+    /// The library game on a tile (Quick picks, the Library grid, or a running game's tile).
+    fn game_at(&self, f: Focus) -> Option<&Game> {
+        let i = match f {
+            Focus::Pick(i) => *self.picks.get(i)?,
+            Focus::Grid(i) => *self.grid.get(i)?,
+            Focus::Resume(i) => {
+                let id = self.views.get(i)?.game.as_deref()?;
+                return self.games.iter().find(|g| g.id == id);
+            }
+            _ => return None,
+        };
+        self.games.get(i)
+    }
+
+    fn opts_game(&self) -> Option<&Game> {
+        self.games.iter().find(|g| g.id == self.opts_game)
+    }
+
+    fn is_favourite(&self, id: &str) -> bool {
+        self.prefs.games.get(id).is_some_and(|o| o.favourite)
+    }
+
+    fn is_hidden(&self, id: &str) -> bool {
+        self.prefs.games.get(id).is_some_and(|o| o.hidden)
+    }
+
+    fn save_prefs(&self) {
+        if let Err(e) = self.prefs.save() {
+            self.shell.say(format!("Couldn't save: {e}"));
+        }
+    }
+
+    /// Menu (or a right-click) on a game tile: the game's options.
+    fn open_options(&mut self, f: Focus) {
+        let Some(g) = self.game_at(f).cloned() else { return };
+        self.opts_game = g.id.clone();
+        self.opts_from = f;
+        let size = Arc::new(Mutex::new(None));
+        self.opts_size = size.clone();
+        // Games added by hand may point anywhere (a folder of many programs): not measured.
+        let dir = g.install_dir.clone().filter(|_| g.installed && g.source != qs_library::Source::Manual);
+        if let Some(dir) = dir {
+            std::thread::spawn(move || {
+                let n = dir_size(&dir);
+                *size.lock().unwrap() = Some(n);
+            });
+        }
+        self.open_overlay(Overlay::Game);
+    }
+
+    fn game_items(&self) -> Vec<Item> {
+        let Some(g) = self.opts_game() else { return Vec::new() };
+        let mut v = vec![Item::GPlay, Item::GFavourite];
+        if let Some(id) = self.session_of(g) {
+            v.push(Item::Close(id));
+        }
+        if g.installed && (matches!(g.launch, Launch::Exe { .. }) || steam_appid(g).is_some()) {
+            v.push(Item::GArgs);
+        }
+        if g.installed && steam_appid(g).is_some() {
+            v.push(Item::GVerify);
+        }
+        v.push(Item::GHide);
+        if g.installed {
+            v.push(Item::GUninstall);
+        }
+        v
+    }
+
+    /// The options' details line: store, size on disk, last played.
+    fn game_details(&self, g: &Game) -> String {
+        let mut parts = vec![g.source.label().to_string()];
+        if !g.installed {
+            parts.push("Not installed".into());
+        } else if g.source != qs_library::Source::Manual {
+            match *self.opts_size.lock().unwrap() {
+                Some(n) => parts.push(human_bytes(n)),
+                None => parts.push("Measuring size".into()),
+            }
+        }
+        if g.last_played > 0 {
+            parts.push(format!("Played {}", ago(g.last_played * 1000)));
+        }
+        parts.join("  \u{B7}  ")
+    }
+
     fn focused_game(&self) -> Option<&Game> {
         let i = match self.focus {
             Focus::Pick(i) => *self.picks.get(i)?,
@@ -1394,6 +1705,26 @@ impl App {
         }
     }
 
+    /// Where a page's sliding content starts in the paint list (see `slide_end`).
+    fn slide_start(p: &Painter) -> egui::layers::ShapeIdx {
+        p.ctx().graphics_mut(|g| g.entry(p.layer_id()).next_idx())
+    }
+
+    /// Moves what was painted since `start` while the page slides in.
+    fn slide_end(&self, p: &Painter, start: egui::layers::ShapeIdx, s: f32) {
+        let Some((at, dir)) = self.page_since else { return };
+        let t = at.elapsed().as_secs_f32() / SLIDE_T;
+        if t >= 1.0 {
+            return;
+        }
+        let dx = dir * (1.0 - ease_out(t)) * 140.0 * s;
+        p.ctx().graphics_mut(|g| {
+            let list = g.entry(p.layer_id());
+            let end = list.next_idx();
+            list.transform_range(start, end, egui::emath::TSTransform::from_translation(vec2(dx, 0.0)));
+        });
+    }
+
     /// The pages, LB / RB between them: the one shown is bright and underlined.
     fn page_tabs(&self, ui: &egui::Ui, p: &Painter, at: Pos2, s: f32, clicks: &mut Vec<(Rect, Click)>) {
         let alpha = if self.overlay == Overlay::None { 1.0 } else { 0.5 };
@@ -1556,6 +1887,11 @@ impl App {
             }
             p.rect_stroke(r, radius, Stroke::new(3.0 * s.max(0.8), with_alpha(Color32::WHITE, k)), StrokeKind::Outside);
         }
+        if self.game_at(key).is_some_and(|g| self.is_favourite(&g.id)) {
+            let c = r.right_top() + vec2(-20.0, 20.0) * s.max(0.8);
+            p.circle_filled(c, 15.0 * s.max(0.8), with_alpha(BG, 0.8 * appear));
+            p.text(c, Align2::CENTER_CENTER, I_STAR, font(16.0 * s.max(0.8), "icons"), with_alpha(PAD_Y, appear));
+        }
         self.tile_rects.insert(key, r);
         clicks.push((r, Click::Focus(key)));
         r
@@ -1575,6 +1911,7 @@ impl App {
         self.ambience(p, r, 1.0);
         self.hero_art(p, r, 1.0 - 0.3 * overlay_k);
         self.header(ui, p, r, s, clicks);
+        let slide = Self::slide_start(p);
 
         let left = r.left() + 96.0 * s;
         let view_w = r.width() - 2.0 * 96.0 * s;
@@ -1670,29 +2007,27 @@ impl App {
         self.downloads_card(p, r, s, overlay_k);
 
         // Bottom: hints.
+        self.slide_end(p, slide, s);
         Self::hint_band(p, r, s);
-        let hints: Vec<(Button, &str)> = match self.focus {
-            Focus::Resume(_) => {
-                vec![(Button::A, "Resume"), (Button::X, "Close game"), (Button::Lb, "Pages"), (Button::Y, "Settings")]
-            }
+        let mut hints: Vec<(Button, &str)> = match self.focus {
+            Focus::Resume(_) => vec![(Button::A, "Resume"), (Button::X, "Close game")],
             Focus::Pick(i) if i < self.picks.len() => {
                 let running = self.focused_game().and_then(|g| self.shell_session_cached(g)).is_some();
-                if running {
-                    vec![
-                        (Button::A, "Resume"),
-                        (Button::X, "Close game"),
-                        (Button::Lb, "Pages"),
-                        (Button::Y, "Settings"),
-                    ]
-                } else {
-                    vec![(Button::A, "Play"), (Button::Lb, "Pages"), (Button::Y, "Settings"), (Button::B, "Power")]
-                }
+                if running { vec![(Button::A, "Resume"), (Button::X, "Close game")] } else { vec![(Button::A, "Play")] }
             }
-            Focus::Pick(_) => {
-                vec![(Button::A, "Open library"), (Button::Lb, "Pages"), (Button::Y, "Settings"), (Button::B, "Power")]
-            }
-            _ => vec![(Button::A, "Open"), (Button::Lb, "Pages"), (Button::B, "Power")],
+            Focus::Pick(_) => vec![(Button::A, "Open library")],
+            _ => vec![(Button::A, "Open")],
         };
+        if self.game_at(self.focus).is_some() {
+            hints.push((Button::Menu, "Options"));
+        }
+        hints.push((Button::Lb, "Pages"));
+        if !matches!(self.focus, Focus::Header(_)) {
+            hints.push((Button::Y, "Settings"));
+        }
+        if hints.len() < 5 {
+            hints.push((Button::B, "Power"));
+        }
         self.hints(p, r, s, &hints, 1.0 - overlay_k);
 
         if overlay_k > 0.0 {
@@ -1874,6 +2209,7 @@ impl App {
         self.hero_art(p, r, 0.35 * (1.0 - 0.3 * overlay_k));
         p.rect_filled(r, 0.0, with_alpha(BG, 0.35));
         self.header(ui, p, r, s, clicks);
+        let slide = Self::slide_start(p);
         let left = r.left() + 96.0 * s;
         let view_w = r.width() - 2.0 * 96.0 * s;
 
@@ -1997,6 +2333,7 @@ impl App {
         }
 
         // Bottom: hints.
+        self.slide_end(p, slide, s);
         Self::hint_band(p, r, s);
         let a_label = match self.focused_game() {
             Some(g) if self.shell_session_cached(g).is_some() => "Resume",
@@ -2007,13 +2344,16 @@ impl App {
             None => "Choose",
         };
         let sort = if self.sort_az { "Sort: A to Z" } else { "Sort: Recent" };
-        let hints = [
+        let mut hints = vec![
             (Button::A, a_label),
             (Button::Y, "Search"),
             (Button::Lt, "Filter"),
             (Button::View, sort),
             (Button::Lb, "Pages"),
         ];
+        if self.game_at(self.focus).is_some() {
+            hints.insert(1, (Button::Menu, "Options"));
+        }
         self.hints(p, r, s, &hints, 1.0 - overlay_k);
         if overlay_k > 0.0 {
             p.rect_filled(r, 0.0, with_alpha(Color32::BLACK, 0.55 * overlay_k));
@@ -2043,11 +2383,15 @@ impl App {
         p.rect_filled(field, 14.0 * s, with_alpha(Color32::from_white_alpha(20), k));
         // The Library search, or (typing into another program's window) plain text.
         let typing = self.typing();
+        let args = self.args_for.is_some();
         let (text, hint, note) = if typing {
             (&self.typed, "Type, then Done", "Done types it into the window".to_string())
+        } else if args {
+            (&self.typed, "Launch arguments, e.g. -dx11", "Done saves them".to_string())
         } else {
             (&self.query, "Type a game's name", format!("{} found", self.grid.len()))
         };
+        let typing = typing || args;
         if !typing {
             p.text(
                 field.left_center() + vec2(20.0 * s, 0.0),
@@ -2275,13 +2619,22 @@ impl App {
         let _ = ui;
         clicks.push((r, Click::Dismiss));
         let items = self.overlay_items();
-        let (title, width, anchor) = match self.overlay {
-            Overlay::Power => ("Power", 440.0 * s, pos2(r.right() - 96.0 * s - 440.0 * s, r.top() + 112.0 * s)),
-            _ => ("Settings", 640.0 * s, pos2(r.center().x - 320.0 * s, r.top() + 110.0 * s)),
+        let game = if self.overlay == Overlay::Game { self.opts_game() } else { None };
+        let details = game.map(|g| self.game_details(g));
+        let (title, width, anchor) = match (self.overlay, game) {
+            (Overlay::Power, _) => {
+                ("Power".to_string(), 440.0 * s, pos2(r.right() - 96.0 * s - 440.0 * s, r.top() + 112.0 * s))
+            }
+            (Overlay::Game, Some(g)) => {
+                (g.title.clone(), 600.0 * s, pos2(r.center().x - 300.0 * s, r.top() + 150.0 * s))
+            }
+            _ => ("Settings".to_string(), 640.0 * s, pos2(r.center().x - 320.0 * s, r.top() + 110.0 * s)),
         };
+        let extra = if details.is_some() { 32.0 * s } else { 0.0 };
         let rows_h: f32 =
             items.iter().map(|i| if self.item_label(i).2.is_some() { 76.0 } else { 64.0 }).sum::<f32>() * s;
-        let card = Rect::from_min_size(anchor + vec2(0.0, (1.0 - k) * -14.0 * s), vec2(width, rows_h + 96.0 * s));
+        let card =
+            Rect::from_min_size(anchor + vec2(0.0, (1.0 - k) * -14.0 * s), vec2(width, rows_h + 96.0 * s + extra));
         glow(p, card, 22.0 * s, with_alpha(Color32::BLACK, 0.7 * k), 60.0 * s);
         glow(p, card, 22.0 * s, with_alpha(self.tint(), 0.25 * k), 80.0 * s);
         p.rect_filled(card, 22.0 * s, with_alpha(GLASS, k));
@@ -2294,13 +2647,16 @@ impl App {
         p.text(
             card.min + vec2(28.0 * s, 26.0 * s),
             Align2::LEFT_TOP,
-            title,
+            &title,
             font(26.0 * s, "bold"),
             with_alpha(TEXT, k),
         );
+        if let Some(d) = details {
+            p.text(card.min + vec2(28.0 * s, 66.0 * s), Align2::LEFT_TOP, d, font(16.0 * s, "ui"), with_alpha(DIM, k));
+        }
         // The card itself shouldn't dismiss: register it after the full-screen dismiss area.
         clicks.push((card, Click::Backdrop));
-        self.menu(p, card.min + vec2(16.0 * s, 76.0 * s), width - 32.0 * s, s, &items, k, clicks);
+        self.menu(p, card.min + vec2(16.0 * s, 76.0 * s + extra), width - 32.0 * s, s, &items, k, clicks);
         self.hints(p, r, s, &[(Button::A, "Select"), (Button::B, "Back")], k);
     }
 
@@ -2558,6 +2914,19 @@ impl eframe::App for App {
         {
             PREVIEW_LIBRARY.call_once(|| self.open_library());
         }
+        // QS_PREVIEW_SCREEN=options: a favourite game's options (the favourite isn't saved).
+        if preview().is_some()
+            && self.mode == Mode::Home
+            && self.picks.len() > 1
+            && std::env::var("QS_PREVIEW_SCREEN").is_ok_and(|v| v == "options")
+        {
+            PREVIEW_LIBRARY.call_once(|| {
+                let id = self.games[self.picks[1]].id.clone();
+                self.prefs.update(&id, |o| o.favourite = true);
+                self.rebuild_lists();
+                self.open_options(Focus::Pick(0));
+            });
+        }
         // Library names instead of window titles ("BeamNG.drive", not "BeamNG.drive - 0.40 - ...").
         for v in &mut self.views {
             let known = match &v.game {
@@ -2656,7 +3025,33 @@ impl eframe::App for App {
             .filter(|(_, at)| *at >= since && at.elapsed() < STALE_PRESS)
             .map(|(b, _)| b)
             .collect();
-        if self.mode == Mode::Home
+        if self.mode == Mode::Home && self.args_for.is_some() && self.overlay == Overlay::Keyboard {
+            // A real keyboard types the launch arguments directly.
+            let (typed, back, enter, esc) = ctx.input(|i| {
+                let typed: String = i
+                    .events
+                    .iter()
+                    .filter_map(|e| if let egui::Event::Text(t) = e { Some(t.as_str()) } else { None })
+                    .collect();
+                (
+                    typed,
+                    i.key_pressed(egui::Key::Backspace),
+                    i.key_pressed(egui::Key::Enter),
+                    i.key_pressed(egui::Key::Escape),
+                )
+            });
+            if ctx.current_pass_index() == 0 {
+                self.typed.push_str(&typed);
+                if back {
+                    self.type_key("Delete");
+                }
+                if enter {
+                    self.type_key("Done");
+                } else if esc {
+                    self.close_keyboard(None);
+                }
+            }
+        } else if self.mode == Mode::Home
             && self.screen == Screen::Library
             && matches!(self.overlay, Overlay::None | Overlay::Keyboard)
         {
@@ -2792,16 +3187,31 @@ impl eframe::App for App {
                 }
                 Click::Page(page) => {
                     if self.mode == Mode::Home && self.overlay == Overlay::None {
-                        self.go_to_page(*page);
+                        let from_right = *page == Screen::Library;
+                        self.go_to_page(*page, from_right);
                     }
                 }
                 Click::Dismiss => {
-                    if self.typing() {
+                    if self.typing() || self.args_for.is_some() {
                         self.close_keyboard(None);
                     } else if self.overlay != Overlay::None {
                         self.overlay = Overlay::None;
                     }
                 }
+            }
+        }
+
+        // Right-click on a game tile: its options.
+        if resp.secondary_clicked()
+            && self.mode == Mode::Home
+            && self.overlay == Overlay::None
+            && let Some(pos) = resp.interact_pointer_pos()
+            && let Some((_, Click::Focus(f))) = clicks.iter().rev().find(|(rect, _)| rect.contains(pos))
+        {
+            let f = *f;
+            if self.game_at(f).is_some() {
+                self.set_focus(f);
+                self.open_options(f);
             }
         }
 
@@ -3078,6 +3488,12 @@ pub fn run() {
                 last_grid: 0,
                 home_focus: None,
                 library_focus: None,
+                page_since: None,
+                prefs: qs_store::GamePrefs::load(),
+                opts_game: String::new(),
+                opts_from: Focus::Pick(0),
+                opts_size: Arc::default(),
+                args_for: None,
                 focus_session: None,
                 focus_game: None,
                 picks: Vec::new(),
@@ -3136,5 +3552,42 @@ fn window_id(h: RawWindowHandle) -> Option<desktop::WindowId> {
         RawWindowHandle::Xlib(w) => Some(w.window as desktop::WindowId),
         RawWindowHandle::Xcb(w) => Some(w.window.get() as desktop::WindowId),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn game(id: &str, source: qs_library::Source, launch: Launch) -> Game {
+        Game {
+            id: id.into(),
+            title: "T".into(),
+            source,
+            install_dir: None,
+            launch,
+            cover: None,
+            banner: None,
+            hero: None,
+            logo: None,
+            last_played: 0,
+            installed: true,
+            genres: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn launch_arguments_reach_the_game() {
+        let exe = game(
+            "manual:0:T",
+            qs_library::Source::Manual,
+            Launch::Exe { path: "t.exe".into(), args: "-a".into(), dir: None },
+        );
+        let Launch::Exe { args, .. } = with_args(&exe, " -dx11 ").launch else { panic!() };
+        assert_eq!(args, "-a -dx11");
+        let steam = game("steam:730", qs_library::Source::Steam, Launch::Uri("steam://rungameid/730".into()));
+        let Launch::Uri(uri) = with_args(&steam, "-novid +fps_max 0").launch else { panic!() };
+        assert_eq!(uri, "steam://run/730//-novid%20%2Bfps_max%200/");
+        assert_eq!(with_args(&steam, "  ").launch, steam.launch);
     }
 }

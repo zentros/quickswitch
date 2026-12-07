@@ -177,7 +177,7 @@ Part of phase 6, on **both** systems. Today Library opens with View and closes w
 goes back to Home). Instead, the top of the screen shows which page you are on, and the bumpers
 move between them, like an Xbox:
 
-- **Tabs in the header**, left of the clock: **Home** and **Library**, the current one bright with
+- **Tabs in the header**, after the QS Launcher name: **Home** and **Library**, the current one bright with
   a bar under it, the other dimmed; the LB and RB glyphs sit at either end, like the Library's
   filter row today. Same font, colours and spacing as the rest of the header.
 - **LB** goes to the page on the left, **RB** to the page on the right; at either end they wrap
