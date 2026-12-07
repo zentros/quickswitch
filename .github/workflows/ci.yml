@@ -177,7 +177,8 @@ jobs:
           ! ldd /usr/local/bin/QSLauncher | grep 'not found'
           getcap /usr/local/bin/QSLauncher | grep cap_sys_nice
           grep -x 'Exec=/usr/local/bin/qs-launcher-session' /usr/share/wayland-sessions/qs-launcher.desktop
-          desktop-file-validate /usr/share/wayland-sessions/qs-launcher.desktop
+          # DesktopNames is a session-file key (display managers read it) the validator doesn't know.
+          ! desktop-file-validate /usr/share/wayland-sessions/qs-launcher.desktop 2>&1 | grep -v '"DesktopNames"' | grep .
           grep -F 'RUN+="/usr/local/bin/qs-wake-device' /etc/udev/rules.d/99-qs-launcher-wake.rules
           sh "$GITHUB_WORKSPACE/scripts/linux/test-setup.sh" /usr/local/bin/qs-launcher-setup "$USER"
           # For real: no display manager here, so the first console signs in and starts the session.
