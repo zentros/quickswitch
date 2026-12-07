@@ -610,12 +610,13 @@ mod tests {
     fn steam_manifest_becomes_a_game() {
         let text = r#""AppState" { "appid" "730" "name" "Counter-Strike 2" "StateFlags" "4"
             "installdir" "Counter-Strike Global Offensive" "LastPlayed" "1796585146" }"#;
-        let g = steam::read_manifest(Path::new(r"C:\Steam"), Path::new(r"D:\SteamLibrary"), text).unwrap();
+        let library = Path::new("SteamLibrary");
+        let g = steam::read_manifest(Path::new("Steam"), library, text).unwrap();
         assert_eq!(g.id, "steam:730");
         assert_eq!(g.launch, Launch::Uri("steam://rungameid/730".into()));
         assert_eq!(
             g.install_dir.unwrap(),
-            PathBuf::from(r"D:\SteamLibrary\steamapps\common\Counter-Strike Global Offensive")
+            library.join("steamapps").join("common").join("Counter-Strike Global Offensive")
         );
         assert_eq!(g.last_played, 1796585146);
     }

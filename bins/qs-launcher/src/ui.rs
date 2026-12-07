@@ -2400,7 +2400,7 @@ impl eframe::App for App {
         if let Ok(core) = self.shell.core.try_lock() {
             let mut views = core.views();
             // Running games first, then the most recently paused.
-            views.sort_by_key(|v| std::cmp::Reverse(v.frozen_at_ms.map_or(u64::MAX, |t| t)));
+            views.sort_by_key(|v| std::cmp::Reverse(v.frozen_at_ms.unwrap_or(u64::MAX)));
             self.views = views;
             self.memory = core.memory;
             self.boot_into_launcher = core.settings.boot_into_launcher;
