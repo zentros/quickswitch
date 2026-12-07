@@ -16,7 +16,7 @@
 set -eu
 
 root=${QS_SETUP_ROOT:-} # tests: a directory standing in for /
-user=${SUDO_USER:-} dm= off=0 quiet=0
+user=${SUDO_USER:-} dm='' off=0 quiet=0
 while [ $# -gt 0 ]; do
   case $1 in
     --user) user=$2; shift ;;

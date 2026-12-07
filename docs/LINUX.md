@@ -254,18 +254,17 @@ Each phase ends with CI green on both systems and something you can try on the b
 | 5 ✅ | Quick Resume on Linux: freeze/evict/thaw inside gamescope, games in their own scopes, restore after a launcher crash, power off through hibernate | Two games frozen, resume either in seconds (CI: switch between two games, evict a 175 MB game to swap, resume after killing the launcher) |
 | 6 ✅ | Native Proton/Wine: runner discovery, umu, prefixes, per-game picker, add-a-Windows-game, runner downloads; the game options pop-up (§5a) and the page tabs (§5b) on Windows and Linux | A non-Steam Windows game installs and runs from the launcher alone; on both systems Menu on a game opens its options (favourite, hide, uninstall, verify, launch arguments; compatibility on Linux), and LB / RB move between Home and Library, with the page shown in the header |
 | 7 ✅ | Quick settings: PipeWire audio, brightness, battery, suspend and controller wake | Every Guide/Settings item that works on Windows works on Linux |
-| 8 | Packaging: Flatpak-free tarball and an Arch/Fedora package; setup script for autologin + session | Fresh distro to launcher on boot following the README |
+| 8 ✅ | Packaging: Flatpak-free tarball and an Arch/Fedora package; setup script for autologin + session (§9) | Fresh distro to launcher on boot following the README |
 
 ## 7. Your box: what helps
 
 - **Distro:** CachyOS, Bazzite or Arch (recent kernel and Mesa, gamescope packaged). Bazzite ships
-  a gamescope session already; ours replaces it.
+  a gamescope session already; `qs-launcher-setup` signs in to ours instead (§9).
 - **Swap** at least the size of RAM (a swap file is fine) so frozen games can be moved out of RAM.
 - **GPU:** AMD is smoothest under gamescope; NVIDIA works with the 560+ driver.
-- Grant QS Launcher `CAP_SYS_NICE` once (`sudo setcap cap_sys_nice+ep /usr/local/bin/QSLauncher`):
-  resume then loads a game's memory back ahead of time, and Steam games (which the launcher doesn't
-  start itself) can be moved out of RAM. Without it both are skipped, and games still freeze and
-  resume.
+- QS Launcher has `CAP_SYS_NICE` (every install of §9 gives it): resume then loads a game's
+  memory back ahead of time, and Steam games (which the launcher doesn't start itself) can be
+  moved out of RAM. Without it both are skipped, and games still freeze and resume.
 - **Hibernate** set up (most gaming distros ask during install) for "Power off and keep your games".
 
 ## 8. Open risks
@@ -278,3 +277,50 @@ Each phase ends with CI green on both systems and something you can try on the b
   tree, as on Windows.
 - **gamescope focus protocol** is Steam's, not a documented API, and can change between gamescope
   releases; it's pinned to a tested gamescope version and checked in CI.
+
+## 9. Packaging (phase 8)
+
+Three ways in, all built by `scripts/linux/package.sh` and in CI on every push:
+
+| Package | For | Installs to | Built and checked in CI on |
+|---|---|---|---|
+| `qs-launcher-<version>-x86_64.tar.gz` with `install.sh` | any distro, Bazzite and other image-based ones included | `/usr/local` (`--prefix` to change) | Ubuntu 22.04 (older glibc, so the binary runs on older distros too) |
+| Arch package (`packaging/arch/PKGBUILD`) | Arch, CachyOS, EndeavourOS | `/usr` | an Arch Linux container |
+| RPM (`packaging/fedora/qs-launcher.spec`) | Fedora, Nobara | `/usr` | a Fedora container |
+
+Each one installs:
+
+- `QSLauncher` with `cap_sys_nice` (§7);
+- `qs-launcher-session` and its session file `qs-launcher.desktop` in `wayland-sessions`. On
+  image-based systems, where `/usr` is read-only, `install.sh` puts it in
+  `/usr/local/share/wayland-sessions`, which SDDM and GDM read;
+- the controller wake rule with `qs-wake-device` (§5c);
+- `qs-launcher-setup`.
+
+The packages depend on gamescope and wireplumber, and suggest umu-launcher, gamemode and MangoHud.
+The packages are built from the last commit (`git archive`), the tarball from the working tree.
+Removing a package, or `install.sh --uninstall`, also undoes `qs-launcher-setup`. Neither touches
+the home folder (settings, `library.toml`, Wine prefixes).
+
+**Booting into the launcher.** `sudo qs-launcher-setup` signs the user in automatically to the
+QS Launcher session, through the display manager in use. It finds it from
+`display-manager.service`, or takes `--dm`:
+
+| Display manager | What it writes | "Return to desktop" leads to |
+|---|---|---|
+| SDDM (KDE, Bazzite, CachyOS) | `/etc/sddm.conf.d/zz-qs-launcher.conf` (`zz-` sorts last, so it wins over a distro's own autologin) | the login screen |
+| GDM (GNOME, Fedora) | `AutomaticLogin` in `/etc/gdm/custom.conf` (or `gdm3`), and the user's session in AccountsService | the login screen |
+| LightDM | `/etc/lightdm/lightdm.conf.d/50-qs-launcher.conf`, and the `autologin` group where there is one | the login screen |
+| greetd | `[initial_session]` in `/etc/greetd/config.toml` (first sign-in after boot only) | the normal greeter |
+| none | autologin on the first console (a `getty@tty1` drop-in) and `/etc/profile.d/qs-launcher.sh`, which starts the session from that console's login shell | a shell on that console |
+
+It remembers what it changed in `/etc/qs-launcher/autologin`. `--off` puts back what was there,
+including the user's previous GDM session, and switching to another display manager undoes the
+first. It also warns about missing gamescope or `wpctl`, and swap smaller than RAM.
+
+**Done (phase 8).** CI builds each package, installs it on its own system, checks the files, the
+capability and the session file, sets up autologin and removes the package again. It also runs
+`qs-launcher-setup` against a fake root for every display manager (`scripts/linux/test-setup.sh`).
+On the Ubuntu runner it sets up autologin on the first console for real, and
+`systemd-analyze verify` accepts the result. Not yet tried on a real PC: booting through each
+display manager into the session, and Bazzite's read-only `/usr`.

@@ -15,7 +15,7 @@
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
-prefix=/usr/local destdir= bin= wake=1 setcap=1 uninstall=0
+prefix=/usr/local destdir='' bin='' wake=1 setcap=1 uninstall=0
 while [ $# -gt 0 ]; do
   case $1 in
     --prefix) prefix=${2%/}; shift ;;

@@ -11,7 +11,7 @@ or the game's desktop shortcut) and it continues from the same frame, with no lo
 > and a crash-safe journal. On
 > Linux, the `qs` command-line tool works (freeze / evict / thaw), and QS Launcher runs as a
 > gamescope session with its quick settings, running Windows games with Proton or Wine picked
-> per game (see [docs/LINUX.md](docs/LINUX.md)). See the
+> per game, installed from a package (Arch, Fedora) or a tarball (see [docs/LINUX.md](docs/LINUX.md)). See the
 > [roadmap](docs/SPEC.md#11-roadmap).
 
 ## Install (Windows)
@@ -137,32 +137,48 @@ Steam's udev rules (package `steam-devices`) already allow. On a desktop, Y in c
 mode shows [Onboard](https://launchpad.net/onboard) if it's installed; in the gamescope session it
 shows the launcher's own keyboard, and Done types the text into the window underneath.
 
-**Console session (gamescope).** To boot straight into the launcher, like a console:
+**Install (Linux).** Pick one; each installs `QSLauncher`, its gamescope session, and the rule
+that lets a controller wake the PC:
+
+- **Arch, CachyOS, EndeavourOS:** `scripts/linux/package.sh arch -si` from a checkout (builds and
+  installs the package; needs `base-devel` and `rust`).
+- **Fedora, Nobara:** `scripts/linux/package.sh rpm`, then
+  `sudo dnf install dist/rpm/RPMS/x86_64/qs-launcher-*.rpm`.
+- **Any distro, Bazzite included:** the tarball, `qs-launcher-<version>-x86_64.tar.gz` (built by
+  `scripts/linux/package.sh tarball`, or downloaded from CI's `qs-launcher-linux-tarball` artifact).
+  Unpack it and run `sudo ./install.sh` in its folder. It installs to `/usr/local`;
+  `sudo ./install.sh --uninstall` removes it.
+
+CI builds all three on every push (artifacts `qs-launcher-linux-tarball`, `qs-launcher-arch`,
+`qs-launcher-fedora`). QS Launcher needs `gamescope` and PipeWire (`wireplumber`); install
+`umu-launcher` too for Windows games.
+
+**Console session (gamescope).** To boot straight into the launcher, like a console, run:
 
 ```sh
-sudo install -m 755 target/release/QSLauncher scripts/linux/qs-launcher-session /usr/local/bin/
-sudo install -m 644 scripts/linux/qs-launcher.desktop /usr/share/wayland-sessions/
-sudo setcap cap_sys_nice+ep /usr/local/bin/QSLauncher   # optional, see below
-sudo install -m 755 scripts/linux/qs-wake-device /usr/local/bin/              # optional: a controller
-sudo install -m 644 scripts/linux/99-qs-launcher-wake.rules /etc/udev/rules.d/ # wakes the PC
+sudo qs-launcher-setup         # sudo qs-launcher-setup --off to undo
 ```
+
+It signs you in automatically to the **QS Launcher** session through the display manager you have
+(SDDM, GDM, LightDM or greetd). With none, it signs you in on the first console and starts the
+session from there. Without it, pick **QS Launcher** on the login screen.
 
 **Quick settings** work as on Windows, through what the distro already runs: sound outputs and
 volume through PipeWire (`wpctl`, `pw-dump`), brightness through gamescope (so it works on TVs
 too), the controller's battery from the kernel, and sleep through logind (with "Freeze on sleep",
-games are paused before the PC sleeps and resumed when it wakes). The two optional lines above let a
-controller button wake the PC from sleep.
+games are paused before the PC sleeps and resumed when it wakes). A udev rule, part of the install,
+lets a controller button wake the PC from sleep.
 
 Paused games are moved out of RAM to swap, so keep swap at least the size of RAM. Games the launcher
 starts can always be moved; for Steam games (started by Steam) and for loading a game's memory back
-before it resumes, QS Launcher needs the `cap_sys_nice` capability above. "Power off" in the power
-menu hibernates with every game paused, if hibernation is set up.
+before it resumes, QS Launcher needs the `cap_sys_nice` capability, which the install gives it.
+"Power off" in the power menu hibernates with every game paused, if hibernation is set up.
 
-Then pick **QS Launcher** on the login screen (or set it as the autologin session). It runs
-gamescope with the launcher as its main app; games show full screen one at a time, and Guide brings
-up the panel over any of them. Extra gamescope options (resolution, refresh rate, HDR) go on one
+The session runs gamescope with the launcher as its main app; games show full screen one at a
+time, and Guide brings up the panel over any of them. Extra gamescope options (resolution, refresh rate, HDR) go on one
 line in `~/.config/qs-launcher/gamescope.conf`, for example `-W 3840 -H 2160 -r 120`. "Return to
-desktop" in the power menu ends the session.
+desktop" in the power menu ends the session and shows the login screen, where you can pick your
+desktop.
 
 **Windows games (Proton and Wine).** Windows games run without opening their store: games added
 in the launcher, and Lutris and Heroic games (read from the store's own settings). Each gets its
