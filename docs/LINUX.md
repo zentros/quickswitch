@@ -118,9 +118,9 @@ run directly with `WINEPREFIX`. Each game gets its own prefix under
 `~/.local/share/qs-launcher/prefixes/<game>`.
 
 **In the launcher (same look as every other panel):**
-- Game details → **Compatibility**: runner list with the current one highlighted, "Recommended"
-  badge (latest GE-Proton), and toggles for the common switches: DXVK/VKD3D, FSR, Esync/Fsync,
-  MangoHud, gamemode, launch arguments. Saved per game in the store.
+- Game options (below) → **Compatibility**: runner list with the current one highlighted,
+  "Recommended" badge (latest GE-Proton), and toggles for the common switches: DXVK/VKD3D, FSR,
+  Esync/Fsync, MangoHud, gamemode. Saved per game in the store.
 - Settings → **Compatibility tools**: download or remove GE-Proton and Wine-GE builds from their
   GitHub releases, with the same progress bar and "Ready" notification as Steam installs; pick the
   default runner.
@@ -133,6 +133,32 @@ run directly with `WINEPREFIX`. Each game gets its own prefix under
   touched. Launching does not open Lutris: the launcher reads the game's Lutris YAML (exe, prefix,
   arguments, environment) and runs it itself.
 
+## 5a. Game options (Windows and Linux)
+
+Part of phase 6, and shipped on **both** systems: the same pop-up, same look, same wording.
+
+**Opening it.** With the focus on a game tile (Home's Quick picks or Resume row, or the Library
+grid), **Menu** (≡) opens the game's options, as on an Xbox. Menu keeps its current job everywhere
+else (the power menu on Home's header, Settings from the Library header); the hint bar shows
+"≡ Options" on game tiles. A mouse right-click on a tile opens it too.
+
+**What it holds** (only the items that apply to that game are shown):
+
+| Item | What it does |
+|------|--------------|
+| Play / Resume | Same as A |
+| Favourite / Remove from favourites | A star on the tile; favourites come first in Quick picks, and the Library gets a **Favourites** filter |
+| Close game | When the game is running or paused (same as X today) |
+| Compatibility (**Linux only**) | The runner picker and switches above |
+| Launch arguments | Extra arguments for the game's exe, typed with the on-screen keyboard. For Steam games they're written to Steam's own launch options (while Steam is closed, like the runner) |
+| Verify files | Steam (`steam://validate/<id>`) and Heroic games: the store checks and repairs the install |
+| Hide from library | Takes it off Home and the Library; the Library's **Hidden** filter lists hidden games to unhide them |
+| Uninstall | Store games: the store's own uninstaller (Steam's dialog, Heroic/Lutris uninstall), with the controller driving the mouse as for installs; nothing is deleted by the launcher itself. Games the launcher installed (phase 6) and games added by hand: the launcher removes them after a second press to confirm, and asks separately whether to delete the Proton prefix (saves can live there). A game added only to `library.toml` is just removed from the list |
+| Details line | Store, size on disk, last played, and on Linux the runner in use |
+
+Favourites, hidden games and launch arguments are saved per game id in the launcher's settings,
+so they survive library rescans and are the same on both systems' settings format.
+
 ## 6. Phases
 
 Each phase ends with CI green on both systems and something you can try on the box.
@@ -144,7 +170,7 @@ Each phase ends with CI green on both systems and something you can try on the b
 | 3 ✅ | Controller: gilrs gamepads (Guide = the Xbox/PS/Home button), controller mouse through `uinput`; on-screen keyboard: Onboard on a desktop, the launcher's own inside gamescope (moved to phase 4, it depends on gamescope's focus rules) | Full navigation with a controller, no mouse; CI drives a virtual Xbox pad and checks every button reaches the launcher |
 | 4 ✅ | gamescope session: session files, `STEAM_GAME` focus, Guide panel, launch and switch games, the launcher's own on-screen keyboard | Boot into the launcher; start, switch between and return from games (CI runs the launcher in a headless gamescope and drives it with a virtual controller) |
 | 5 | Quick Resume on Linux: freeze/evict/thaw inside gamescope, session restore after reboot | Two games frozen, resume either in seconds |
-| 6 | Native Proton/Wine: runner discovery, umu, prefixes, per-game picker, add-a-Windows-game, runner downloads | A non-Steam Windows game installs and runs from the launcher alone |
+| 6 | Native Proton/Wine: runner discovery, umu, prefixes, per-game picker, add-a-Windows-game, runner downloads; the game options pop-up (§5a) on Windows and Linux | A non-Steam Windows game installs and runs from the launcher alone; on both systems Menu on a game opens its options (favourite, hide, uninstall, verify, launch arguments; compatibility on Linux) |
 | 7 | Quick settings: PipeWire audio, brightness, battery, suspend and controller wake | Every Guide/Settings item that works on Windows works on Linux |
 | 8 | Packaging: Flatpak-free tarball and an Arch/Fedora package; setup script for autologin + session | Fresh distro to launcher on boot following the README |
 
