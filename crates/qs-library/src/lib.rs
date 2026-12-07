@@ -566,6 +566,7 @@ pub mod epic {
 pub mod gog {
     //! GOG: games register under HKLM\SOFTWARE\WOW6432Node\GOG.com\Games. They are DRM-free, so
     //! they start directly.
+    #[allow(unused_imports)] // only the Windows scan uses it
     use super::*;
 
     #[cfg(windows)]
