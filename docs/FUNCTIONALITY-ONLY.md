@@ -171,8 +171,8 @@ program can't move to another display.
 | | Command | Controller |
 |---|---|---|
 | Couch mode (starts it if needed) | `qs-couch`, or the "Couch mode" app | hold **View + LB + RB** |
-| Back to the desktop | `qs-couch desktop` | Steam → Power → **Switch to Desktop**, or **View + LB + RB** again |
-| Close couch mode | `qs-couch stop` (refused while a game runs) | Steam → Power → Exit |
+| Back to the desktop | `qs-couch desktop` | hold **View + LB + RB** again |
+| Close couch mode | `qs-couch stop` (refused while a game runs) | — |
 
 **It changes nothing in your desktop's settings.** It asks the running window manager, at run
 time and through that manager's own tool, to show and hide couch mode:
@@ -188,18 +188,21 @@ time and through that manager's own tool, to show and hide couch mode:
 closed first, but only if no game is running in it: a game can't move into gamescope. Couch mode
 runs as its own user service, `qs-couch.service`.
 
-**"Switch to Desktop".** In SteamOS mode Steam calls `steamos-session-select` for this button.
-QuickSwitch puts its own version first on couch Steam's `PATH`, and it only shows the desktop.
-Its versions of `steamos-update` ("no update", since your distribution handles updates),
-`jupiter-biosupdate` and `steamos-select-branch` keep Steam's SteamOS features quiet.
+**Why not Steam's "Switch to Desktop".** Couch Steam doesn't run in SteamOS mode (`-steamos3`).
+In that mode the button starts a logout: Steam runs `steamos-session-select` and then waits for
+the session to end, showing "Switching to Desktop…" until Steam exits. Tried on the test machine
+with a stand-in command that only switched to the desktop: the desktop showed, but Steam stayed
+on that screen for good. Steam calls SteamOS's other helpers by fixed paths under `/usr/bin`
+(seen in its log), so they can't be replaced without root either.
 
 **Settings** go in `~/.config/quickswitch/couch.conf` (optional, shell syntax):
 
 ```sh
 GAMESCOPE_ARGS='--adaptive-sync'   # extra gamescope options (HDR, filters, ...)
-STEAM_ARGS='-gamepadui -steamos3'  # the default; SteamOS's session also passes -steampal
-                                   # -steamdeck, which switches Steam to its Steam Deck build
-                                   # and tells games they run on a Deck (not wanted on a PC)
+STEAM_ARGS='-gamepadui'            # the default. Not SteamOS's -steamos3 -steampal -steamdeck:
+                                   # see "Why not Steam's Switch to Desktop"; -steamdeck also
+                                   # switches Steam to its Steam Deck build and tells games they
+                                   # run on a Deck
 GAME_WIDTH=1280 GAME_HEIGHT=720    # resolution games see; default: the screen's
 ```
 
@@ -216,8 +219,6 @@ outside it.
 
 **Not tested yet:**
 - Real Steam in couch mode.
-- What "Switch to Desktop" does with these stand-in commands.
-- Steam's Shut down/Restart buttons: in SteamOS mode they may only close couch mode.
 - Sway.
 
 ## Settings

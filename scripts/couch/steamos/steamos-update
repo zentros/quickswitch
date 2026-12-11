@@ -1,4 +1,0 @@
-#!/bin/sh
-# Steam asks for system updates in SteamOS mode. Your distribution updates the system, so:
-# exit 7 = "no update available" to Steam.
-exit 7
