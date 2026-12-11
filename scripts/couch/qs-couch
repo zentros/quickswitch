@@ -20,7 +20,10 @@
 # is closed first, but only when no game is running (a running game can't move to another
 # display). Settings, optional: ~/.config/quickswitch/couch.conf (shell syntax):
 #   GAMESCOPE_ARGS='--adaptive-sync'   extra gamescope options
-#   STEAM_ARGS='-gamepadui'            Steam's options (default: as SteamOS's session)
+#   STEAM_ARGS='-gamepadui -steamos3'  Steam's options (this is the default). SteamOS's own
+#                                      session adds -steampal -steamdeck: Steam then switches to
+#                                      its Steam Deck build and tells games they run on a Deck,
+#                                      which a desktop PC shouldn't.
 #   GAME_WIDTH=2560 GAME_HEIGHT=1440   resolution games see (default: the screen's)
 set -eu
 
@@ -157,7 +160,7 @@ start() {
     done
   fi
   screen
-  GAMESCOPE_ARGS='' STEAM_ARGS='-gamepadui -steamos3 -steampal -steamdeck' GAME_WIDTH='' GAME_HEIGHT=''
+  GAMESCOPE_ARGS='' STEAM_ARGS='-gamepadui -steamos3' GAME_WIDTH='' GAME_HEIGHT=''
   # shellcheck disable=SC1090
   if [ -f "$conf" ]; then . "$conf"; fi
 

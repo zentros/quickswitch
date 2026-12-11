@@ -197,7 +197,9 @@ Its versions of `steamos-update` ("no update", since your distribution handles u
 
 ```sh
 GAMESCOPE_ARGS='--adaptive-sync'   # extra gamescope options (HDR, filters, ...)
-STEAM_ARGS='-gamepadui'            # default: as SteamOS's session (-gamepadui -steamos3 -steampal -steamdeck)
+STEAM_ARGS='-gamepadui -steamos3'  # the default; SteamOS's session also passes -steampal
+                                   # -steamdeck, which switches Steam to its Steam Deck build
+                                   # and tells games they run on a Deck (not wanted on a PC)
 GAME_WIDTH=1280 GAME_HEIGHT=720    # resolution games see; default: the screen's
 ```
 
