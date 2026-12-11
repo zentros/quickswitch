@@ -59,6 +59,15 @@ starts with your graphical session (`graphical-session.target`).
 
 ### Setting up a game in Steam
 
+**Often nothing to do.** Recent Steam clients start each game in a systemd scope of its own,
+`app-steam-app<appid>-<pid>.scope`, which holds the reaper, Proton, wineserver and the game.
+The service tracks those scopes as sessions directly. Check with `qs sessions` while a game
+runs: if the game is listed, it is ready.
+
+On the test machine (Hyprland, CachyOS), Cyberpunk 2077 was found this way with all 18
+processes, without any launch option.
+
+**If a game isn't listed** (an older Steam, or a game started outside Steam), use the wrapper.
 For each game you want to suspend, open Steam → the game → **Properties → General → Launch
 Options**:
 
@@ -304,9 +313,14 @@ Steam ──launch option──► qs-wrap ──creates──► qs-steam-<appi
 
 - **Linux only**, and it needs cgroup v2 with a systemd user session. Steam Deck/SteamOS, Bazzite
   and CachyOS all qualify.
-- **Desktop focus.** Focus following and the "game in front" choice read X11, which covers
-  gamescope and Xwayland games. On a native Wayland desktop without Xwayland windows, the shortcut
-  falls back to the rule "the only running game, else the most recently suspended".
+- **Desktop focus.** The window in front is read from X11 (gamescope and Xwayland) and, on
+  Hyprland, from its IPC socket, which also covers native Wayland games such as Proton with
+  `PROTON_ENABLE_WAYLAND=1`. On other Wayland compositors, a native Wayland game is invisible to
+  the service. The shortcut then falls back to "the only running game, else the most recently
+  suspended".
+- **Native Wayland windows.** A frozen game can't answer the compositor's pings, so Hyprland may
+  show its "not responding" dialog over a suspended game. Dismiss it with **Wait**, never with
+  **Kill**. Suspend pictures aren't available for these windows.
 - **Online and anti-cheat games** may disconnect while frozen. That is the game's server deciding,
   not QuickSwitch.
 - **Unwrapped games.** A game started without `qs-wrap` and adopted later can't freeze memory
