@@ -82,8 +82,12 @@ done
 cat << EOT
 
 QuickSwitch service installed in $bindir.
-For each game: Steam → Properties → Launch Options:  $bindir/qs-wrap %command%
-Shortcut: hold View+Menu (Back+Start) for half a second in a game to suspend it; again to resume.
-Couch mode (Hyprland): qs-couch, or hold View+LB+RB; Steam's "Switch to Desktop" comes back.
-Status: qs sessions     Log: journalctl --user -u quickswitch -f     Emergency: qs recover
+Games: Steam usually runs each game in a scope of its own, which QuickSwitch uses (check with
+'qs sessions' while a game runs). If yours isn't listed, add to its Launch Options:
+  $bindir/qs-wrap %command%
+Suspend/resume: hold View+Menu (Back+Start) for half a second.
+Couch mode: 'qs-couch', the "Couch mode" app, or hold View+LB+RB; back with Steam's
+"Switch to Desktop" or the same shortcut. Your desktop's settings are not changed.
+Status: qs sessions   Diagnose: qs-service --probe   Log: journalctl --user -u quickswitch -f
+Emergency (a game stays frozen): qs recover
 EOT
