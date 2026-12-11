@@ -52,7 +52,9 @@ mkdir -p "$unitdir"
 sed "s|@BINDIR@|$bindir|g" "$here/quickswitch.service" > "$unitdir/quickswitch.service"
 systemctl --user daemon-reload
 if [ "$enable" = 1 ]; then
-  if [ "$start" = 1 ]; then systemctl --user enable --now quickswitch.service; else systemctl --user enable quickswitch.service; fi
+  # reenable: earlier versions were wanted by graphical-session.target.
+  systemctl --user reenable quickswitch.service
+  if [ "$start" = 1 ]; then systemctl --user restart quickswitch.service; fi
 fi
 
 # Controllers: the shortcut reads /dev/input/event*; logind gives the seat's user access to

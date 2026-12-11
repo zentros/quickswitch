@@ -55,6 +55,20 @@ pub struct X {
 /// One window: (window, app id, pid). The app id is 0 outside gamescope; the pid is 0 when unknown.
 pub type Win = (u32, u32, u32);
 
+/// Look, don't touch: no `STEAM_GAME` tags and no steering gamescope's focus. For a program that
+/// runs next to Steam (the QuickSwitch service): in Steam's own gamescope session, Steam's tags
+/// and Steam's focus requests decide what is on screen, and any of ours would fight them. Call
+/// before the first use of [`x`].
+static PASSIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_passive() {
+    PASSIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn passive() -> bool {
+    PASSIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The X server the launcher runs on (`DISPLAY`), if any.
 pub fn x() -> Option<&'static X> {
     static X: OnceLock<Option<X>> = OnceLock::new();
@@ -77,7 +91,7 @@ pub fn x() -> Option<&'static X> {
             net_stacking: intern(&c, false, "_NET_CLIENT_LIST_STACKING"),
         };
         let x = X { c, root, atoms, gamescope, tagged: Mutex::new(HashSet::new()) };
-        if gamescope {
+        if gamescope && !passive() {
             std::thread::Builder::new().name("gamescope tags".into()).spawn(tag_loop).ok()?;
         }
         Some(x)
@@ -252,6 +266,9 @@ impl X {
     /// Shows `w` (gamescope) or activates it (desktop).
     pub fn focus(&self, w: u32) -> bool {
         if self.mapped(w).is_none() {
+            return false;
+        }
+        if self.gamescope && passive() {
             return false;
         }
         if self.gamescope {

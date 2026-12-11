@@ -3,8 +3,9 @@
 [Unit]
 Description=QuickSwitch: suspend and resume games
 Documentation=https://github.com/zentros/quickswitch/blob/functionality-only/docs/FUNCTIONALITY-ONLY.md
+# Started with your user session, whichever desktop or gamescope session follows: the service
+# finds the display Steam runs on and moves with it (docs/FUNCTIONALITY-ONLY.md).
 After=graphical-session.target
-PartOf=graphical-session.target
 
 [Service]
 Type=simple
@@ -22,4 +23,4 @@ KillMode=mixed
 Nice=-1
 
 [Install]
-WantedBy=graphical-session.target
+WantedBy=default.target

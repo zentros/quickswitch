@@ -10,6 +10,8 @@
 #[cfg(target_os = "linux")]
 mod audio;
 #[cfg(target_os = "linux")]
+mod display;
+#[cfg(target_os = "linux")]
 mod focus;
 #[cfg(target_os = "linux")]
 mod hypr;
@@ -42,15 +44,26 @@ fn main() {
     use qs_platform::state::{Op, SessionState};
     use std::time::Duration;
 
-    // Started by systemd before the graphical session exported its variables: take them from the
-    // user manager. Done first, while this is the only thread (setting variables is not
-    // thread-safe).
-    if std::env::var_os("DISPLAY").is_none() {
-        for (k, v) in session_environment() {
-            // SAFETY: no other thread exists yet.
-            unsafe { std::env::set_var(k, v) };
+    // Which display to watch, decided first, while this is the only thread (setting variables
+    // isn't thread-safe): Steam's if it runs (display.rs), else the user manager's when systemd
+    // started us before the graphical session exported its variables.
+    if std::env::var_os("QS_SERVICE_SOCKET").is_none() {
+        let from = display::steams().or_else(|| {
+            std::env::var_os("DISPLAY").is_none().then(|| session_environment().into_iter().collect())
+        });
+        if let Some(env) = from {
+            for k in display::KEYS {
+                match env.get(k) {
+                    // SAFETY: no other thread exists yet.
+                    Some(v) => unsafe { std::env::set_var(k, v) },
+                    // SAFETY: as above.
+                    None => unsafe { std::env::remove_var(k) },
+                }
+            }
         }
     }
+    // Next to Steam: watch gamescope, never steer it or tag its windows.
+    qs_platform_linux::x11::set_passive();
 
     // Signals are taken by one thread (below), so block them everywhere first.
     // SAFETY: plain libc calls on a local signal set, before any other thread exists.
@@ -74,7 +87,8 @@ fn main() {
     };
     let settings = qs_store::Settings::load();
     log!(
-        "QuickSwitch service starting: memory {:?}, VRAM guard {:?}, shortcut {} ({} ms)",
+        "QuickSwitch service starting on {}: memory {:?}, VRAM guard {:?}, shortcut {} ({} ms)",
+        display::describe(&display::current()),
         settings.memory_mode,
         settings.vram_guard,
         settings.controller_shortcut,
@@ -92,6 +106,9 @@ fn main() {
         }
     };
     ipc::serve(listener, m.clone());
+    if std::env::var_os("QS_SERVICE_SOCKET").is_none() || std::env::var_os("QS_FOLLOW_PID").is_some() {
+        display::follow();
+    }
     input::spawn(m.clone());
     if display {
         let mm = m.clone();
@@ -165,7 +182,7 @@ fn session_environment() -> Vec<(String, String)> {
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|l| l.split_once('='))
-        .filter(|(k, _)| matches!(*k, "DISPLAY" | "XAUTHORITY" | "WAYLAND_DISPLAY" | "HYPRLAND_INSTANCE_SIGNATURE"))
+        .filter(|(k, _)| display::KEYS.contains(k))
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect()
 }

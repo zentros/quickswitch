@@ -8,12 +8,21 @@ use std::time::{Duration, Instant};
 
 /// The process owning the window in front, if there is a display.
 pub fn front_pid() -> Option<u32> {
+    // gamescope (Steam's session, or one in a window): what it shows. Its games are all its own.
+    if in_gamescope() {
+        return qs_platform_linux::desktop::foreground().map(|f| f.0);
+    }
     // Hyprland knows X11 and Wayland windows alike; X11 can't see Wayland ones (and may keep
     // naming the last X11 window, Big Picture, while a Wayland game is in front).
     if crate::hypr::available() {
         return crate::hypr::active_pid();
     }
     qs_platform_linux::desktop::foreground().map(|f| f.0)
+}
+
+/// The display watched is a gamescope's.
+pub fn in_gamescope() -> bool {
+    qs_platform_linux::x11::x().is_some_and(|x| x.gamescope)
 }
 
 /// Calls the manager whenever the window in front changes, forever.
@@ -34,6 +43,20 @@ pub fn watch(m: Arc<crate::manager::Manager>) {
 /// Puts one of `pids`' windows in front and waits, up to `wait`, until the display says it is
 /// (the nearest thing to "presented" that X11 and gamescope offer). False if it never was.
 pub fn bring_forward(pids: &[u32], wait: Duration) -> bool {
+    if in_gamescope() {
+        // Steam decides what gamescope shows (the service never steers it): wait for it to show
+        // the game, which it does once the game answers again.
+        let deadline = Instant::now() + wait;
+        loop {
+            if front_pid().is_some_and(|p| pids.contains(&p)) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
     if crate::hypr::available() {
         // Hyprland: its own window list (Wine's helper processes own hidden X11 windows, which
         // X11 would offer instead of the game's).
