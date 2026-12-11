@@ -229,6 +229,7 @@ impl Manager {
             title: s.meta.title.clone(),
             muted: s.meta.muted,
             evicted: s.meta.evicted,
+            appid: s.meta.appid,
             received,
         };
         let state = s.machine.state();
@@ -331,7 +332,7 @@ impl Manager {
             crate::preview::save(job.id, &pids);
         }
         if self.settings.return_to_steam {
-            crate::steam::show_big_picture();
+            crate::steam::show_steam();
         }
         if evict_now {
             self.clone().evict(job.id, true);
@@ -391,7 +392,7 @@ impl Manager {
             }
         }
         // Back in front, and wait (bounded) until the display really shows it.
-        let shown = outcome == Outcome::Done && crate::focus::bring_forward(&pids, PRESENT_WAIT);
+        let shown = outcome == Outcome::Done && crate::focus::bring_forward(&pids, job.appid, PRESENT_WAIT);
         log!(
             "resume {}: {outcome:?}, kernel {} ms, {}, {} ms after the input{}",
             job.title,
@@ -459,6 +460,30 @@ impl Manager {
             return;
         }
         let Some(cg) = qs_platform_linux::game_scope_of(pid) else { return };
+        let suspended_appid = {
+            let inner = self.inner.lock().unwrap();
+            let s = inner.sessions.iter().find(|s| s.cgroup == cg && s.machine.state() == SessionState::Suspended);
+            match s {
+                None => return,
+                Some(s) => s.meta.appid,
+            }
+        };
+        if crate::focus::in_gamescope() {
+            // gamescope shows the game whenever nothing else is on offer (Big Picture being
+            // rebuilt, Steam's menu closing): only Steam choosing it is "brought back". Steam
+            // lists what it wants shown first in GAMESCOPECTRL_BASELAYER_APPID.
+            if let Some(app) = suspended_appid
+                && !crate::steam::steam_prefers(app)
+            {
+                log!("a suspended game is shown, but not by Steam's choice; left suspended");
+                return;
+            }
+            // Couch mode hidden behind the desktop: nobody is looking at it.
+            if crate::couch::hidden() {
+                log!("a suspended game came to the front while couch mode is hidden; left suspended");
+                return;
+            }
+        }
         let id = {
             let inner = self.inner.lock().unwrap();
             if Instant::now() < inner.focus_quiet_until {
@@ -724,6 +749,7 @@ struct Job {
     title: String,
     muted: bool,
     evicted: bool,
+    appid: Option<u32>,
     received: Instant,
 }
 

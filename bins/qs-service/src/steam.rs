@@ -9,9 +9,39 @@ use std::process::{Command, Stdio};
 
 /// Asks the running Steam to show Big Picture (`-ifrunning`: never starts a new Steam).
 /// Returns at once.
-pub fn show_big_picture() {
+/// Steam's own interface in front of a suspended game. In gamescope (couch mode, Steam's own
+/// session) Big Picture is already open behind the game, and `steam://open/library` is what
+/// brings it forward; on a desktop, `steam://open/bigpicture`.
+pub fn show_steam() {
+    if crate::focus::in_gamescope() {
+        open("steam://open/library");
+    } else {
+        open("steam://open/bigpicture");
+    }
+}
+
+/// A running game back in front through Steam, as its Resume button does (gamescope: Steam
+/// decides what is shown). For a game already running, Steam doesn't start a second copy.
+pub fn show_game(appid: u32) {
+    open(&format!("steam://rungameid/{appid}"));
+}
+
+/// Steam wants `appid` shown rather than its own interface: it comes before Steam's app id
+/// (769) in gamescope's GAMESCOPECTRL_BASELAYER_APPID, which Steam writes. True when Steam
+/// says nothing either way.
+pub fn steam_prefers(appid: u32) -> bool {
+    const STEAM_UI: u32 = 769;
+    let Some(x) = qs_platform_linux::x11::x() else { return true };
+    let order = x.baselayer_appids();
+    match (order.iter().position(|&a| a == appid), order.iter().position(|&a| a == STEAM_UI)) {
+        (Some(game), Some(ui)) => game < ui,
+        _ => true,
+    }
+}
+
+fn open(url: &str) {
     let spawned = Command::new("steam")
-        .args(["-ifrunning", "steam://open/bigpicture"])
+        .args(["-ifrunning", url])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

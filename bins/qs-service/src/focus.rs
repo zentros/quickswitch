@@ -42,11 +42,17 @@ pub fn watch(m: Arc<crate::manager::Manager>) {
 
 /// Puts one of `pids`' windows in front and waits, up to `wait`, until the display says it is
 /// (the nearest thing to "presented" that X11 and gamescope offer). False if it never was.
-pub fn bring_forward(pids: &[u32], wait: Duration) -> bool {
+pub fn bring_forward(pids: &[u32], appid: Option<u32>, wait: Duration) -> bool {
     if in_gamescope() {
-        // Steam decides what gamescope shows (the service never steers it): wait for it to show
-        // the game, which it does once the game answers again.
+        // Steam decides what gamescope shows (the service never touches gamescope's focus).
+        // When Steam's interface is in front, the game is asked for through Steam, as its
+        // Resume button does; then wait for it to show.
         let deadline = Instant::now() + wait;
+        if !front_pid().is_some_and(|p| pids.contains(&p))
+            && let Some(app) = appid
+        {
+            crate::steam::show_game(app);
+        }
         loop {
             if front_pid().is_some_and(|p| pids.contains(&p)) {
                 return true;

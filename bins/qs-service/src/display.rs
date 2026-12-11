@@ -9,8 +9,16 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// The variables that say where the display is.
-pub const KEYS: [&str; 6] =
-    ["DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "GAMESCOPE_WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE", "SWAYSOCK"];
+/// `QS_COUCH`: Steam runs in couch mode (qs-couch sets it).
+pub const KEYS: [&str; 7] = [
+    "DISPLAY",
+    "XAUTHORITY",
+    "WAYLAND_DISPLAY",
+    "GAMESCOPE_WAYLAND_DISPLAY",
+    "HYPRLAND_INSTANCE_SIGNATURE",
+    "SWAYSOCK",
+    "QS_COUCH",
+];
 
 fn pick(env: impl Iterator<Item = (String, String)>) -> BTreeMap<String, String> {
     env.filter(|(k, v)| KEYS.contains(&k.as_str()) && !v.is_empty()).collect()

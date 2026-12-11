@@ -4,6 +4,12 @@
 
 use std::process::{Command, Stdio};
 
+/// Couch mode runs but is hidden behind the desktop: the service watches couch Steam
+/// (`QS_COUCH` in its environment) and the window manager says couch mode isn't shown.
+pub fn hidden() -> bool {
+    std::env::var_os("QS_COUCH").is_some() && crate::wm::couch_shown() == Some(false)
+}
+
 /// `qs-couch toggle`: next to this program, else on PATH. Returns at once.
 pub fn toggle() {
     let exe = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("qs-couch")));

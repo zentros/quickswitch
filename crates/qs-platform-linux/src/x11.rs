@@ -130,6 +130,12 @@ impl X {
         let _ = self.c.change_property32(PropMode::REPLACE, w, prop, AtomEnum::CARDINAL, values);
     }
 
+    /// The app ids Steam asked gamescope to show, most wanted first
+    /// (GAMESCOPECTRL_BASELAYER_APPID). Empty outside gamescope or when unset.
+    pub fn baselayer_appids(&self) -> Vec<u32> {
+        self.card32(self.root, self.atoms.ctrl_appid)
+    }
+
     /// gamescope's picture gain (1.0 = as is) for SDR and HDR content: it scales the whole
     /// screen, whatever the display. A float, sent as its bits in a CARDINAL on the root window.
     pub fn set_gain(&self, gain: f32) -> bool {
