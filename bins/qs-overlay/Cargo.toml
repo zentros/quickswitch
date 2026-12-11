@@ -1,0 +1,23 @@
+[package]
+name = "qs-overlay"
+description = "QuickSwitch's small controller-friendly overlay for the background service: suspended games, resume, suspend, close, RAM and VRAM."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "qs-overlay"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+qs-core.workspace = true
+qs-ipc.workspace = true
+qs-platform.workspace = true
+qs-platform-linux.workspace = true
+qs-store.workspace = true
+png = "0.18"
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+
+[lints]
+workspace = true

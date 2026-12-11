@@ -2544,6 +2544,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "qs-overlay"
+version = "0.0.1"
+dependencies = [
+ "eframe",
+ "png",
+ "qs-core",
+ "qs-ipc",
+ "qs-platform",
+ "qs-platform-linux",
+ "qs-store",
+]
+
+[[package]]
 name = "qs-platform"
 version = "0.0.1"
 dependencies = [
