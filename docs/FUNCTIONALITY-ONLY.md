@@ -171,7 +171,7 @@ program can't move to another display.
 | | Command | Controller |
 |---|---|---|
 | Couch mode (starts it if needed) | `qs-couch`, or the "Couch mode" app | hold **View + LB + RB** |
-| Back to the desktop | `qs-couch desktop` | hold **View + LB + RB** again |
+| Back to the desktop | `qs-couch desktop` | hold **View + LB + RB** again, or in Steam: Power → the entry that leaves Big Picture |
 | Close couch mode | `qs-couch stop` (refused while a game runs) | — |
 
 **It changes nothing in your desktop's settings.** It asks the running window manager, at run
@@ -187,6 +187,13 @@ time and through that manager's own tool, to show and hide couch mode:
 **How it starts.** Steam has to start inside gamescope. A Steam already running on the desktop is
 closed first, but only if no game is running in it: a game can't move into gamescope. Couch mode
 runs as its own user service, `qs-couch.service`.
+
+**Leaving Big Picture from Steam's menu.** The service watches couch mode's gamescope. When Steam
+leaves Big Picture (gamescope's focus goes from the Big Picture window to Steam's main window,
+`Steam`, both app 769), the service shows the desktop and reopens Big Picture behind it with
+Steam's own `steam://open/bigpicture`. The next time you come back, couch mode looks as you left
+it. Tested on the test machine with `steam://close/bigpicture`, which leaves Big Picture the same
+way: the desktop showed within 0.5 s, and Big Picture was back in couch mode.
 
 **Why not Steam's "Switch to Desktop".** Couch Steam doesn't run in SteamOS mode (`-steamos3`).
 In that mode the button starts a logout: Steam runs `steamos-session-select` and then waits for
