@@ -10,11 +10,13 @@
 #[cfg(target_os = "linux")]
 mod audio;
 #[cfg(target_os = "linux")]
+mod couch;
+#[cfg(target_os = "linux")]
 mod display;
 #[cfg(target_os = "linux")]
 mod focus;
 #[cfg(target_os = "linux")]
-mod hypr;
+mod wm;
 #[cfg(target_os = "linux")]
 mod input;
 #[cfg(target_os = "linux")]
@@ -65,6 +67,20 @@ fn main() {
     // Next to Steam: watch gamescope, never steer it or tag its windows.
     qs_platform_linux::x11::set_passive();
 
+    // `qs-service --probe`: what the service sees here (troubleshooting); changes nothing.
+    if std::env::args().nth(1).as_deref() == Some("--probe") {
+        qs_platform_linux::x11::set_passive();
+        println!("display:        {}", display::describe(&display::current()));
+        println!("Steam's:        {}", display::steams().map_or("Steam isn't running".into(), |e| display::describe(&e)));
+        println!("window manager: {}", wm::detect().map_or("none we can ask (X11/gamescope only)".into(), |w| format!("{w:?}")));
+        println!("gamescope:      {}", focus::in_gamescope());
+        let front = focus::front_pid();
+        let comm = |p: u32| std::fs::read_to_string(format!("/proc/{p}/comm")).unwrap_or_default().trim().to_string();
+        println!("in front:       {}", front.map_or("unknown".into(), |p| format!("pid {p} ({})", comm(p))));
+        println!("game scope:     {}", front.and_then(qs_platform_linux::game_scope_of).map_or("none".into(), |c| c.display().to_string()));
+        return;
+    }
+
     // Signals are taken by one thread (below), so block them everywhere first.
     // SAFETY: plain libc calls on a local signal set, before any other thread exists.
     let set = unsafe {
@@ -94,7 +110,7 @@ fn main() {
         settings.controller_shortcut,
         settings.controller_hold_ms
     );
-    let display = std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty()) || hypr::available();
+    let display = std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty()) || wm::available();
     if !display {
         log!("no DISPLAY: focus following and Big Picture return are off; the shortcut suspends the only running game");
     }

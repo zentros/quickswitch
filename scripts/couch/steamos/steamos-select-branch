@@ -1,0 +1,3 @@
+#!/bin/sh
+# SteamOS update branches: not used outside SteamOS.
+exit 0

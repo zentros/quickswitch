@@ -1,0 +1,3 @@
+#!/bin/sh
+# Steam Deck BIOS updates: not on this PC.
+exit 0

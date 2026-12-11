@@ -1,0 +1,5 @@
+#!/bin/sh
+# Steam's "Switch to Desktop" in couch mode (QuickSwitch). In SteamOS this ends the session,
+# which closes Steam and every game. Here it only shows the desktop workspace: Steam and the
+# game keep running. Back to couch mode: the controller shortcut or `qs-couch`.
+exec qs-couch desktop

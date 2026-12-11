@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Couch mode
+Comment=Steam's console interface in gamescope; the desktop stays one switch away
+Exec=@BINDIR@/qs-couch toggle
+Icon=steam
+Categories=Game;

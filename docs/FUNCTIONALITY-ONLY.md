@@ -157,6 +157,67 @@ picture taken when each was suspended.
 
 To open it from Big Picture, add `~/.local/bin/qs-overlay` as a non-Steam game.
 
+## Couch mode
+
+Couch mode puts Steam's console interface (Big Picture as on a Steam Deck, including its
+quick-access menu and performance overlay) in a full-screen gamescope window on your normal
+desktop. Going to the desktop and back is just a window switch, so **Steam and the game you are
+playing keep running**.
+
+A separate gamescope login session (SteamOS, `gamescope-session-steam`) can't do that.
+Leaving it ends gamescope, and with it Steam and every game drawing to it, because a running
+program can't move to another display.
+
+| | Command | Controller |
+|---|---|---|
+| Couch mode (starts it if needed) | `qs-couch`, or the "Couch mode" app | hold **View + LB + RB** |
+| Back to the desktop | `qs-couch desktop` | Steam → Power → **Switch to Desktop**, or **View + LB + RB** again |
+| Close couch mode | `qs-couch stop` (refused while a game runs) | Steam → Power → Exit |
+
+**It changes nothing in your desktop's settings.** It asks the running window manager, at run
+time and through that manager's own tool, to show and hide couch mode:
+
+- **Hyprland:** a special workspace, `couch`, shown over the desktop and hidden again.
+  - Both command syntaxes work: the Lua one (0.57 and later) and the classic one. A command that
+    does nothing tells which one this Hyprland uses.
+- **Sway:** a workspace, `couch`, and back to the workspace you came from.
+- **Other desktops** (KDE, GNOME…): couch mode is an ordinary full-screen window. Switch with your
+  desktop's own keys (Alt+Tab, workspaces). "Switch to Desktop" can't do it for you there.
+
+**How it starts.** Steam has to start inside gamescope. A Steam already running on the desktop is
+closed first, but only if no game is running in it: a game can't move into gamescope. Couch mode
+runs as its own user service, `qs-couch.service`.
+
+**"Switch to Desktop".** In SteamOS mode Steam calls `steamos-session-select` for this button.
+QuickSwitch puts its own version first on couch Steam's `PATH`, and it only shows the desktop.
+Its versions of `steamos-update` ("no update", since your distribution handles updates),
+`jupiter-biosupdate` and `steamos-select-branch` keep Steam's SteamOS features quiet.
+
+**Settings** go in `~/.config/quickswitch/couch.conf` (optional, shell syntax):
+
+```sh
+GAMESCOPE_ARGS='--adaptive-sync'   # extra gamescope options (HDR, filters, ...)
+STEAM_ARGS='-gamepadui'            # default: as SteamOS's session (-gamepadui -steamos3 -steampal -steamdeck)
+GAME_WIDTH=1280 GAME_HEIGHT=720    # resolution games see; default: the screen's
+```
+
+**Games that ask for Wayland.** Couch Steam doesn't see your desktop's Wayland display, so a game
+launched with `PROTON_ENABLE_WAYLAND=1` falls back to X11 inside gamescope instead of opening
+outside it.
+
+**Tested so far:**
+- gamescope in Steam mode as a window on Hyprland 0.57 with an RTX 3050: renders at the screen's
+  144 Hz.
+- Showing and hiding the couch workspace.
+- The service following Steam into a gamescope display, suspending the game it shows, and resuming
+  it when gamescope shows it again.
+
+**Not tested yet:**
+- Real Steam in couch mode.
+- What "Switch to Desktop" does with these stand-in commands.
+- Steam's Shut down/Restart buttons: in SteamOS mode they may only close couch mode.
+- Sway.
+
 ## Settings
 
 Settings live in `~/.config/quickswitch/config.toml`. Every key is optional; these are the
@@ -168,6 +229,7 @@ vram_guard = "warn"           # "off" | "warn" | "single_session"
 vram_reserve_mib = 768        # free VRAM below which a launch is risky
 controller_shortcut = "View+Menu"
 controller_hold_ms = 500
+couch_shortcut = "View+LB+RB"  # couch mode <-> desktop; "" turns it off
 mute_frozen = true            # mute a suspended game's audio streams
 freeze_on_sleep = true        # suspend running games before the PC sleeps, resume on wake
 resume_on_focus = true        # resume a suspended game Steam brings to the front
@@ -256,6 +318,7 @@ Steam ──launch option──► qs-wrap ──creates──► qs-steam-<appi
 | Problem | Check |
 |---|---|
 | `qs sessions` says the service isn't running | `systemctl --user status quickswitch`; `journalctl --user -u quickswitch -e`. |
+| Anything unclear | Run `qs-service --probe`. It prints what the service sees, and changes nothing: the display, Steam's display, the window manager it can ask (and its syntax), whether that is gamescope, the window in front, and its game scope. |
 | The game isn't listed | Its launch options must contain `qs-wrap %command%`. Steam's game log (or `journalctl --user`) should show `qs-wrap: running in …`. Run `systemctl --user list-units 'qs-*'`. |
 | The shortcut does nothing | Is the log line `controller shortcut: hold …` there? `can't read controllers` means no readable `/dev/input/event*`. Joysticks normally get a per-user permission from logind when they connect (`getfacl /dev/input/by-id/*-event-joystick`). Other log lines to look for: `shortcut pressed`, then `shortcut → …`. |
 | The shortcut reports "busy" | The press came during a transition and was dropped on purpose. Press again. |
@@ -313,11 +376,15 @@ Steam ──launch option──► qs-wrap ──creates──► qs-steam-<appi
 
 - **Linux only**, and it needs cgroup v2 with a systemd user session. Steam Deck/SteamOS, Bazzite
   and CachyOS all qualify.
-- **Desktop focus.** The window in front is read from X11 (gamescope and Xwayland) and, on
-  Hyprland, from its IPC socket, which also covers native Wayland games such as Proton with
-  `PROTON_ENABLE_WAYLAND=1`. On other Wayland compositors, a native Wayland game is invisible to
-  the service. The shortcut then falls back to "the only running game, else the most recently
-  suspended".
+- **Desktop focus.** The window in front is read from:
+  - gamescope, inside gamescope (couch mode or a gamescope session);
+  - otherwise Hyprland's socket or `swaymsg`, which also cover native Wayland games such as Proton
+    with `PROTON_ENABLE_WAYLAND=1`;
+  - otherwise X11.
+
+  On other Wayland desktops a native Wayland game is invisible to the service. The shortcut then
+  falls back to "the only running game, else the most recently suspended". In couch mode every
+  game runs inside gamescope, so this doesn't apply there.
 - **Native Wayland windows.** A frozen game can't answer the compositor's pings, so Hyprland may
   show its "not responding" dialog over a suspended game. Dismiss it with **Wait**, never with
   **Kill**. Suspend pictures aren't available for these windows.

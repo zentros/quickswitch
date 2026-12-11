@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// The variables that say where the display is.
-pub const KEYS: [&str; 5] = ["DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "GAMESCOPE_WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE"];
+pub const KEYS: [&str; 6] =
+    ["DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "GAMESCOPE_WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE", "SWAYSOCK"];
 
 fn pick(env: impl Iterator<Item = (String, String)>) -> BTreeMap<String, String> {
     env.filter(|(k, v)| KEYS.contains(&k.as_str()) && !v.is_empty()).collect()
@@ -106,6 +107,8 @@ pub fn describe(env: &BTreeMap<String, String>) -> String {
         format!("gamescope {display}")
     } else if env.contains_key("HYPRLAND_INSTANCE_SIGNATURE") {
         format!("Hyprland {display}")
+    } else if env.contains_key("SWAYSOCK") {
+        format!("Sway {display}")
     } else {
         format!("desktop {display}")
     }

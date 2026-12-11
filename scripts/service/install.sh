@@ -2,6 +2,8 @@
 # Installs the QuickSwitch service for the current user (no root):
 #   ~/.local/bin/{qs-service,qs-wrap,qs-overlay,qs}
 #   ~/.config/systemd/user/quickswitch.service (enabled and started unless --no-start)
+#   couch mode (Hyprland): ~/.local/bin/qs-couch, its SteamOS commands in
+#   ~/.local/share/quickswitch/couch/bin, and a "Couch mode" app entry
 #
 # From a checkout:  cargo build --release -p qs-service -p qs-overlay -p qs && scripts/service/install.sh
 #
@@ -36,7 +38,10 @@ fi
 if [ "$uninstall" = 1 ]; then
   systemctl --user disable --now quickswitch.service 2> /dev/null || true
   "$bindir/qs" recover 2> /dev/null || true
-  rm -f "$unitdir/quickswitch.service" "$bindir/qs-service" "$bindir/qs-wrap" "$bindir/qs-overlay"
+  "$bindir/qs-couch" stop 2> /dev/null || true
+  rm -f "$unitdir/quickswitch.service" "$bindir/qs-service" "$bindir/qs-wrap" "$bindir/qs-overlay" "$bindir/qs-couch"
+  rm -rf "${XDG_DATA_HOME:-$HOME/.local/share}/quickswitch/couch"
+  rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/applications/qs-couch.desktop"
   systemctl --user daemon-reload
   echo "QuickSwitch service removed (qs and your settings in ~/.config/quickswitch are kept)."
   echo "Remember to take 'qs-wrap %command%' out of your games' Steam launch options."
@@ -48,6 +53,15 @@ for b in qs-service qs-wrap qs-overlay qs; do
   f=$(pick "$here/$b" "$src/target/release/$b")
   install -D -m 755 "$f" "$bindir/$b"
 done
+# Couch mode (Hyprland).
+couch=$src/scripts/couch
+[ -d "$couch" ] || couch=$here/couch
+data=${XDG_DATA_HOME:-$HOME/.local/share}
+install -D -m 755 "$couch/qs-couch" "$bindir/qs-couch"
+for f in "$couch"/steamos/*; do install -D -m 755 "$f" "$data/quickswitch/couch/bin/$(basename "$f")"; done
+mkdir -p "$data/applications"
+sed "s|@BINDIR@|$bindir|g" "$couch/qs-couch.desktop" > "$data/applications/qs-couch.desktop"
+
 mkdir -p "$unitdir"
 sed "s|@BINDIR@|$bindir|g" "$here/quickswitch.service" > "$unitdir/quickswitch.service"
 systemctl --user daemon-reload
@@ -70,5 +84,6 @@ cat << EOT
 QuickSwitch service installed in $bindir.
 For each game: Steam → Properties → Launch Options:  $bindir/qs-wrap %command%
 Shortcut: hold View+Menu (Back+Start) for half a second in a game to suspend it; again to resume.
+Couch mode (Hyprland): qs-couch, or hold View+LB+RB; Steam's "Switch to Desktop" comes back.
 Status: qs sessions     Log: journalctl --user -u quickswitch -f     Emergency: qs recover
 EOT

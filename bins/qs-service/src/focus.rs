@@ -12,10 +12,10 @@ pub fn front_pid() -> Option<u32> {
     if in_gamescope() {
         return qs_platform_linux::desktop::foreground().map(|f| f.0);
     }
-    // Hyprland knows X11 and Wayland windows alike; X11 can't see Wayland ones (and may keep
-    // naming the last X11 window, Big Picture, while a Wayland game is in front).
-    if crate::hypr::available() {
-        return crate::hypr::active_pid();
+    // Hyprland or Sway know X11 and Wayland windows alike; X11 can't see Wayland ones (and may
+    // keep naming the last X11 window, Big Picture, while a Wayland game is in front).
+    if crate::wm::available() {
+        return crate::wm::active_pid();
     }
     qs_platform_linux::desktop::foreground().map(|f| f.0)
 }
@@ -57,17 +57,17 @@ pub fn bring_forward(pids: &[u32], wait: Duration) -> bool {
             std::thread::sleep(Duration::from_millis(30));
         }
     }
-    if crate::hypr::available() {
-        // Hyprland: its own window list (Wine's helper processes own hidden X11 windows, which
+    if crate::wm::available() {
+        // Hyprland or Sway: their own window list (Wine's helper processes own hidden X11 windows, which
         // X11 would offer instead of the game's).
         let deadline = Instant::now() + wait;
         let mut asked = false;
         loop {
-            if crate::hypr::active_pid().is_some_and(|p| pids.contains(&p)) {
+            if crate::wm::active_pid().is_some_and(|p| pids.contains(&p)) {
                 return true;
             }
             if !asked {
-                asked = crate::hypr::focus_any(pids);
+                asked = crate::wm::focus_any(pids);
             }
             if Instant::now() >= deadline {
                 return false;

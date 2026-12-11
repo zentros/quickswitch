@@ -23,35 +23,72 @@ fn held(p: &Gamepad) -> u32 {
     b
 }
 
-pub fn spawn(m: Arc<crate::manager::Manager>) {
-    let mask = match qs_core::chord::parse(&m.settings.controller_shortcut) {
-        Ok(mask) => mask,
+/// What a held shortcut does.
+#[derive(Clone, Copy)]
+enum Action {
+    /// Suspend the game in front, or resume one.
+    Toggle,
+    /// Couch mode <-> desktop (`qs-couch toggle`).
+    Couch,
+}
+
+fn parse(setting: &str, name: &str) -> Option<u32> {
+    if setting.trim().is_empty() {
+        return None;
+    }
+    match qs_core::chord::parse(setting) {
+        Ok(mask) => Some(mask),
         Err(e) => {
-            crate::log!("controller shortcut '{}' is not valid ({e}); using View+Menu", m.settings.controller_shortcut);
-            bits::VIEW | bits::MENU
+            crate::log!("{name} '{setting}' is not valid ({e}); it is off");
+            None
         }
-    };
+    }
+}
+
+pub fn spawn(m: Arc<crate::manager::Manager>) {
     let hold = Duration::from_millis(m.settings.controller_hold_ms);
+    let toggle = parse(&m.settings.controller_shortcut, "controller shortcut").unwrap_or(bits::VIEW | bits::MENU);
+    // Couch mode works on any desktop (qs-couch adapts to it); the shortcut is on if it is set.
+    let couch = parse(&m.settings.couch_shortcut, "couch shortcut");
     let Some(pads) = Pads::open() else {
-        crate::log!("can't read controllers (no access to /dev/input?): the controller shortcut is off");
+        crate::log!("can't read controllers (no access to /dev/input?): the controller shortcuts are off");
         return;
     };
-    crate::log!("controller shortcut: hold {} for {} ms", qs_core::chord::name(mask), hold.as_millis());
+    crate::log!("controller shortcut: hold {} for {} ms", qs_core::chord::name(toggle), hold.as_millis());
+    if let Some(c) = couch {
+        crate::log!("couch shortcut: hold {} (couch mode <-> desktop)", qs_core::chord::name(c));
+        if c & toggle == toggle || c & toggle == c {
+            crate::log!("the couch shortcut overlaps the controller shortcut: holding one may fire both");
+        }
+    }
+    let mut chords: Vec<(Chord, Action)> = vec![(Chord::new(toggle, hold), Action::Toggle)];
+    if let Some(c) = couch {
+        chords.push((Chord::new(c, hold), Action::Couch));
+    }
     std::thread::Builder::new()
         .name("controller".into())
         .spawn(move || {
-            let mut chord = Chord::new(mask, hold);
             loop {
                 let now = Instant::now();
                 // Every controller together: Steam Input's virtual pad mirrors the real one, and
-                // either may report the press first; the chord still fires once.
+                // either may report the press first; a chord still fires once.
                 let all = (0..SLOTS).filter_map(|s| pads.read(s)).fold(0, |a, p| a | held(&p));
-                if chord.update(all, now) {
-                    crate::log!("shortcut pressed");
+                for (chord, action) in chords.iter_mut() {
+                    if !chord.update(all, now) {
+                        continue;
+                    }
                     let m = m.clone();
-                    std::thread::spawn(move || {
-                        let r = m.toggle(now);
-                        crate::log!("shortcut → {r:?}");
+                    let action = *action;
+                    std::thread::spawn(move || match action {
+                        Action::Toggle => {
+                            crate::log!("shortcut pressed");
+                            let r = m.toggle(now);
+                            crate::log!("shortcut → {r:?}");
+                        }
+                        Action::Couch => {
+                            crate::log!("couch shortcut pressed");
+                            crate::couch::toggle();
+                        }
                     });
                 }
                 std::thread::sleep(POLL);
