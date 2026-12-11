@@ -17,6 +17,8 @@ RestartSec=1
 RestartPreventExitStatus=3
 # Thawing many games and unmuting them can take a moment.
 TimeoutStopSec=20
+# Helpers (the sleep watcher's gdbus) go with the service instead of holding up its stop.
+KillMode=mixed
 Nice=-1
 
 [Install]

@@ -8,7 +8,12 @@ use std::time::{Duration, Instant};
 
 /// The process owning the window in front, if there is a display.
 pub fn front_pid() -> Option<u32> {
-    qs_platform_linux::desktop::foreground().map(|f| f.0).or_else(crate::hypr::active_pid)
+    // Hyprland knows X11 and Wayland windows alike; X11 can't see Wayland ones (and may keep
+    // naming the last X11 window, Big Picture, while a Wayland game is in front).
+    if crate::hypr::available() {
+        return crate::hypr::active_pid();
+    }
+    qs_platform_linux::desktop::foreground().map(|f| f.0)
 }
 
 /// Calls the manager whenever the window in front changes, forever.
@@ -29,8 +34,9 @@ pub fn watch(m: Arc<crate::manager::Manager>) {
 /// Puts one of `pids`' windows in front and waits, up to `wait`, until the display says it is
 /// (the nearest thing to "presented" that X11 and gamescope offer). False if it never was.
 pub fn bring_forward(pids: &[u32], wait: Duration) -> bool {
-    if crate::hypr::available() && qs_platform_linux::desktop::visible_windows(pids).is_empty() {
-        // A native Wayland window (or one Hyprland knows better than X11 does).
+    if crate::hypr::available() {
+        // Hyprland: its own window list (Wine's helper processes own hidden X11 windows, which
+        // X11 would offer instead of the game's).
         let deadline = Instant::now() + wait;
         let mut asked = false;
         loop {

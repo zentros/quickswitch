@@ -287,7 +287,10 @@ impl Manager {
             (Err(_), _) => Outcome::Failed,
         };
         let pids = cgroup_procs(&job.cgroup);
-        let mute = self.settings.mute_frozen && outcome == Outcome::Done;
+        // Not muted: PipeWire plays silence for a frozen game by itself, and a mute sent after
+        // the freeze only went through once the game was thawed (5 and 16 s on the test
+        // machine), holding up every later audio change.
+        let mute = false;
         let evict_now = outcome == Outcome::Done && self.settings.memory_mode == MemoryMode::Aggressive;
         {
             let mut inner = self.inner.lock().unwrap();
@@ -459,6 +462,7 @@ impl Manager {
         let id = {
             let inner = self.inner.lock().unwrap();
             if Instant::now() < inner.focus_quiet_until {
+                log!("a suspended game came to the front right after suspending; left suspended");
                 return;
             }
             inner.sessions.iter().find(|s| s.cgroup == cg && s.machine.state() == SessionState::Suspended).map(|s| s.meta.id)
