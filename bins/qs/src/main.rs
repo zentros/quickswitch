@@ -49,6 +49,83 @@ enum Cmd {
     /// frozen QuickSwitch scope). Safe to run any time, from any terminal or over SSH.
     #[command(alias = "recover")]
     Panic,
+    /// Service: list the games the QuickSwitch service tracks.
+    Sessions,
+    /// Service: suspend a session (by id from `qs sessions`).
+    Suspend {
+        id: u64,
+        /// Wait until the kernel confirms it.
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Service: resume a session.
+    Resume {
+        id: u64,
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Service: what the controller shortcut does (suspend the game in front, or resume).
+    Toggle,
+    /// Service: end a session for good. Unsaved progress is lost.
+    Close { id: u64 },
+    /// Service: RAM, swap and video memory, and what each session holds.
+    Mem,
+}
+
+#[cfg(target_os = "linux")]
+fn service(req: qs_ipc::service::ServiceRequest) -> Result<qs_ipc::service::ServiceReply> {
+    let mut c = qs_ipc::service::client::Client::connect()
+        .context("the QuickSwitch service isn't running (systemctl --user start quickswitch)")?;
+    Ok(c.call(&req)?)
+}
+
+#[cfg(target_os = "linux")]
+fn print_sessions(sessions: &[qs_ipc::service::SessionInfo]) {
+    if sessions.is_empty() {
+        println!("no games (start them from Steam with 'qs-wrap %command%' in their launch options)");
+    }
+    for s in sessions {
+        let vram = s.vram.map(|v| format!(", VRAM {}", human_bytes(v))).unwrap_or_default();
+        let err = s.last_error.as_ref().map(|e| format!("  [last error: {e}]")).unwrap_or_default();
+        println!(
+            "{:>3}  {:<12} {}  (RAM {}, swap {}{vram}, {} processes){err}",
+            s.id,
+            s.state.label(),
+            s.title,
+            human_bytes(s.resident),
+            human_bytes(s.swapped),
+            s.processes
+        );
+    }
+}
+
+/// Sends a suspend/resume and, with `wait`, polls until the session leaves its transition.
+#[cfg(target_os = "linux")]
+fn transition(req: qs_ipc::service::ServiceRequest, id: u64, wait: bool) -> Result<()> {
+    use qs_ipc::service::{ServiceReply, ServiceRequest};
+    let t0 = std::time::Instant::now();
+    match service(req)? {
+        ServiceReply::Accepted { state, .. } => println!("accepted: {state}"),
+        ServiceReply::Busy { state, .. } => bail!("busy ({state}); the request was dropped, not queued"),
+        ServiceReply::Error { message } => bail!(message),
+        other => bail!("unexpected answer: {other:?}"),
+    }
+    while wait {
+        std::thread::sleep(Duration::from_millis(5));
+        if let ServiceReply::Session { session } = service(ServiceRequest::Status { id })?
+            && !session.state.busy()
+        {
+            println!("{} in {}", session.state, ms(t0.elapsed()));
+            if let Some(e) = session.last_error {
+                bail!(e);
+            }
+            break;
+        }
+        if t0.elapsed() > Duration::from_secs(15) {
+            bail!("no answer within 15 s");
+        }
+    }
+    Ok(())
 }
 
 fn backend() -> Box<dyn ProcessBackend> {
@@ -282,6 +359,39 @@ fn main() -> Result<()> {
             if failed > 0 {
                 bail!("{failed} target(s) could not be thawed; see above");
             }
+        }
+        #[cfg(target_os = "linux")]
+        Cmd::Sessions => match service(qs_ipc::service::ServiceRequest::List)? {
+            qs_ipc::service::ServiceReply::Sessions { sessions } => print_sessions(&sessions),
+            other => bail!("unexpected answer: {other:?}"),
+        },
+        #[cfg(target_os = "linux")]
+        Cmd::Suspend { id, wait } => transition(qs_ipc::service::ServiceRequest::Suspend { id }, id, wait)?,
+        #[cfg(target_os = "linux")]
+        Cmd::Resume { id, wait } => transition(qs_ipc::service::ServiceRequest::Resume { id }, id, wait)?,
+        #[cfg(target_os = "linux")]
+        Cmd::Toggle => println!("{:?}", service(qs_ipc::service::ServiceRequest::Toggle)?),
+        #[cfg(target_os = "linux")]
+        Cmd::Close { id } => match service(qs_ipc::service::ServiceRequest::Terminate { id })? {
+            qs_ipc::service::ServiceReply::Ok => println!("closed"),
+            other => bail!("{other:?}"),
+        },
+        #[cfg(target_os = "linux")]
+        Cmd::Mem => match service(qs_ipc::service::ServiceRequest::Memory)? {
+            qs_ipc::service::ServiceReply::Memory { memory: m, sessions } => {
+                println!("RAM  {} free of {}", human_bytes(m.ram_available), human_bytes(m.ram_total));
+                println!("swap {} free of {}", human_bytes(m.swap_free), human_bytes(m.swap_total));
+                match (m.vram_used, m.vram_total) {
+                    (Some(u), Some(t)) => println!("VRAM {} used of {}", human_bytes(u), human_bytes(t)),
+                    _ => println!("VRAM unknown (no NVML or DRM counters)"),
+                }
+                print_sessions(&sessions);
+            }
+            other => bail!("unexpected answer: {other:?}"),
+        },
+        #[cfg(not(target_os = "linux"))]
+        Cmd::Sessions | Cmd::Suspend { .. } | Cmd::Resume { .. } | Cmd::Toggle | Cmd::Close { .. } | Cmd::Mem => {
+            bail!("the QuickSwitch service runs on Linux")
         }
     }
     Ok(())

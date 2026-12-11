@@ -95,6 +95,19 @@ pub struct Settings {
     /// service), e.g. `"View+Menu"`. Held for `controller_hold_ms`.
     pub controller_shortcut: String,
     pub controller_hold_ms: u64,
+    /// Service: a suspended game that Steam brings back to the front (you picked it in Big
+    /// Picture) is resumed automatically.
+    pub resume_on_focus: bool,
+    /// Service: after suspending, ask Steam to show Big Picture.
+    pub return_to_steam: bool,
+    /// Service: a Steam game started without the launch wrapper is moved into its own scope
+    /// when the shortcut is first used on it (best effort: see docs/FUNCTIONALITY-ONLY.md).
+    pub adopt_unwrapped: bool,
+    /// Service: thaw every suspended game when the service is stopped on purpose, so stopping
+    /// it can never leave a game frozen. A crash or restart keeps them suspended.
+    pub thaw_on_exit: bool,
+    /// Service: save a picture of each game as it is suspended (gamescope or X11).
+    pub previews: bool,
 }
 
 impl Default for Settings {
@@ -119,6 +132,11 @@ impl Default for Settings {
             vram_reserve_mib: 768,
             controller_shortcut: "View+Menu".into(),
             controller_hold_ms: 500,
+            resume_on_focus: true,
+            return_to_steam: true,
+            adopt_unwrapped: true,
+            thaw_on_exit: true,
+            previews: true,
         }
     }
 }

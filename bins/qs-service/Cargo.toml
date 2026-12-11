@@ -1,0 +1,33 @@
+[package]
+name = "qs-service"
+description = "QuickSwitch as a background service next to Steam Big Picture: suspend and resume games with a controller shortcut, memory and VRAM safety, recovery."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "qs-service"
+path = "src/main.rs"
+
+[[bin]]
+name = "qs-wrap"
+path = "src/wrap.rs"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+qs-core.workspace = true
+qs-ipc.workspace = true
+qs-library.workspace = true
+qs-platform.workspace = true
+qs-platform-linux.workspace = true
+qs-store.workspace = true
+libc.workspace = true
+png = "0.18"
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

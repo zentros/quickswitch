@@ -21,6 +21,7 @@ qs-platform-windows.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 qs-platform-linux.workspace = true
+qs-ipc.workspace = true
 
 [lints]
 workspace = true

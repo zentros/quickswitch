@@ -2464,6 +2464,7 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "clap",
+ "qs-ipc",
  "qs-platform",
  "qs-platform-linux",
  "qs-platform-windows",
@@ -2488,6 +2489,7 @@ dependencies = [
  "qs-platform-linux",
  "qs-platform-windows",
  "qs-store",
+ "tempfile",
  "windows 0.101.0",
  "windows-sys 0.101.0",
 ]
@@ -2496,6 +2498,7 @@ dependencies = [
 name = "qs-ipc"
 version = "0.0.1"
 dependencies = [
+ "qs-core",
  "serde",
  "serde_json",
  "windows-sys 0.101.0",
@@ -2575,6 +2578,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "qs-service"
+version = "0.0.1"
+dependencies = [
+ "libc",
+ "png",
+ "qs-core",
+ "qs-ipc",
+ "qs-library",
+ "qs-platform",
+ "qs-platform-linux",
+ "qs-store",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "qs-store"
 version = "0.0.1"
 dependencies = [
@@ -2590,6 +2610,7 @@ dependencies = [
 name = "qs-testkit"
 version = "0.0.1"
 dependencies = [
+ "libc",
  "qs-platform",
  "qs-platform-linux",
  "qs-platform-windows",

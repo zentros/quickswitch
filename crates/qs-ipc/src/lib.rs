@@ -3,6 +3,9 @@
 //! Transport: a per-user named pipe that rejects remote clients. Framing: one JSON message per line.
 //! M1 keeps JSON for debuggability; the agent/overlay split later moves to postcard frames.
 
+#[cfg(unix)]
+pub mod service;
+
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
