@@ -137,11 +137,14 @@ impl Nvml {
             .map(|m| GpuMemory { used: m.used, total: m.total, source: "nvml" })
     }
 
-    /// Bytes per process, graphics and compute contexts together, across GPUs.
+    /// Bytes per process on each GPU, summed across GPUs. A process with both graphics and
+    /// compute contexts (`C+G` in nvidia-smi, e.g. DLSS/PhysX games) is in both lists with the
+    /// same total, so it counts once per GPU.
     fn per_process(&self) -> Option<HashMap<u32, u64>> {
         let mut out: HashMap<u32, u64> = HashMap::new();
         let mut any = false;
         for &d in &self.devices {
+            let mut on_device: HashMap<u32, u64> = HashMap::new();
             for query in [self.graphics, self.compute] {
                 let mut list = vec![NvmlProcess::default(); 64];
                 let mut n = list.len() as c_uint;
@@ -159,9 +162,13 @@ impl Nvml {
                 any = true;
                 for p in &list[..(n as usize).min(list.len())] {
                     if p.used_gpu_memory != NOT_AVAILABLE {
-                        *out.entry(p.pid).or_default() += p.used_gpu_memory;
+                        let e = on_device.entry(p.pid).or_default();
+                        *e = (*e).max(p.used_gpu_memory);
                     }
                 }
+            }
+            for (pid, bytes) in on_device {
+                *out.entry(pid).or_default() += bytes;
             }
         }
         any.then_some(out)
