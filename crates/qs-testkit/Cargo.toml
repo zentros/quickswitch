@@ -26,6 +26,7 @@ tempfile.workspace = true
 qs-platform-windows.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+libc.workspace = true
 qs-platform-linux.workspace = true
 
 [lints]

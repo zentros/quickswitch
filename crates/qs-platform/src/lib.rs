@@ -90,6 +90,47 @@ pub struct EvictReport {
     pub after: MemStats,
     pub elapsed: Duration,
     pub note: Option<String>,
+    /// Stopped early because the game was asked to resume (or the time budget ran out).
+    pub cancelled: bool,
+}
+
+impl EvictReport {
+    /// Bytes that left RAM.
+    pub fn moved(&self) -> u64 {
+        self.before.resident.saturating_sub(self.after.resident)
+    }
+
+    /// True only if most of the game's memory really left RAM. A game that gave up a few
+    /// hundred megabytes of many gigabytes is not "on disk".
+    pub fn mostly_evicted(&self) -> bool {
+        !self.cancelled && self.before.resident > 0 && self.after.resident <= self.before.resident / 4
+    }
+}
+
+/// Limits for [`ProcessBackend::evict_with`]: memory work must never hold up a resume.
+#[derive(Debug, Clone, Copy)]
+pub struct EvictOptions<'a> {
+    /// Stop as soon as this is set (checked between bounded chunks of work).
+    pub cancel: Option<&'a std::sync::atomic::AtomicBool>,
+    /// Give up after this long, whatever is left.
+    pub budget: Duration,
+    /// At most this many bytes; `None`: as much as the kernel will take.
+    pub max_bytes: Option<u64>,
+    /// Also page out memory charged outside the game's own cgroup, process by process (Linux
+    /// `process_madvise`). Slow and disk-heavy: for the Aggressive preset only.
+    pub per_process: bool,
+}
+
+impl Default for EvictOptions<'_> {
+    fn default() -> Self {
+        Self { cancel: None, budget: Duration::from_secs(30), max_bytes: None, per_process: true }
+    }
+}
+
+impl EvictOptions<'_> {
+    pub fn stop(&self) -> bool {
+        self.cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -142,6 +183,12 @@ pub trait ProcessBackend {
 
     /// Push the group's memory out to the pagefile / swap. Call on a frozen group.
     fn evict(&self, group: &Group) -> Result<EvictReport>;
+
+    /// [`ProcessBackend::evict`] within limits: cancellable, time-boxed, optionally partial.
+    /// Backends that can't stop half-way ignore the limits.
+    fn evict_with(&self, group: &Group, _opts: &EvictOptions<'_>) -> Result<EvictReport> {
+        self.evict(group)
+    }
 
     /// Ask the kernel to read evicted memory back in, ahead of thawing.
     fn prefetch(&self, group: &Group) -> Result<PrefetchReport>;

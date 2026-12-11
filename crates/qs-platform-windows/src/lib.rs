@@ -339,6 +339,7 @@ impl ProcessBackend for WindowsBackend {
             after,
             elapsed: t0.elapsed(),
             note: (!failures.is_empty()).then(|| format!("not evicted: {}", failures.join("; "))),
+            cancelled: false,
         })
     }
 
