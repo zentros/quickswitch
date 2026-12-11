@@ -72,11 +72,20 @@ pub fn spawn(m: Arc<crate::manager::Manager>) {
                 let now = Instant::now();
                 // Every controller together: Steam Input's virtual pad mirrors the real one, and
                 // either may report the press first; a chord still fires once.
-                let all = (0..SLOTS).filter_map(|s| pads.read(s)).fold(0, |a, p| a | held(&p));
+                let per: Vec<(u32, u32)> = (0..SLOTS).filter_map(|s| pads.read(s).map(|p| (s, held(&p)))).collect();
+                let all = per.iter().fold(0, |a, p| a | p.1);
                 for (chord, action) in chords.iter_mut() {
                     if !chord.update(all, now) {
                         continue;
                     }
+                    // Which controller held what: Steam Input's virtual pad can press buttons
+                    // of its own (for example while Steam's interface opens).
+                    let who: Vec<String> = per
+                        .iter()
+                        .filter(|p| p.1 != 0)
+                        .map(|(s, b)| format!("controller {s}: {}", qs_core::chord::name(*b)))
+                        .collect();
+                    crate::log!("buttons held: {}", who.join("; "));
                     let m = m.clone();
                     let action = *action;
                     std::thread::spawn(move || match action {
