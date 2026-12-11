@@ -135,7 +135,7 @@ pub fn start(game: &qs_library::Game, exe: &Path, args: &str, dir: Option<&Path>
         let store_env = w.env.iter().map(|(k, v)| (k.clone(), std::ffi::OsString::from(v)));
         p.env = store_env.chain(p.env).collect();
     }
-    eprintln!("QS Launcher: {} with {}", game.title, r.name);
+    log!("{} with {}", game.title, r.name);
     crate::os::shell::start_command(&p.argv, args, &p.env, dir).map_err(|e| e.to_string())
 }
 

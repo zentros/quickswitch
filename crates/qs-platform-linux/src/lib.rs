@@ -55,10 +55,35 @@ impl LinuxBackend {
     }
 
     /// The group rooted at `root`, moved into its own scope so it freezes as one. `extra` PIDs
-    /// (Windows: the game's Job) are already in the scope on Linux, since the scope holds every
-    /// child the game starts.
-    pub fn group_with(&self, root: ProcKey, _extra: &[u32]) -> Result<Group> {
-        self.adopt(root)
+    /// (the process that owns the game's window, Windows: the game's Job) join the scope too
+    /// when they aren't in it: a game whose window belongs to a process outside the root's tree
+    /// (started by a launcher that then exited, or through wineserver) would otherwise keep
+    /// running while its root is frozen.
+    pub fn group_with(&self, root: ProcKey, extra: &[u32]) -> Result<Group> {
+        let mut group = self.adopt(root)?;
+        let Some(cg) = group.cgroup.clone() else { return Ok(group) };
+        let Some(scope) = cg.file_name().and_then(|n| n.to_str()).map(str::to_string) else { return Ok(group) };
+        let mut outside: Vec<ProcInfo> = Vec::new();
+        for &pid in extra {
+            if group.members.iter().any(|m| m.key.pid == pid) || outside.iter().any(|m| m.key.pid == pid) {
+                continue;
+            }
+            let Some(info) = read_stat(pid) else { continue };
+            if cgroup_of(pid).is_ok_and(|rel| abs(&rel) == cg) {
+                continue;
+            }
+            for m in self.tree(info.key).unwrap_or_default() {
+                if deny::protected(&m.name, m.key.pid, own_pid()).is_none() && !outside.iter().any(|o| o.key == m.key) {
+                    outside.push(m);
+                }
+            }
+        }
+        if !outside.is_empty() {
+            let pids: Vec<u32> = outside.iter().map(|m| m.key.pid).collect();
+            move_into_scope(&scope, &pids, group.root_name())?;
+            group.members.extend(outside);
+        }
+        Ok(group)
     }
 
     /// The `ProcKey` of a live PID.

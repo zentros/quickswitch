@@ -2554,6 +2554,7 @@ version = "0.0.1"
 dependencies = [
  "gilrs",
  "libc",
+ "png",
  "qs-core",
  "qs-platform",
  "serde_json",

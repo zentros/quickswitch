@@ -71,10 +71,64 @@ pub fn client_rect_on_screen(_w: WindowId) -> Option<RECT> {
     None
 }
 
-/// A window's pixels (the Guide panel and Quick Resume show a game's last frame).
+/// A window's pixels (the Guide panel and Quick Resume show a game's last frame). Under
+/// gamescope, from gamescope's own screenshot: X11 sees nothing of a game that presents through
+/// Vulkan (DXVK, VKD3D, native Vulkan), so reading its window gives a black picture.
 pub fn capture_window(w: WindowId) -> Option<Shot> {
+    if let Some(shot) = gamescope_screenshot() {
+        return Some(shot);
+    }
     let (width, height, rgba) = crate::x11::x()?.capture(w as u32)?;
     Some(Shot { width, height, rgba })
+}
+
+/// What gamescope shows right now (the window in front), through `gamescopectl screenshot`.
+/// gamescope writes the file at its next frame, so this waits for a whole PNG, up to a second.
+fn gamescope_screenshot() -> Option<Shot> {
+    std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY")?;
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let path = dir.join(format!("qs-shot-{}.png", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let ok = Command::new("gamescopectl")
+        .arg("screenshot")
+        .arg(&path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok {
+        return None;
+    }
+    let t0 = Instant::now();
+    let shot = loop {
+        // A file still being written doesn't decode.
+        if let Some(shot) = read_png(&path) {
+            break Some(shot);
+        }
+        if t0.elapsed() > Duration::from_secs(1) {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    };
+    let _ = std::fs::remove_file(&path);
+    shot
+}
+
+/// An 8-bit RGB or RGBA PNG, as RGBA.
+fn read_png(path: &std::path::Path) -> Option<Shot> {
+    let mut dec = png::Decoder::new(BufReader::new(std::fs::File::open(path).ok()?));
+    dec.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = dec.read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    buf.truncate(info.buffer_size());
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => buf,
+        png::ColorType::Rgb => buf.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
+        _ => return None,
+    };
+    Some(Shot { width: info.width, height: info.height, rgba })
 }
 
 /// Under gamescope every game is full screen.

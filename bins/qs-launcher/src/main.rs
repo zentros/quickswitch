@@ -6,6 +6,17 @@
 //! panel; Home takes you to the library. Alt+F6 resumes the last game.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+/// A line in the session log, stamped with the time of day (hh:mm:ss.mmm), so it can be matched
+/// with the engine's activity.log and the system journal.
+macro_rules! log {
+    ($($t:tt)*) => { crate::log_line(format_args!($($t)*)) };
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn log_line(msg: std::fmt::Arguments<'_>) {
+    qs_engine::log_line("QS Launcher", msg);
+}
+
 #[cfg(any(windows, target_os = "linux"))]
 mod art;
 #[cfg(any(windows, target_os = "linux"))]

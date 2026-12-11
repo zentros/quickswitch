@@ -25,7 +25,16 @@ pub mod notify;
 pub mod server;
 pub mod shots;
 
-pub use core::{Core, HIBERNATE_OFF, SessionView, Why, exe_id, now_ms};
+pub use core::{Core, Eviction, HIBERNATE_OFF, SessionView, Why, exe_id, now_ms, run_eviction};
+
+/// A line on stderr (QS Launcher's session log on Linux), stamped with the time of day to the
+/// millisecond so it lines up with `activity.log` and the system journal.
+pub fn log_line(who: &str, msg: std::fmt::Arguments<'_>) {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let (h, m) = os::shell::local_time();
+    let (s, ms) = (since.as_secs() % 60, since.subsec_millis());
+    eprintln!("[{h:02}:{m:02}:{s:02}.{ms:03}] {who}: {msg}");
+}
 
 /// The app has no console, so panics go to `crash.log` in the state folder.
 pub fn log_panics() {
@@ -86,6 +95,14 @@ pub fn start_background(core: Arc<Mutex<Core>>, changed: impl Fn() + Send + Sync
                     c.tick();
                 }
                 changed();
+                // Frozen games' memory to disk (Linux), with the engine unlocked meanwhile.
+                loop {
+                    let Some(job) = core.lock().unwrap().next_eviction() else { break };
+                    let t0 = std::time::Instant::now();
+                    let r = run_eviction(&job);
+                    core.lock().unwrap().finish_eviction(job, r, t0.elapsed());
+                    changed();
+                }
                 std::thread::sleep(std::time::Duration::from_secs(3));
             }
         })

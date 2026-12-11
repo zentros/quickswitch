@@ -9,9 +9,9 @@ use crate::os::{Backend, audio};
 use crate::{cover, notify, shots};
 use qs_ipc::pipe::Stream;
 use qs_ipc::{Conn, Reply, RoomOffer};
-use qs_platform::{FreezeJournal, Group, MemStats, ProcInfo, ProcKey, ProcessBackend, deny, human_bytes};
+use qs_platform::{EvictReport, FreezeJournal, Group, MemStats, ProcInfo, ProcKey, ProcessBackend, deny, human_bytes};
 use qs_store::{Journal, SessionRecord, SessionStore, Settings};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -86,6 +86,28 @@ pub enum Why {
     Home,
 }
 
+/// A frozen game's memory to move to disk, off the engine lock ([`Core::next_eviction`]).
+pub struct Eviction {
+    id: u64,
+    frozen_at: u64,
+    group: Group,
+}
+
+/// Moves a queued game's memory to disk. Takes seconds for a big game: call it without holding
+/// the engine lock, then hand the result to [`Core::finish_eviction`].
+pub fn run_eviction(job: &Eviction) -> Res<EvictReport> {
+    Backend::new().evict(&job.group).map_err(s)
+}
+
+/// The processes in a session's frozen cgroup (Linux); empty elsewhere.
+fn sess_procs(rec: &SessionRecord) -> Vec<u32> {
+    rec.cgroup
+        .as_ref()
+        .and_then(|cg| std::fs::read_to_string(cg.join("cgroup.procs")).ok())
+        .map(|l| l.lines().filter_map(|p| p.trim().parse().ok()).collect())
+        .unwrap_or_default()
+}
+
 pub struct Session {
     pub rec: SessionRecord,
     /// Tracks every process the game starts (only for games started through qs-launch).
@@ -145,6 +167,12 @@ pub struct Core {
     /// back to it is instant.
     pub on_panel: Option<u64>,
     snooze_until_ms: u64,
+    /// Linux: frozen games whose memory is to go to disk, by id and freeze time. Moving
+    /// gigabytes to a swap file takes seconds, so it runs off the engine lock
+    /// ([`Core::next_eviction`]); Guide and resume never wait for it.
+    evict_queue: Vec<(u64, u64)>,
+    /// Queued or being moved right now.
+    evicting: HashSet<u64>,
     /// Called with the number of frozen games after every change (the tray badge).
     on_change: Option<Box<dyn Fn(usize) + Send>>,
 }
@@ -172,6 +200,8 @@ impl Core {
             room_offer: None,
             on_panel: None,
             snooze_until_ms: 0,
+            evict_queue: Vec::new(),
+            evicting: HashSet::new(),
             on_change: None,
         };
         core.reconcile();
@@ -225,6 +255,7 @@ impl Core {
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             let _ = writeln!(f, "[{}] {msg}", now_ms());
         }
+        crate::log_line("engine", format_args!("{msg}"));
         self.status = msg;
     }
 
@@ -318,13 +349,16 @@ impl Core {
         let pids: Vec<u32> = group.members.iter().map(|m| m.key.pid).collect();
 
         // The last frame, taken while the game is still on screen in front.
+        let t0 = Instant::now();
         let in_front = window != 0 && desktop::foreground().is_some_and(|f| f.1 == window);
         let shot = if in_front && matches!(why, Why::Hotkey | Why::PowerOff | Why::Panel) {
             system::capture_window(window)
         } else {
             None
         };
+        let t_shot = t0.elapsed();
         let muted = self.settings.mute_frozen && audio::set_muted(&pids, true).is_ok_and(|n| n > 0);
+        let t_mute = t0.elapsed() - t_shot;
         let hide = self.settings.hide_frozen_windows && matches!(why, Why::Hotkey | Why::PowerOff | Why::Home);
         let windows = if hide { desktop::hide_windows(&pids, HIDE_TIMEOUT) } else { vec![] };
         let report = match self.be.freeze(&group, &mut self.journal) {
@@ -427,6 +461,20 @@ impl Core {
         }
 
         let mut msg = format!("Froze {title} in {} ms", report.elapsed.as_millis());
+        // What a freeze cost and what it covered, for the log (a freeze that leaves the game
+        // running shows up here as a window process outside the frozen group).
+        let procs = sess_procs(&self.sessions[idx].rec);
+        crate::log_line(
+            "engine",
+            format_args!(
+                "freeze {title} ({why:?}): picture {} ms, mute {} ms, freeze {} ms; window pid {pid} {}; {} processes frozen",
+                t_shot.as_millis(),
+                t_mute.as_millis(),
+                report.elapsed.as_millis(),
+                if procs.contains(&pid) || procs.is_empty() { "inside" } else { "OUTSIDE the frozen group" },
+                procs.len()
+            ),
+        );
         let evict = match why {
             Why::Hotkey | Why::Home => self.settings.evict_on_freeze,
             // Hibernate writes RAM to disk anyway; evicting first would only add pagefile writes
@@ -434,7 +482,10 @@ impl Core {
             Why::Sleep | Why::PowerOff | Why::Panel => false,
         };
         let mut moved = None;
-        if evict {
+        if evict && cfg!(target_os = "linux") {
+            self.queue_eviction(idx);
+            msg.push_str(", moving it to disk");
+        } else if evict {
             match self.evict_idx(idx) {
                 Ok(m) => {
                     moved = Some(m);
@@ -466,6 +517,51 @@ impl Core {
         sess.rec.evicted = true;
         sess.rec.bytes_evicted += moved;
         Ok(moved)
+    }
+
+    fn queue_eviction(&mut self, idx: usize) {
+        let rec = &self.sessions[idx].rec;
+        if let Some(at) = rec.frozen_at_ms
+            && self.evicting.insert(rec.id)
+        {
+            self.evict_queue.push((rec.id, at));
+        }
+    }
+
+    /// The next queued eviction still worth doing (the game is still frozen since it was
+    /// queued). Run it with [`run_eviction`] without holding the engine lock.
+    pub fn next_eviction(&mut self) -> Option<Eviction> {
+        while let Some((id, at)) = self.evict_queue.pop() {
+            match self.index_of(id) {
+                Ok(idx) if self.sessions[idx].rec.frozen_at_ms == Some(at) => {
+                    return Some(Eviction { id, frozen_at: at, group: self.group_of(idx) });
+                }
+                _ => {
+                    self.evicting.remove(&id);
+                }
+            }
+        }
+        None
+    }
+
+    /// Records a finished eviction, unless the game was resumed meanwhile.
+    pub fn finish_eviction(&mut self, job: Eviction, r: Res<EvictReport>, took: Duration) {
+        self.evicting.remove(&job.id);
+        let Ok(idx) = self.index_of(job.id) else { return };
+        let title = self.sessions[idx].rec.title.clone();
+        match r {
+            Ok(ev) if self.sessions[idx].rec.frozen_at_ms == Some(job.frozen_at) => {
+                let moved = ev.before.resident.saturating_sub(ev.after.resident);
+                let rec = &mut self.sessions[idx].rec;
+                rec.evicted = true;
+                rec.bytes_evicted += moved;
+                let note = ev.note.map(|n| format!(" ({n})")).unwrap_or_default();
+                self.note(format!("{title} moved {} to disk in {} ms{note}", human_bytes(moved), took.as_millis()));
+                self.save();
+            }
+            Ok(_) => self.note(format!("{title} was resumed while moving to disk")),
+            Err(e) => self.note(format!("{title}'s memory stayed in RAM: {e}")),
+        }
     }
 
     /// The last frame of a frozen game, full size.
@@ -542,7 +638,10 @@ impl Core {
     /// sound and focus are the caller's business.
     fn thaw_only(&mut self, idx: usize) -> Res<()> {
         let group = self.group_of(idx);
-        if self.sessions[idx].rec.evicted {
+        // Linux reads it back after the thaw, in the background: reading gigabytes from a swap
+        // file first would hold the game (and the engine) for seconds.
+        let prefetch_after = cfg!(target_os = "linux") && self.sessions[idx].rec.evicted;
+        if self.sessions[idx].rec.evicted && !prefetch_after {
             let _ = self.be.prefetch(&group);
         }
         for t in self.be.group_targets(&group) {
@@ -555,6 +654,11 @@ impl Core {
             }
         }
         let _ = self.journal.compact_if_idle();
+        if prefetch_after {
+            std::thread::spawn(move || {
+                let _ = Backend::new().prefetch(&group);
+            });
+        }
         let rec = &mut self.sessions[idx].rec;
         rec.frozen_at_ms = None;
         rec.evicted = false;
@@ -636,6 +740,18 @@ impl Core {
     pub fn panel_to_home(&mut self, id: u64) -> Res<String> {
         let idx = self.index_of(id)?;
         if self.sessions[idx].frozen() {
+            // gamescope shows one window at a time: the game's windows need no hiding, so it
+            // stays frozen (thawing it here let it run on behind Home). Only its memory moves.
+            if cfg!(target_os = "linux") {
+                let title = self.sessions[idx].rec.title.clone();
+                let mut msg = format!("{title} stays paused");
+                if self.settings.evict_on_freeze && !self.sessions[idx].rec.evicted {
+                    self.queue_eviction(idx);
+                    msg.push_str(", moving it to disk");
+                }
+                self.note(msg.clone());
+                return Ok(msg);
+            }
             self.thaw_only(idx)?; // still muted, still on the panel's picture
         }
         self.freeze_session(id, Why::Home)
@@ -841,11 +957,17 @@ impl Core {
         if self.memory.load_pct >= RAM_HIGH_PCT
             && let Some(idx) = (0..self.sessions.len())
                 .filter(|&i| self.sessions[i].frozen() && !self.sessions[i].rec.evicted)
+                .filter(|&i| !self.evicting.contains(&self.sessions[i].rec.id))
                 .filter(|&i| Some(self.sessions[i].rec.id) != self.on_panel)
                 .min_by_key(|&i| self.sessions[i].rec.frozen_at_ms)
         {
             let title = self.sessions[idx].rec.title.clone();
-            if let Ok(moved) = self.evict_idx(idx) {
+            if cfg!(target_os = "linux") {
+                if !self.evicting.contains(&self.sessions[idx].rec.id) {
+                    self.note(format!("Memory is low, so {title} is moving to disk"));
+                    self.queue_eviction(idx);
+                }
+            } else if let Ok(moved) = self.evict_idx(idx) {
                 self.note(format!("Memory was low, so {title} moved {} to disk", human_bytes(moved)));
                 self.save();
             }

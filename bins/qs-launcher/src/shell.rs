@@ -187,7 +187,7 @@ impl Shell {
     pub fn say(&self, msg: impl Into<String>) {
         let msg = msg.into();
         // Also on stderr, for logs (the launcher has no console on Windows).
-        eprintln!("QS Launcher: {msg}");
+        log!("{msg}");
         *self.status.lock().unwrap() = (msg, Instant::now());
         (self.repaint)();
     }
@@ -501,6 +501,7 @@ impl Shell {
         self.enter_console();
         self.set_mode(Mode::Home);
         self.place_full(false);
+        check_front("Home");
     }
 
     /// Drops "always on top" so a starting game's own windows (store dialogs, splash screens,
@@ -586,15 +587,15 @@ impl Shell {
     /// the game. Anywhere else: Home.
     pub fn guide(self: &Arc<Self>) {
         let Ok(_busy) = self.guide_busy.try_lock() else {
-            eprintln!("QS Launcher: Guide: still busy with the last press");
+            log!("Guide: still busy with the last press");
             return;
         };
         if self.mode_at().elapsed() < GUIDE_SETTLE {
-            eprintln!("QS Launcher: Guide: the screen just changed");
+            log!("Guide: the screen just changed");
             return;
         }
         let _acting = self.acting.lock().unwrap();
-        eprintln!("QS Launcher: Guide in {:?}, in front: {:?}", self.mode(), desktop::foreground());
+        log!("Guide in {:?}, in front: {:?}", self.mode(), desktop::foreground());
         // Controller mouse on: Guide turns it off. Over the launcher's own screens that's all it
         // does; over a store's window it also brings the launcher back.
         if self.pointer() {
@@ -650,23 +651,27 @@ impl Shell {
     }
 
     fn open_panel(&self) {
+        let t0 = Instant::now();
         let Some(id) = self.game_in_front() else {
-            eprintln!("QS Launcher: Guide: no game in front, Home");
+            log!("Guide: no game in front, Home");
             return self.show_home();
         };
         // The game's frame is captured here, before the panel covers it.
         let frozen = {
             let mut core = self.core.lock().unwrap();
+            log!("Guide: engine free after {} ms", t0.elapsed().as_millis());
             let r = core.freeze_session(id, Why::Panel);
             if r.is_ok() {
                 core.on_panel = Some(id);
             }
             r
         };
+        log!("Guide: {frozen:?} after {} ms", t0.elapsed().as_millis());
         match frozen {
             Ok(_) => {
                 self.set_mode(Mode::Panel { id });
                 self.place_full(true);
+                check_front("panel");
             }
             Err(e) => {
                 self.say(e);
@@ -693,6 +698,8 @@ impl Shell {
         self.set_mode(Mode::Resuming { id, from_panel: panel == Some(id) });
         self.place_full(true);
         let me = self.clone();
+        let t0 = Instant::now();
+        log!("resume {id}: start");
         std::thread::spawn(move || {
             // The game that was on the panel, if it isn't the one being resumed, goes Home.
             if let Some(current) = panel
@@ -706,6 +713,7 @@ impl Shell {
                 core.on_panel = None;
                 core.resume_uncovered(id)
             };
+            log!("resume {id}: {r:?} after {} ms", t0.elapsed().as_millis());
             *me.resumed.lock().unwrap() = Some(r);
             (me.repaint)();
         });
@@ -752,11 +760,12 @@ impl Shell {
                         Some(w) => {
                             desktop::focus(w);
                             me.hide_under(Some(w));
+                            check_front("back in the game");
                         }
                         // Nothing to show: Home, rather than the launcher staying on screen
                         // while it waits for a game that isn't there.
                         None if os::shell::owns_session() => {
-                            eprintln!("QS Launcher: resumed pid {pid}, but none of {pids:?} has a window");
+                            log!("resumed pid {pid}, but none of {pids:?} has a window");
                             me.show_home();
                         }
                         None => me.hide_under(None),
@@ -772,6 +781,7 @@ impl Shell {
 
     /// Panel → Home: the game leaves the screen frozen, the library comes up.
     pub fn panel_home(&self, id: u64) {
+        log!("panel: Home");
         let r = {
             let mut core = self.core.lock().unwrap();
             core.on_panel = None;
@@ -919,7 +929,7 @@ impl Shell {
                 if let Err(e) = tracked {
                     self.say(e);
                 }
-                eprintln!("QS Launcher: {} opened its window after {:?}", game.title, started.elapsed());
+                log!("{} opened its window after {:?}", game.title, started.elapsed());
                 // After the launch screen gave up, the game still comes to the front if Home is
                 // just sitting there.
                 if !cancelled || (gave_up && mode == Mode::Home) {
@@ -1111,6 +1121,15 @@ impl Shell {
 
 /// Whether the game's store is still busy starting it (Linux: Steam's reaper for the game is
 /// running), so the launch screen keeps waiting past [`LAUNCH_TIMEOUT`].
+/// Logs, half a second after a switch, what is really on screen (gamescope may show another
+/// window than the one asked for).
+fn check_front(what: &'static str) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        log!("{what}: on screen {:?}", desktop::foreground());
+    });
+}
+
 fn store_launching(game: &Game) -> bool {
     #[cfg(target_os = "linux")]
     if let Some(app) = game.id.strip_prefix("steam:").and_then(|a| a.parse().ok()) {
