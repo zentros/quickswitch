@@ -36,6 +36,7 @@ pub mod battery;
 pub mod desktop;
 pub mod display;
 pub mod gamepad;
+pub mod gpu;
 pub mod pointer;
 pub mod shell;
 pub mod system;
