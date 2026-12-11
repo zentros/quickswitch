@@ -14,6 +14,7 @@ pub use qs_platform_windows as os;
 // Windows-only pieces have a Linux file with the same API next to them.
 #[cfg_attr(target_os = "linux", path = "linux/autostart.rs")]
 pub mod autostart;
+mod audio_queue;
 pub mod core;
 #[cfg_attr(target_os = "linux", path = "linux/cover.rs")]
 pub mod cover;
@@ -25,7 +26,7 @@ pub mod notify;
 pub mod server;
 pub mod shots;
 
-pub use core::{Core, Eviction, HIBERNATE_OFF, SessionView, Why, exe_id, now_ms, run_eviction};
+pub use core::{Core, Eviction, HIBERNATE_OFF, SessionView, VramWarning, Why, exe_id, gpu_memory, now_ms, run_eviction};
 
 /// A line on stderr (QS Launcher's session log on Linux), stamped with the time of day to the
 /// millisecond so it lines up with `activity.log` and the system journal.

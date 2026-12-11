@@ -8,7 +8,7 @@ pub mod games;
 pub mod settings;
 
 pub use games::{Compat, GameOptions, GamePrefs};
-pub use settings::{SessionRecord, SessionStore, Settings};
+pub use settings::{MemoryMode, SessionRecord, SessionStore, Settings, VramGuard};
 
 use qs_platform::{FreezeJournal, FreezeTarget, Result};
 use serde::{Deserialize, Serialize};

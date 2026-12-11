@@ -5,15 +5,20 @@
 
 use crate::os::desktop::{self, Job, WindowId};
 use crate::os::system::{self, MemoryStatus, Shot};
-use crate::os::{Backend, audio};
+use crate::os::Backend;
+use crate::audio_queue::AudioQueue;
 use crate::{cover, notify, shots};
+use qs_platform::state::{Decision, Finish, Machine, Op, Outcome, SessionState};
 use qs_ipc::pipe::Stream;
 use qs_ipc::{Conn, Reply, RoomOffer};
-use qs_platform::{EvictReport, FreezeJournal, Group, MemStats, ProcInfo, ProcKey, ProcessBackend, deny, human_bytes};
-use qs_store::{Journal, SessionRecord, SessionStore, Settings};
+use qs_platform::{
+    EvictOptions, EvictReport, FreezeJournal, Group, MemStats, ProcInfo, ProcKey, ProcessBackend, deny, human_bytes,
+};
+use qs_store::{Journal, MemoryMode, SessionRecord, SessionStore, Settings, VramGuard};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const HIDE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -91,25 +96,74 @@ pub struct Eviction {
     id: u64,
     frozen_at: u64,
     group: Group,
+    /// Set by a resume: the eviction stops at its next step.
+    cancel: Arc<AtomicBool>,
+    /// Also page out memory charged outside the game's cgroup (Aggressive only).
+    per_process: bool,
 }
 
-/// Moves a queued game's memory to disk. Takes seconds for a big game: call it without holding
-/// the engine lock, then hand the result to [`Core::finish_eviction`].
+/// How long one eviction may run before it stops by itself.
+const EVICT_BUDGET: Duration = Duration::from_secs(20);
+
+/// Moves a queued game's memory to disk in small, cancellable steps. Takes seconds for a big
+/// game: call it without holding the engine lock, then hand the result to
+/// [`Core::finish_eviction`].
 pub fn run_eviction(job: &Eviction) -> Res<EvictReport> {
-    Backend::new().evict(&job.group).map_err(s)
+    let opts = EvictOptions {
+        cancel: Some(&job.cancel),
+        budget: EVICT_BUDGET,
+        max_bytes: None,
+        per_process: job.per_process,
+    };
+    Backend::new().evict_with(&job.group, &opts).map_err(s)
 }
 
-/// The processes in a session's frozen cgroup (Linux); empty elsewhere.
+/// The processes in a session's frozen cgroup and every cgroup below it (Linux); empty elsewhere.
 fn sess_procs(rec: &SessionRecord) -> Vec<u32> {
-    rec.cgroup
-        .as_ref()
-        .and_then(|cg| std::fs::read_to_string(cg.join("cgroup.procs")).ok())
-        .map(|l| l.lines().filter_map(|p| p.trim().parse().ok()).collect())
-        .unwrap_or_default()
+    #[cfg(target_os = "linux")]
+    return rec.cgroup.as_deref().map(crate::os::cgroup_procs).unwrap_or_default();
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = rec;
+        Vec::new()
+    }
+}
+
+/// What the kernel says about a session's freezer right now (Linux cgroups). `None` elsewhere
+/// or when it can't be read: then QuickSwitch's own record stands.
+fn kernel_frozen(rec: &SessionRecord) -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    return rec.cgroup.as_deref().and_then(crate::os::kernel_frozen);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = rec;
+        None
+    }
+}
+
+/// Video memory of the GPU games run on: (used, total) bytes.
+pub fn gpu_memory() -> Option<(u64, u64)> {
+    #[cfg(target_os = "linux")]
+    return crate::os::gpu::memory().map(|m| (m.used, m.total));
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
+/// Video memory held by these processes, when the driver can say.
+fn vram_of(pids: &[u32]) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    return crate::os::gpu::used_by(pids);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pids;
+        None
+    }
 }
 
 pub struct Session {
     pub rec: SessionRecord,
+    /// Running, suspending, suspended... The kernel's view wins outside transitions.
+    pub machine: Machine,
     /// Tracks every process the game starts (only for games started through qs-launch).
     job: Option<Job>,
     /// Open connections from qs-launch stubs waiting on this game.
@@ -117,8 +171,17 @@ pub struct Session {
 }
 
 impl Session {
+    fn new(rec: SessionRecord, job: Option<Job>, stubs: Vec<Conn<Stream>>) -> Self {
+        let machine = Machine::new(if rec.frozen_at_ms.is_some() { SessionState::Suspended } else { SessionState::Running });
+        Self { rec, machine, job, stubs }
+    }
+
     pub fn frozen(&self) -> bool {
         self.rec.frozen_at_ms.is_some()
+    }
+
+    pub fn state(&self) -> SessionState {
+        self.machine.state()
     }
 }
 
@@ -136,6 +199,37 @@ pub struct SessionView {
     pub mem: Option<MemStats>,
     /// Library id (e.g. `steam:730`) when QS Launcher started the game.
     pub game: Option<String>,
+    pub state: SessionState,
+    /// Video memory the game holds (a frozen game keeps all of it), when the driver can say.
+    pub vram: Option<u64>,
+}
+
+/// Starting another game now risks running out of video memory (see [`Core::vram_check`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VramWarning {
+    /// The frozen game holding the most video memory: the one to offer closing.
+    pub id: u64,
+    pub title: String,
+    /// Video memory all frozen games hold, in bytes (0 if the driver can't say).
+    pub held: u64,
+    /// Free video memory now, if known.
+    pub free: Option<u64>,
+    /// One game at a time was chosen: the other must be closed first.
+    pub single_session: bool,
+}
+
+impl VramWarning {
+    pub fn message(&self) -> String {
+        if self.single_session {
+            return format!("One game at a time is on: close {} first", self.title);
+        }
+        let free = self.free.map(human_bytes).unwrap_or_else(|| "little".into());
+        format!(
+            "Only {free} of video memory is free ({} is paused holding {}). Close it first, or start anyway",
+            self.title,
+            human_bytes(self.held)
+        )
+    }
 }
 
 /// The last fullscreen game seen in front, so sleep and power-off can freeze games QuickSwitch
@@ -173,6 +267,14 @@ pub struct Core {
     evict_queue: Vec<(u64, u64)>,
     /// Queued or being moved right now.
     evicting: HashSet<u64>,
+    /// Linux: per session, the cancel switch of its eviction in progress.
+    evict_cancel: HashMap<u64, Arc<AtomicBool>>,
+    /// Sound changes, in order, off the engine lock.
+    audio: AudioQueue,
+    /// Video memory per session, refreshed by `tick`.
+    vram: HashMap<u64, u64>,
+    /// The GPU's video memory (used, total), refreshed by `tick`.
+    pub gpu: Option<(u64, u64)>,
     /// Called with the number of frozen games after every change (the tray badge).
     on_change: Option<Box<dyn Fn(usize) + Send>>,
 }
@@ -202,6 +304,10 @@ impl Core {
             snooze_until_ms: 0,
             evict_queue: Vec::new(),
             evicting: HashSet::new(),
+            evict_cancel: HashMap::new(),
+            audio: AudioQueue::new(),
+            vram: HashMap::new(),
+            gpu: None,
             on_change: None,
         };
         core.reconcile();
@@ -214,37 +320,78 @@ impl Core {
             let alive = self.be.alive(rec.root) || rec.members.iter().any(|m| self.be.alive(*m));
             if alive {
                 self.next_id = self.next_id.max(rec.id + 1);
-                self.sessions.push(Session { rec, job: None, stubs: Vec::new() });
+                let mut sess = Session::new(rec, None, Vec::new());
+                // The kernel, not the saved list, says whether it is frozen.
+                if sess.machine.observe(kernel_frozen(&sess.rec)) {
+                    Self::sync_record(&mut sess);
+                }
+                self.sessions.push(sess);
             }
         }
         let owned: Vec<ProcKey> =
             self.sessions.iter().filter(|s| s.frozen()).flat_map(|s| s.rec.members.clone()).collect();
         // Linux freezes a game's cgroup as one.
-        let owned_groups: Vec<&std::path::Path> =
-            self.sessions.iter().filter(|s| s.frozen()).filter_map(|s| s.rec.cgroup.as_deref()).collect();
+        let owned_groups: Vec<PathBuf> =
+            self.sessions.iter().filter(|s| s.frozen()).filter_map(|s| s.rec.cgroup.clone()).collect();
         if let Ok(outstanding) = self.journal.outstanding() {
             for o in outstanding {
                 let mine = match &o.target {
                     qs_platform::FreezeTarget::Process { key, .. } => owned.contains(key),
-                    qs_platform::FreezeTarget::Cgroup { path } => owned_groups.contains(&path.as_path()),
+                    qs_platform::FreezeTarget::Cgroup { path } => owned_groups.contains(path),
                 };
                 if !mine {
-                    for _ in 0..o.count {
-                        let _ = self.be.thaw_target(&o.target);
-                        let _ = self.journal.thawed(&o.target);
+                    // Forget the freeze only once the thaw is confirmed (or the game is gone);
+                    // otherwise it stays in the journal for the next try or `qs panic`.
+                    match self.be.thaw_target(&o.target) {
+                        Ok(_) => {
+                            for _ in 0..o.count {
+                                let _ = self.journal.thawed(&o.target);
+                            }
+                        }
+                        Err(e) => self.note(format!("Couldn't thaw {} left frozen by a crash: {e}", o.target)),
                     }
+                }
+            }
+        }
+        // Linux: a QuickSwitch scope frozen with no record anywhere (journal lost or deleted) is
+        // still ours to thaw: QuickSwitch must never be why a game stays frozen.
+        #[cfg(target_os = "linux")]
+        for cg in crate::os::qs_scopes() {
+            let owned = self.sessions.iter().any(|s| s.frozen() && s.rec.cgroup.as_deref() == Some(cg.as_path()));
+            if !owned && crate::os::kernel_frozen(&cg) == Some(true) {
+                match crate::os::thaw_cgroup(&cg) {
+                    Ok(_) => self.note(format!("Thawed {}, left frozen with no session", cg.display())),
+                    Err(e) => self.note(format!("Couldn't thaw {}: {e}", cg.display())),
                 }
             }
         }
         // A running game left muted by a crash gets its sound back.
         for sess in self.sessions.iter_mut().filter(|s| !s.frozen() && s.rec.muted) {
-            let pids: Vec<u32> = sess.rec.members.iter().map(|m| m.pid).collect();
-            let _ = audio::set_muted(&pids, false);
+            let mut pids: Vec<u32> = sess.rec.members.iter().map(|m| m.pid).collect();
+            pids.extend(sess_procs(&sess.rec));
+            self.audio.set(pids, false, &sess.rec.title);
             sess.rec.muted = false;
         }
         let _ = self.journal.compact_if_idle();
         shots::clean(&self.sessions.iter().map(|s| s.rec.id).collect::<Vec<_>>());
         self.save();
+    }
+
+    /// Brings the saved record in line with the state machine after the kernel changed it
+    /// behind QuickSwitch's back (thawed by `qs panic`, frozen by hand).
+    fn sync_record(sess: &mut Session) {
+        match sess.machine.state() {
+            SessionState::Running => {
+                sess.rec.frozen_at_ms = None;
+                sess.rec.evicted = false;
+                sess.rec.bytes_evicted = 0;
+                sess.rec.sleep_frozen = false;
+            }
+            SessionState::Suspended => {
+                sess.rec.frozen_at_ms.get_or_insert_with(now_ms);
+            }
+            _ => {}
+        }
     }
 
     /// Records a user-visible event: shown in the window and appended to `activity.log`.
@@ -294,6 +441,8 @@ impl Core {
                 pinned: s.rec.pinned,
                 mem: self.mem.get(&s.rec.id).copied(),
                 game: s.rec.game.clone(),
+                state: s.state(),
+                vram: self.vram.get(&s.rec.id).copied(),
             })
             .collect()
     }
@@ -323,11 +472,20 @@ impl Core {
 
     /// Freezes the game that `pid` belongs to. Errors are user-facing sentences.
     fn freeze(&mut self, pid: u32, window: WindowId, title: String, why: Why) -> Res<String> {
+        let t_req = Instant::now();
         let existing = self.session_for(pid);
-        if let Some(i) = existing
-            && self.sessions[i].frozen()
-        {
-            return Err(format!("{} is already frozen", self.sessions[i].rec.title));
+        if let Some(i) = existing {
+            let sess = &self.sessions[i];
+            match sess.state() {
+                SessionState::Suspended | SessionState::Suspending => {
+                    return Err(format!("{} is already frozen", sess.rec.title));
+                }
+                SessionState::Resuming => return Err(format!("{} is still resuming", sess.rec.title)),
+                SessionState::RecoveryRequired => {
+                    return Err(format!("{} needs recovery: resume or close it first", sess.rec.title));
+                }
+                SessionState::Running | SessionState::Exited => {}
+            }
         }
 
         // Root: the session's original process if it still runs (a launcher may have exited).
@@ -348,29 +506,64 @@ impl Core {
         })?;
         let pids: Vec<u32> = group.members.iter().map(|m| m.key.pid).collect();
 
-        // The last frame, taken while the game is still on screen in front.
+        // The last frame, taken while the game is still on screen in front. Windows only: on
+        // Linux the picture comes from gamescope and takes half a second, so the caller takes it
+        // after the freeze, with the engine unlocked ([`Core::store_shot`]); the game stops at
+        // once and that is the player's acknowledgement.
         let t0 = Instant::now();
-        let in_front = window != 0 && desktop::foreground().is_some_and(|f| f.1 == window);
+        let in_front = cfg!(windows) && window != 0 && desktop::foreground().is_some_and(|f| f.1 == window);
         let shot = if in_front && matches!(why, Why::Hotkey | Why::PowerOff | Why::Panel) {
             system::capture_window(window)
         } else {
             None
         };
         let t_shot = t0.elapsed();
-        let muted = self.settings.mute_frozen && audio::set_muted(&pids, true).is_ok_and(|n| n > 0);
-        let t_mute = t0.elapsed() - t_shot;
         let hide = self.settings.hide_frozen_windows && matches!(why, Why::Hotkey | Why::PowerOff | Why::Home);
         let windows = if hide { desktop::hide_windows(&pids, HIDE_TIMEOUT) } else { vec![] };
+        // The state machine: a new session starts as running; an existing one was checked above.
+        let mut machine = existing.map(|i| self.sessions[i].machine.clone()).unwrap_or(Machine::new(SessionState::Running));
+        let Decision::Start(ticket) = machine.request(Op::Suspend) else {
+            desktop::show_windows(&windows);
+            return Err(format!("{} can't be frozen right now", title));
+        };
+        let t_kernel = Instant::now();
         let report = match self.be.freeze(&group, &mut self.journal) {
             Ok(r) => r,
             Err(e) => {
                 desktop::show_windows(&windows);
-                if muted {
-                    let _ = audio::set_muted(&pids, false);
+                // Still frozen after a failed freeze and a failed rollback: needs recovery.
+                let stuck = group.cgroup.as_deref().is_some_and(|cg| {
+                    #[cfg(target_os = "linux")]
+                    return crate::os::kernel_frozen(cg) != Some(false);
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let _ = cg;
+                        false
+                    }
+                });
+                let outcome = if stuck { Outcome::Failed } else { Outcome::RolledBack };
+                machine.finish(ticket, outcome);
+                if let Some(i) = existing {
+                    self.sessions[i].machine = machine;
                 }
                 return Err(format!("Couldn't freeze: {e}"));
             }
         };
+        let t_kernel = t_kernel.elapsed();
+        if machine.finish(ticket, Outcome::Done) != Finish::Now(SessionState::Suspended) {
+            return Err("the freeze finished after something else changed the game".into());
+        }
+        // Sound off, in the background and in order with any later unmute.
+        let muted = self.settings.mute_frozen;
+        if muted {
+            let mut audio_pids = pids.clone();
+            if let Some(cg) = group.cgroup.as_deref() {
+                let _ = cg;
+                #[cfg(target_os = "linux")]
+                audio_pids.extend(crate::os::cgroup_procs(cg));
+            }
+            self.audio.set(audio_pids, true, &title);
+        }
         let mut frozen_keys: Vec<ProcKey> = report
             .frozen
             .iter()
@@ -399,8 +592,8 @@ impl Core {
                 let exe = desktop::exe_path(root.pid).unwrap_or_default();
                 let id = self.next_id;
                 self.next_id += 1;
-                self.sessions.push(Session {
-                    rec: SessionRecord {
+                self.sessions.push(Session::new(
+                    SessionRecord {
                         id,
                         title: String::new(),
                         exe,
@@ -416,13 +609,14 @@ impl Core {
                         cgroup: None,
                         game: None,
                     },
-                    job: None,
-                    stubs: Vec::new(),
-                });
+                    None,
+                    Vec::new(),
+                ));
                 self.sessions.len() - 1
             }
         };
         let sess = &mut self.sessions[idx];
+        sess.machine = machine;
         let fallback = sess.rec.exe.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         if !title.trim().is_empty() {
             sess.rec.title = title;
@@ -467,15 +661,18 @@ impl Core {
         crate::log_line(
             "engine",
             format_args!(
-                "freeze {title} ({why:?}): picture {} ms, mute {} ms, freeze {} ms; window pid {pid} {}; {} processes frozen",
+                "freeze {title} ({why:?}): accepted to frozen {} ms (picture {} ms, kernel {} ms, verified); window pid {pid} {}; {} processes frozen",
+                t_req.elapsed().as_millis(),
                 t_shot.as_millis(),
-                t_mute.as_millis(),
-                report.elapsed.as_millis(),
+                t_kernel.as_millis(),
                 if procs.contains(&pid) || procs.is_empty() { "inside" } else { "OUTSIDE the frozen group" },
                 procs.len()
             ),
         );
         let evict = match why {
+            // Linux: only the Aggressive preset moves a game to disk as soon as it is frozen;
+            // Balanced waits until memory is really short (`tick`).
+            Why::Hotkey | Why::Home if cfg!(target_os = "linux") => self.settings.memory_mode == MemoryMode::Aggressive,
             Why::Hotkey | Why::Home => self.settings.evict_on_freeze,
             // Hibernate writes RAM to disk anyway; evicting first would only add pagefile writes
             // and delay the power-off (ARCHITECTURE §4.3). The panel may close a second later.
@@ -512,9 +709,9 @@ impl Core {
     fn evict_idx(&mut self, idx: usize) -> Res<u64> {
         let group = self.group_of(idx);
         let ev = self.be.evict(&group).map_err(s)?;
-        let moved = ev.before.resident.saturating_sub(ev.after.resident);
+        let moved = ev.moved();
         let sess = &mut self.sessions[idx];
-        sess.rec.evicted = true;
+        sess.rec.evicted = ev.mostly_evicted();
         sess.rec.bytes_evicted += moved;
         Ok(moved)
     }
@@ -525,7 +722,16 @@ impl Core {
             && self.evicting.insert(rec.id)
         {
             self.evict_queue.push((rec.id, at));
+            self.evict_cancel.insert(rec.id, Arc::new(AtomicBool::new(false)));
         }
+    }
+
+    /// Stops a queued or running eviction of `id` (it is being resumed or closed).
+    fn cancel_eviction(&mut self, id: u64) {
+        if let Some(c) = self.evict_cancel.remove(&id) {
+            c.store(true, Ordering::Relaxed);
+        }
+        self.evict_queue.retain(|(q, _)| *q != id);
     }
 
     /// The next queued eviction still worth doing (the game is still frozen since it was
@@ -533,8 +739,13 @@ impl Core {
     pub fn next_eviction(&mut self) -> Option<Eviction> {
         while let Some((id, at)) = self.evict_queue.pop() {
             match self.index_of(id) {
-                Ok(idx) if self.sessions[idx].rec.frozen_at_ms == Some(at) => {
-                    return Some(Eviction { id, frozen_at: at, group: self.group_of(idx) });
+                Ok(idx)
+                    if self.sessions[idx].rec.frozen_at_ms == Some(at)
+                        && self.sessions[idx].state() == SessionState::Suspended =>
+                {
+                    let cancel = self.evict_cancel.entry(id).or_default().clone();
+                    let per_process = self.settings.memory_mode == MemoryMode::Aggressive;
+                    return Some(Eviction { id, frozen_at: at, group: self.group_of(idx), cancel, per_process });
                 }
                 _ => {
                     self.evicting.remove(&id);
@@ -547,21 +758,49 @@ impl Core {
     /// Records a finished eviction, unless the game was resumed meanwhile.
     pub fn finish_eviction(&mut self, job: Eviction, r: Res<EvictReport>, took: Duration) {
         self.evicting.remove(&job.id);
+        if self.evict_cancel.get(&job.id).is_some_and(|c| Arc::ptr_eq(c, &job.cancel)) {
+            self.evict_cancel.remove(&job.id);
+        }
         let Ok(idx) = self.index_of(job.id) else { return };
         let title = self.sessions[idx].rec.title.clone();
         match r {
             Ok(ev) if self.sessions[idx].rec.frozen_at_ms == Some(job.frozen_at) => {
-                let moved = ev.before.resident.saturating_sub(ev.after.resident);
+                let moved = ev.moved();
                 let rec = &mut self.sessions[idx].rec;
-                rec.evicted = true;
+                // "On disk" only if most of it really left RAM; a game that gave up a sliver
+                // stays shown as in RAM (and resumes just as fast).
+                rec.evicted = ev.mostly_evicted();
                 rec.bytes_evicted += moved;
                 let note = ev.note.map(|n| format!(" ({n})")).unwrap_or_default();
-                self.note(format!("{title} moved {} to disk in {} ms{note}", human_bytes(moved), took.as_millis()));
+                self.note(format!(
+                    "{title}: {} of {} left RAM in {} ms{note}",
+                    human_bytes(moved),
+                    human_bytes(ev.before.resident),
+                    took.as_millis()
+                ));
                 self.save();
             }
             Ok(_) => self.note(format!("{title} was resumed while moving to disk")),
             Err(e) => self.note(format!("{title}'s memory stayed in RAM: {e}")),
         }
+    }
+
+    /// The last frame of a frozen game, taken after the freeze with the engine unlocked (Linux:
+    /// gamescope's screenshot takes about half a second). Ignored if the game was resumed
+    /// meanwhile, so a late picture never replaces a newer one.
+    pub fn store_shot(&mut self, id: u64, frozen_at_ms: Option<u64>, shot: Shot) {
+        let Ok(idx) = self.index_of(id) else { return };
+        if self.sessions[idx].rec.frozen_at_ms != frozen_at_ms || !self.sessions[idx].frozen() {
+            return;
+        }
+        let shot = Arc::new(shot);
+        self.shots.insert(id, shot.clone());
+        shots::save_async(id, shot);
+    }
+
+    /// When `id` was frozen (to pair with [`Core::store_shot`]).
+    pub fn frozen_at(&self, id: u64) -> Option<u64> {
+        self.index_of(id).ok().and_then(|i| self.sessions[i].rec.frozen_at_ms)
     }
 
     /// The last frame of a frozen game, full size.
@@ -589,7 +828,21 @@ impl Core {
     fn resume_with(&mut self, id: u64, focus: bool, with_cover: bool) -> Res<u32> {
         let t0 = Instant::now();
         let idx = self.index_of(id)?;
-        let was_frozen = self.sessions[idx].frozen();
+        // Kernel truth first: a game thawed behind our back is simply running.
+        let k = kernel_frozen(&self.sessions[idx].rec);
+        if self.sessions[idx].machine.observe(k) {
+            Self::sync_record(&mut self.sessions[idx]);
+        }
+        let ticket = match self.sessions[idx].machine.request(Op::Resume) {
+            Decision::Start(t) => Some(t),
+            // Already running (or resuming): just bring it forward.
+            Decision::Already => None,
+            Decision::Busy => return Err(format!("{} is busy freezing; try again", self.sessions[idx].rec.title)),
+            Decision::Invalid(st) => return Err(format!("{} can't be resumed: it is {st}", self.sessions[idx].rec.title)),
+        };
+        let was_frozen = ticket.is_some();
+        // Whatever memory work is still going on for it stops now.
+        self.cancel_eviction(id);
 
         // Show the last frame over the hidden window while the game wakes up.
         let hidden = self.sessions[idx].rec.windows.first().copied().filter(|&w| w != 0 && !desktop::is_visible(w));
@@ -600,20 +853,44 @@ impl Core {
             _ => None,
         };
 
-        if was_frozen {
-            self.thaw_only(idx)?;
+        if let Some(t) = ticket {
+            let t_thaw = Instant::now();
+            let thawed = self.thaw_only(idx);
+            let outcome = match (&thawed, kernel_frozen(&self.sessions[idx].rec)) {
+                (Ok(()), Some(true)) => Outcome::Failed, // "thawed", yet the kernel says frozen
+                (Ok(()), _) => Outcome::Done,
+                (Err(_), Some(true)) => Outcome::RolledBack, // still cleanly frozen: try again later
+                (Err(_), _) => Outcome::Failed,
+            };
+            self.sessions[idx].machine.finish(t, outcome);
+            crate::log_line(
+                "engine",
+                format_args!("resume {}: thaw {:?} in {} ms", self.sessions[idx].rec.title, outcome, t_thaw.elapsed().as_millis()),
+            );
+            if let Err(e) = thawed {
+                self.save();
+                return Err(e);
+            }
+            if outcome != Outcome::Done {
+                self.save();
+                return Err(format!("{} didn't confirm it is running again", self.sessions[idx].rec.title));
+            }
         }
         let sess = &mut self.sessions[idx];
         let windows = std::mem::take(&mut sess.rec.windows);
         desktop::show_windows(&windows);
-        let pids: Vec<u32> = sess.rec.members.iter().map(|m| m.pid).collect();
+        let mut pids: Vec<u32> = sess.rec.members.iter().map(|m| m.pid).collect();
         if sess.rec.muted {
-            let _ = audio::set_muted(&pids, false);
+            pids.extend(sess_procs(&sess.rec));
+            self.audio.set(pids.clone(), false, &sess.rec.title);
         }
         if focus {
             let target = windows.first().copied().or_else(|| desktop::visible_windows(&pids).first().copied());
             if let Some(w) = target {
-                std::thread::sleep(Duration::from_millis(50)); // let the async show land first
+                // Windows: let the asynchronous show land first. Linux has nothing to wait for.
+                if cfg!(windows) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
                 desktop::focus(w);
             }
         }
@@ -634,12 +911,12 @@ impl Core {
         Ok(pid)
     }
 
-    /// Lets the game's processes run again (memory first, if it was moved to disk). Windows,
-    /// sound and focus are the caller's business.
+    /// Lets the game's processes run again, verified by the kernel (memory first, if it was
+    /// moved to disk, on Windows). Windows, sound and focus are the caller's business.
     fn thaw_only(&mut self, idx: usize) -> Res<()> {
         let group = self.group_of(idx);
-        // Linux reads it back after the thaw, in the background: reading gigabytes from a swap
-        // file first would hold the game (and the engine) for seconds.
+        // Linux reads it back after the thaw, in the background and bounded: reading gigabytes
+        // from swap first would hold the game (and the engine) for seconds.
         let prefetch_after = cfg!(target_os = "linux") && self.sessions[idx].rec.evicted;
         if self.sessions[idx].rec.evicted && !prefetch_after {
             let _ = self.be.prefetch(&group);
@@ -649,14 +926,27 @@ impl Core {
             for _ in 0..owed.max(1) {
                 self.be.thaw_target(&t).map_err(|e| format!("Couldn't resume: {e}"))?;
             }
+            // Only now, with the thaw confirmed by the kernel, is the freeze forgotten.
             for _ in 0..owed {
                 self.journal.thawed(&t).map_err(s)?;
             }
         }
         let _ = self.journal.compact_if_idle();
         if prefetch_after {
+            let title = self.sessions[idx].rec.title.clone();
             std::thread::spawn(move || {
-                let _ = Backend::new().prefetch(&group);
+                let r = Backend::new().prefetch(&group);
+                if let Ok(r) = r {
+                    crate::log_line(
+                        "engine",
+                        format_args!(
+                            "prefetch {title}: {} back in {} ms{}",
+                            human_bytes(r.bytes_requested),
+                            r.elapsed.as_millis(),
+                            r.note.map(|n| format!(" ({n})")).unwrap_or_default()
+                        ),
+                    );
+                }
             });
         }
         let rec = &mut self.sessions[idx].rec;
@@ -686,8 +976,8 @@ impl Core {
         let id = self.next_id;
         self.next_id += 1;
         let exe = desktop::exe_path(pid).unwrap_or_default();
-        self.sessions.push(Session {
-            rec: SessionRecord {
+        self.sessions.push(Session::new(
+            SessionRecord {
                 id,
                 title,
                 exe,
@@ -704,8 +994,8 @@ impl Core {
                 game,
             },
             job,
-            stubs: Vec::new(),
-        });
+            Vec::new(),
+        ));
         self.save();
         Ok(id)
     }
@@ -745,7 +1035,7 @@ impl Core {
             if cfg!(target_os = "linux") {
                 let title = self.sessions[idx].rec.title.clone();
                 let mut msg = format!("{title} stays paused");
-                if self.settings.evict_on_freeze && !self.sessions[idx].rec.evicted {
+                if self.settings.memory_mode == MemoryMode::Aggressive && !self.sessions[idx].rec.evicted {
                     self.queue_eviction(idx);
                     msg.push_str(", moving it to disk");
                 }
@@ -798,6 +1088,8 @@ impl Core {
     /// Ends a game for good (the user confirmed). Unsaved progress is lost.
     pub fn quit_game(&mut self, id: u64) -> Res<()> {
         let idx = self.index_of(id)?;
+        self.cancel_eviction(id);
+        self.sessions[idx].machine.exited();
         let group = self.group_of(idx);
         for m in &group.members {
             let _ = desktop::terminate(m.key);
@@ -869,8 +1161,8 @@ impl Core {
         self.next_id += 1;
         let title = exe.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let _ = stub.send(&Reply::Ok);
-        self.sessions.push(Session {
-            rec: SessionRecord {
+        self.sessions.push(Session::new(
+            SessionRecord {
                 id,
                 title,
                 exe,
@@ -887,8 +1179,8 @@ impl Core {
                 game: None,
             },
             job,
-            stubs: vec![stub],
-        });
+            vec![stub],
+        ));
         self.save();
     }
 
@@ -903,6 +1195,8 @@ impl Core {
             });
         self.sessions = keep;
         for s in &gone {
+            self.cancel_eviction(s.rec.id);
+            self.vram.remove(&s.rec.id);
             self.forget(s.rec.id);
         }
         if !gone.is_empty() {
@@ -931,6 +1225,32 @@ impl Core {
         if low { self.oldest_closable() } else { None }
     }
 
+    /// Before starting another game: whether video memory looks too tight, and which frozen
+    /// game holds the most of it. `None`: go ahead. Never closes anything by itself.
+    pub fn vram_check(&self) -> Option<VramWarning> {
+        let guard = self.settings.vram_guard;
+        if guard == VramGuard::Off {
+            return None;
+        }
+        let holders: Vec<&Session> = self.sessions.iter().filter(|s| s.frozen() || s.state().busy()).collect();
+        let biggest = holders.iter().max_by_key(|s| self.vram.get(&s.rec.id).copied().unwrap_or(0))?;
+        let held: u64 = holders.iter().filter_map(|s| self.vram.get(&s.rec.id)).sum();
+        let gpu = gpu_memory().or(self.gpu);
+        let free = gpu.map(|(used, total)| total.saturating_sub(used));
+        let reserve = self.settings.vram_reserve_mib << 20;
+        let tight = free.is_some_and(|f| f < reserve);
+        if guard == VramGuard::SingleSession || tight {
+            return Some(VramWarning {
+                id: biggest.rec.id,
+                title: biggest.rec.title.clone(),
+                held,
+                free,
+                single_session: guard == VramGuard::SingleSession,
+            });
+        }
+        None
+    }
+
     /// "Not now" on the memory warning.
     pub fn snooze_room_offer(&mut self) {
         self.room_offer = None;
@@ -942,21 +1262,48 @@ impl Core {
     pub fn tick(&mut self) {
         self.track_foreground();
         self.memory = system::memory_status();
+        self.gpu = gpu_memory();
+        let mut changed = false;
         for i in 0..self.sessions.len() {
             let id = self.sessions[i].rec.id;
             match self.be.mem_stats(&self.group_of(i)) {
                 Ok(m) => self.mem.insert(id, m),
                 Err(_) => self.mem.remove(&id),
             };
+            // The kernel decides what is frozen: catch thaws by `qs panic` or a crash recovery.
+            let k = kernel_frozen(&self.sessions[i].rec);
+            if self.sessions[i].machine.observe(k) {
+                let sess = &mut self.sessions[i];
+                Self::sync_record(sess);
+                let msg = format!("{} is {} (as the kernel reports)", sess.rec.title, sess.state());
+                self.note(msg);
+                changed = true;
+            }
+            if self.gpu.is_some() {
+                let mut pids: Vec<u32> = self.sessions[i].rec.members.iter().map(|m| m.pid).collect();
+                pids.extend(sess_procs(&self.sessions[i].rec));
+                pids.sort_unstable();
+                pids.dedup();
+                match vram_of(&pids) {
+                    Some(v) => self.vram.insert(id, v),
+                    None => self.vram.remove(&id),
+                };
+            }
+        }
+        if changed {
+            self.save();
         }
         if !self.settings.manage_memory {
             self.room_offer = None;
             return;
         }
-        // RAM is short: move the oldest frozen game still in RAM to disk.
-        if self.memory.load_pct >= RAM_HIGH_PCT
+        // RAM is short: move the oldest frozen game still in RAM to disk (never with memory
+        // management Disabled, and never the game on the Guide panel).
+        let may_evict = !cfg!(target_os = "linux") || self.settings.memory_mode != MemoryMode::Disabled;
+        if may_evict
+            && self.memory.load_pct >= RAM_HIGH_PCT
             && let Some(idx) = (0..self.sessions.len())
-                .filter(|&i| self.sessions[i].frozen() && !self.sessions[i].rec.evicted)
+                .filter(|&i| self.sessions[i].state() == SessionState::Suspended && !self.sessions[i].rec.evicted)
                 .filter(|&i| !self.evicting.contains(&self.sessions[i].rec.id))
                 .filter(|&i| Some(self.sessions[i].rec.id) != self.on_panel)
                 .min_by_key(|&i| self.sessions[i].rec.frozen_at_ms)

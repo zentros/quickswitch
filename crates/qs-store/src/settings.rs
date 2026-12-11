@@ -27,6 +27,36 @@ pub fn default_config_dir() -> PathBuf {
     directories::ProjectDirs::from("", "", "QuickSwitch").expect("no home directory").config_dir().to_path_buf()
 }
 
+/// How hard QuickSwitch works to get frozen games out of RAM (Linux).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryMode {
+    /// Freeze and thaw only. Frozen games stay in RAM; the kernel swaps them if it must.
+    Disabled,
+    /// Only when RAM is nearly full: move the oldest frozen game's own memory to swap, in small
+    /// cancellable steps, never on the freeze or resume path.
+    #[default]
+    Balanced,
+    /// Experimental: move every frozen game to swap right after freezing, including memory
+    /// charged outside its cgroup (page by page). Resumes get slower; uses lots of disk I/O.
+    Aggressive,
+}
+
+/// What to do about video memory when another game starts while one is frozen. Freezing does
+/// not free a game's VRAM.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VramGuard {
+    /// Say nothing.
+    Off,
+    /// Warn before starting a game while frozen games hold video memory and free VRAM is below
+    /// `vram_reserve_mib`; a second press starts it anyway.
+    #[default]
+    Warn,
+    /// One game at a time: starting another asks to close the frozen one first.
+    SingleSession,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -55,13 +85,25 @@ pub struct Settings {
     pub launcher_backdrop: bool,
     /// Linux: the runner for Windows games that have none chosen (none: the newest GE-Proton).
     pub default_runner: Option<String>,
+    /// Linux: what happens to frozen games' memory. Replaces `evict_on_freeze` there.
+    pub memory_mode: MemoryMode,
+    /// Video memory safety before starting another game.
+    pub vram_guard: VramGuard,
+    /// Free VRAM, in MiB, below which starting another game is risky.
+    pub vram_reserve_mib: u64,
+    /// Controller shortcut that suspends the game in front or resumes the last one (QuickSwitch
+    /// service), e.g. `"View+Menu"`. Held for `controller_hold_ms`.
+    pub controller_shortcut: String,
+    pub controller_hold_ms: u64,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             hotkey: "Alt+F5".into(),
-            evict_on_freeze: true,
+            // Moving a game to disk the moment it is frozen made resumes take seconds and kept
+            // the disk busy; memory_mode handles memory pressure instead.
+            evict_on_freeze: false,
             hide_frozen_windows: true,
             start_with_windows: true,
             resume_hotkey: "Alt+F6".into(),
@@ -72,6 +114,11 @@ impl Default for Settings {
             boot_into_launcher: false,
             launcher_backdrop: true,
             default_runner: None,
+            memory_mode: MemoryMode::default(),
+            vram_guard: VramGuard::default(),
+            vram_reserve_mib: 768,
+            controller_shortcut: "View+Menu".into(),
+            controller_hold_ms: 500,
         }
     }
 }
@@ -154,10 +201,20 @@ mod tests {
     fn settings_defaults_fill_missing_keys() {
         let s: Settings = toml::from_str("hotkey = \"Ctrl+F9\"").unwrap();
         assert_eq!(s.hotkey, "Ctrl+F9");
-        assert!(s.evict_on_freeze);
+        assert!(!s.evict_on_freeze);
+        assert_eq!(s.memory_mode, MemoryMode::Balanced);
+        assert_eq!(s.vram_guard, VramGuard::Warn);
         assert!(s.hide_frozen_windows);
         assert_eq!(s.resume_hotkey, "Alt+F6");
         assert!(s.mute_frozen && s.freeze_on_sleep && s.manage_memory);
+    }
+
+    #[test]
+    fn presets_parse() {
+        let s: Settings = toml::from_str("memory_mode = \"disabled\"\nvram_guard = \"single_session\"").unwrap();
+        assert_eq!(s.memory_mode, MemoryMode::Disabled);
+        assert_eq!(s.vram_guard, VramGuard::SingleSession);
+        assert_eq!(s.controller_shortcut, "View+Menu");
     }
 
     #[test]
