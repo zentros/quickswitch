@@ -1,0 +1,313 @@
+# QuickSwitch, functionality-only edition
+
+The `functionality-only` branch is QuickSwitch without the launcher. Steam Big Picture stays the
+interface: library, store, launching, Steam Input and the overlay. QuickSwitch runs in the
+background and adds what Steam lacks: **suspend a game, play another, and come back to the first
+exactly where you left it.**
+
+| Part | What it is |
+|---|---|
+| `qs-service` | Background user service. Tracks games, freezes and thaws them, handles the controller shortcut, follows Steam's focus, manages memory and VRAM, and serves the socket API. |
+| `qs-wrap` | Steam launch option (`qs-wrap %command%`). Starts the game inside its own cgroup scope. |
+| `qs` | Command line: `qs sessions`, `suspend`, `resume`, `toggle`, `close`, `mem`, `recover`. |
+| `qs-overlay` | Optional small full-screen list for a controller: resume, suspend, close, RAM and VRAM. Also the "video memory is short" prompt. |
+
+Nothing runs as root. Nothing in Steam's files is edited.
+
+The launcher edition is still on the main line of branches. Both share the reliability work
+described in [RELIABILITY.md](RELIABILITY.md).
+
+## Status: implemented, tested, experimental
+
+| | Implemented | Tested here (real kernel, synthetic games) | Not yet verified |
+|---|---|---|---|
+| Wrapper scope, discovery, per-game state machine | yes | yes, end to end | with real Steam games |
+| Suspend / resume over the socket and CLI | yes | yes: accepted in about 0.3 ms, kernel-verified in under 3 ms | with a multi-GB game |
+| Rapid and simultaneous presses, nothing replayed | yes | yes, 16 runs | with a physical controller |
+| Service restart keeps games suspended; stop thaws them | yes | yes | |
+| `qs recover`, emergency thaw | yes | yes | |
+| Controller shortcut (held chord, fires once) | yes | chord logic unit-tested | **with a real controller, and Steam Input on** |
+| Resume when Steam brings a suspended game back | yes | no | **with Steam in gamescope (experimental)** |
+| Return to Big Picture after suspending | yes (`steam -ifrunning steam://open/bigpicture`) | no | **experimental** |
+| Adopting a Steam game started without the wrapper | yes, best effort | adoption code tested in `qs-testkit` | with Steam |
+| Memory presets, cancellable reclaim | yes | yes (shared code) | under real memory pressure |
+| VRAM per session; warning before launch | yes | NVML numbers checked against `nvidia-smi` | the prompt with two real games |
+| Suspend pictures | yes | no | what gamescope shows for a frozen game |
+| Sleep/wake integration | yes | no | a real sleep cycle |
+| Overlay | yes | builds and starts; no errors | look and controller use (not screenshotted) |
+| Decky Loader plugin | no (research only) | | |
+
+## Install
+
+```sh
+git checkout functionality-only
+cargo build --release -p qs-service -p qs-overlay -p qs
+scripts/service/install.sh            # as yourself, not root
+```
+
+The installer copies `qs-service`, `qs-wrap`, `qs-overlay` and `qs` to `~/.local/bin`. It also
+installs `~/.config/systemd/user/quickswitch.service`, enables it and starts it. The service
+starts with your graphical session (`graphical-session.target`).
+
+| Task | Command |
+|---|---|
+| Install without starting | `scripts/service/install.sh --no-start` |
+| Uninstall (thaws everything first) | `scripts/service/install.sh --uninstall` |
+| Status | `systemctl --user status quickswitch` |
+| Log | `journalctl --user -u quickswitch -f` |
+| Run by hand | `qs-service` (logs to the terminal) |
+
+### Setting up a game in Steam
+
+For each game you want to suspend, open Steam → the game → **Properties → General → Launch
+Options**:
+
+```
+~/.local/bin/qs-wrap %command%
+```
+
+If the game already has options, put `qs-wrap` just before `%command%`, after any variables. For
+example: `PROTON_LOG=1 ~/.local/bin/qs-wrap %command% -dx12`.
+
+The wrapper creates the scope `qs-steam-<appid>-<pid>.scope` and then becomes the game. Every
+process the game ever starts is born inside the scope, so the whole game freezes together. If the
+scope can't be created, the game still starts, just without QuickSwitch.
+
+**Without the wrapper:** with `adopt_unwrapped = true` (the default), using the shortcut on a
+Steam game started without it moves the game's process tree (from Steam's
+`reaper SteamLaunch AppId=…`) into a scope at that moment. This works, but it is second best:
+memory the game used before the move stays charged to Steam's cgroup.
+
+## Using it
+
+### Controller shortcut
+
+**Hold View + Menu (Back + Start) for half a second.**
+
+- **A running game in front:** it is suspended, muted and pictured, and Steam comes to the front.
+- **Steam in front:** the most recently suspended game resumes.
+- **A suspended game in front:** it resumes.
+
+The shortcut fires **once per hold**. To use it again, let go of a button. A press during a
+transition is ignored (the log says so). It is never queued, so nothing happens late. The service
+reads every controller (evdev, through gilrs), including Steam Input's virtual pad, and grabs
+nothing, so games and Steam still see the buttons.
+
+To change it, edit `~/.config/quickswitch/config.toml`:
+
+```toml
+controller_shortcut = "LB+RB+View"   # any buttons joined with +
+controller_hold_ms = 500             # how long to hold
+```
+
+- **Button names:** `A B X Y LB RB LT RT View Menu Guide Up Down Left Right LS RS`.
+  - `Back` and `Select` are aliases for `View`, and `Start` for `Menu`.
+  - `L1`/`R1`/`L2`/`R2` are aliases for `LB`/`RB`/`LT`/`RT`, and `L3`/`R3` for `LS`/`RS`.
+- **Triggers** count as pressed past half travel.
+- **Avoid `Guide`.** Steam owns the Guide button in Big Picture and gamescope.
+- **In-game conflicts.** A game might use View + Menu itself (holding both is rare). If it
+  does, add a shoulder button, as in the example above.
+
+Restart the service after a change: `systemctl --user restart quickswitch`.
+
+### Steam brings a suspended game back
+
+In Big Picture, a suspended game still shows as running, because its processes exist. When you
+pick it, Steam puts its window in front. With `resume_on_focus = true` (the default), the
+service sees the window come to the front and resumes the game. For 1.5 s after a suspend, focus
+on that game is ignored, so the suspend can't undo itself.
+
+### Command line
+
+```
+$ qs sessions
+  1  suspended    Red Dead Redemption 2  (RAM 309.7 MiB, swap 0 B, VRAM 0 B, 1 processes)
+  2  running      BioShock Remastered  (RAM 2.9 MiB, swap 0 B, VRAM 0 B, 1 processes)
+$ qs suspend 2 --wait        # waits until the kernel confirms
+accepted: suspending
+suspended in 5.8 ms
+$ qs resume 1
+$ qs toggle                  # what the shortcut does
+$ qs mem                     # RAM, swap, VRAM, per game
+$ qs close 2                 # ends the game for good: unsaved progress is lost
+$ qs recover                 # thaws everything (emergency)
+```
+
+The transcript is from the test machine, with stand-in processes as the "games".
+
+### Overlay
+
+`qs-overlay` opens a full-screen list of the games QuickSwitch holds, with RAM and VRAM and the
+picture taken when each was suspended.
+
+| Controller | Keyboard | Action |
+|---|---|---|
+| A | Enter | Resume or suspend |
+| X, twice within 3 s | Delete, twice | Close |
+| B | Escape | Leave |
+
+To open it from Big Picture, add `~/.local/bin/qs-overlay` as a non-Steam game.
+
+## Settings
+
+Settings live in `~/.config/quickswitch/config.toml`. Every key is optional; these are the
+defaults:
+
+```toml
+memory_mode = "balanced"      # "disabled" | "balanced" | "aggressive" (RELIABILITY.md §2)
+vram_guard = "warn"           # "off" | "warn" | "single_session"
+vram_reserve_mib = 768        # free VRAM below which a launch is risky
+controller_shortcut = "View+Menu"
+controller_hold_ms = 500
+mute_frozen = true            # mute a suspended game's audio streams
+freeze_on_sleep = true        # suspend running games before the PC sleeps, resume on wake
+resume_on_focus = true        # resume a suspended game Steam brings to the front
+return_to_steam = true        # show Big Picture after suspending
+adopt_unwrapped = true        # take in Steam games started without qs-wrap
+thaw_on_exit = true           # stopping the service thaws every game
+previews = true               # save a picture of each game as it is suspended
+```
+
+**Which `memory_mode`?** `balanced` is the most reliable choice and the default: suspends and
+resumes are instant, and a suspended game is moved to swap only when RAM is actually running
+out. `disabled` leaves all of it to the kernel. `aggressive` swaps a game out the moment it is
+suspended, which frees RAM sooner but makes the resume slower (seconds for a large game).
+
+**Video memory on a 4 GB card.** A suspended game keeps its VRAM, and the driver doesn't move it
+out (see the research notes below). Starting a second big game next to a suspended one can then
+fail or stutter. With `vram_guard = "warn"`, `qs-wrap` asks the service before each launch. If
+free VRAM is below `vram_reserve_mib` while a suspended game holds some, the overlay asks you to:
+
+- close the suspended game and start the new one;
+- start anyway;
+- or not start.
+
+`single_session` allows one game at a time and asks you to close the other.
+
+## Socket API
+
+The service listens on `$XDG_RUNTIME_DIR/quickswitch-service.sock` (mode 0600). Messages are
+newline-delimited JSON, one request then one reply, and a connection can carry many. The types
+are in `crates/qs-ipc/src/service.rs`, and `qs_ipc::service::client::Client` is a ready client.
+
+| Request (`op`) | Reply (`reply`) |
+|---|---|
+| `{"op":"list"}` | `sessions` |
+| `{"op":"status","id":1}` | `session` or `error` |
+| `{"op":"suspend","id":1}` | `accepted` (with the state now, also when already suspended), `busy`, `error` |
+| `{"op":"resume","id":1}` | the same |
+| `{"op":"toggle"}` | the same (what the shortcut does) |
+| `{"op":"terminate","id":1}` | `ok` |
+| `{"op":"memory"}` | `memory` (RAM, swap, VRAM, and every session) |
+| `{"op":"recover"}` | `recovered` (`thawed`, `failed`) |
+| `{"op":"pre_launch","appid":480}` | `launch` (`warning`, `block`, `offer_close`) |
+
+Requests are answered at once. `accepted` means the transition has started; poll `status` (or
+use `qs … --wait`) to see it finish.
+
+The following exchange was captured from the service:
+
+```
+> {"op": "suspend", "id": 1}
+< {"reply":"accepted","id":1,"state":"suspending"}
+> {"op": "suspend", "id": 1}
+< {"reply":"accepted","id":1,"state":"suspended"}
+> {"op": "status", "id": 1}
+< {"reply":"session","session":{"id":1,"title":"sleep","appid":480,"state":"suspended","cgroup":"/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/qs-steam-480-68221.scope","suspended_at_ms":1796978372046,"resident":0,"swapped":0,"vram":null,"processes":1,"last_error":null}}
+```
+
+The states are `running`, `suspending`, `suspended`, `resuming`, `recovery_required` and
+`exited`.
+
+## How it fits together
+
+```
+Steam ──launch option──► qs-wrap ──creates──► qs-steam-<appid>-<pid>.scope ──exec──► game
+                            │ pre_launch?                    ▲ cgroup.freeze / events
+                            ▼                                │
+  controller (evdev) ──► qs-service ◄── socket ── qs, qs-overlay
+  focus (X11/gamescope) ──►   │ ── steam://open/bigpicture ──► Steam
+                              └── state: ~/.local/state/quickswitch/service/
+```
+
+- **The kernel is the source of truth.** The service finds sessions by listing `qs-*.scope`
+  cgroups and reading `cgroup.events`.
+- **State on disk.** `service/sessions.json` keeps only names, ids and suspend times, so a
+  restarted service finds the same games with the same ids. `service/journal` records freezes.
+  An entry is removed only after its thaw is verified.
+- **Stopping the service:**
+  - **SIGTERM** (`systemctl --user stop` or `restart`) thaws every game first, when
+    `thaw_on_exit` is on.
+  - **SIGUSR1** (`systemctl --user kill -s USR1 quickswitch`) exits and keeps games suspended;
+    systemd starts the service again.
+  - **A crash** keeps them suspended too, and the next start finds them.
+
+## Troubleshooting
+
+| Problem | Check |
+|---|---|
+| `qs sessions` says the service isn't running | `systemctl --user status quickswitch`; `journalctl --user -u quickswitch -e`. |
+| The game isn't listed | Its launch options must contain `qs-wrap %command%`. Steam's game log (or `journalctl --user`) should show `qs-wrap: running in …`. Run `systemctl --user list-units 'qs-*'`. |
+| The shortcut does nothing | Is the log line `controller shortcut: hold …` there? `can't read controllers` means no readable `/dev/input/event*`. Joysticks normally get a per-user permission from logind when they connect (`getfacl /dev/input/by-id/*-event-joystick`). Other log lines to look for: `shortcut pressed`, then `shortcut → …`. |
+| The shortcut reports "busy" | The press came during a transition and was dropped on purpose. Press again. |
+| A suspended game doesn't resume when picked in Steam | `resume_on_focus` needs a display: look for `no DISPLAY` in the log. Use the shortcut or `qs resume <id>`. |
+| Resuming is slow | Check `memory_mode`: `aggressive` swaps games out. The log line `… MiB left RAM` shows when that happened. |
+| A game stays frozen | `qs recover`, or by hand: [RELIABILITY.md §5](RELIABILITY.md#5-emergency-recovery). |
+| A second game crashes or stutters | VRAM. Run `qs mem`; close the suspended game, or set `vram_guard = "single_session"`. |
+
+**Log lines to look for:**
+
+- `Suspend X accepted (shortcut): N ms after the input, lock N us`
+- `suspend X: Done, kernel N ms, N ms after the input`
+- `resume X: Done, kernel N ms, window in front, N ms after the input`
+- `…: dropped, it is suspending (shortcut)`
+
+## Research findings
+
+**Steam integration:**
+
+- **The launch-option wrapper** (`%command%`) is Steam's documented way to run a game through
+  another program. Steam passes `SteamAppId` and `SteamGameId` in the environment, and the
+  wrapper uses `SteamAppId` to name the scope.
+- **The reaper.** Steam starts every game under `reaper SteamLaunch AppId=<id> -- …`. That
+  command line identifies a game's process tree without any undocumented interface, and adoption
+  relies on it.
+- **The window's app id.** gamescope lists the windows it can show, with their app ids and
+  pids (`GAMESCOPE_FOCUSABLE_WINDOWS`), and the one it shows (`GAMESCOPE_FOCUSED_WINDOW`). Steam
+  tags its games' windows with `STEAM_GAME`. The service uses these to read which window is in
+  front.
+- **Not verified:** what Steam does when you start a second game while a suspended one still
+  counts as running. Neither the documentation found nor a test settled it; Big Picture on the
+  desktop and in the gamescope session both need a test with real games. The VRAM prompt and `single_session` exist
+  partly for this case.
+- **Decky Loader** would put the session list in Steam's quick access menu. It is not done,
+  because Decky itself needs root to install and injects code into Steam's UI. A plugin would only need to
+  call this socket API. That is the right place for it, if it is wanted later.
+
+**VRAM held by a frozen game:**
+
+- **The dmem cgroup controller.** gamescope 3.16 and later use the `dmem` controller to protect
+  the focused window's VRAM. On this machine `dmem` exists at the cgroup root but isn't delegated
+  to the user manager, which only delegates `cpuset cpu io memory pids`. Using it would need
+  either:
+  - systemd delegating `dmem` to the user manager (not the case on this machine);
+  - or root.
+- **`VK_EXT_pageable_device_local_memory`** lets the driver page a process's VRAM to system RAM
+  under pressure. Whether DXVK/VKD3D games on the NVIDIA driver release a *frozen* game's VRAM
+  through it hasn't been tested. It is the most promising lead.
+- **CRIU** can't checkpoint processes with graphics contexts. Its GPU support (and NVIDIA's
+  `cuda-checkpoint`) covers compute only. Saving a game to disk and restoring it later isn't possible today.
+- **Driver tricks.** Resetting or reloading the GPU to free memory would kill every client.
+  QuickSwitch won't do it.
+
+## Limitations
+
+- **Linux only**, and it needs cgroup v2 with a systemd user session. Steam Deck/SteamOS, Bazzite
+  and CachyOS all qualify.
+- **Desktop focus.** Focus following and the "game in front" choice read X11, which covers
+  gamescope and Xwayland games. On a native Wayland desktop without Xwayland windows, the shortcut
+  falls back to the rule "the only running game, else the most recently suspended".
+- **Online and anti-cheat games** may disconnect while frozen. That is the game's server deciding,
+  not QuickSwitch.
+- **Unwrapped games.** A game started without `qs-wrap` and adopted later can't freeze memory
+  charged to Steam's cgroup. Use the wrapper.

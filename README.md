@@ -22,6 +22,12 @@ Written in Rust for Windows and Linux.
 
 ---
 
+> **This is the `functionality-only` branch:** QuickSwitch without the launcher, as a background
+> service next to Steam Big Picture. Install it and set up your games with
+> [docs/FUNCTIONALITY-ONLY.md](docs/FUNCTIONALITY-ONLY.md); emergency thaw: `qs recover`. The rest
+> of this README describes the launcher edition, which this branch still contains but doesn't
+> need.
+
 ## Features
 
 QuickSwitch comes as two apps that share one engine. Use whichever you like: starting one hands
