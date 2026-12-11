@@ -45,7 +45,9 @@ enum Cmd {
     Stats { target: String },
     /// List everything QuickSwitch currently has frozen.
     Status,
-    /// Thaw everything QuickSwitch ever froze and didn't thaw. Safe to run any time.
+    /// Thaw everything QuickSwitch ever froze and didn't thaw (journal, and on Linux every
+    /// frozen QuickSwitch scope). Safe to run any time, from any terminal or over SSH.
+    #[command(alias = "recover")]
     Panic,
 }
 
@@ -246,6 +248,34 @@ fn main() -> Result<()> {
                     s.windows.clear();
                     s.frozen_at_ms = None;
                     s.evicted = false;
+                }
+                store.save(&sessions)?;
+            }
+            // Linux: whatever the journal says (it may be gone or stale), every QuickSwitch scope
+            // the kernel reports as frozen is thawed too, and the sound of frozen sessions comes
+            // back. The running QuickSwitch notices on its next tick.
+            #[cfg(target_os = "linux")]
+            {
+                for cg in qs_platform_linux::qs_scopes() {
+                    if qs_platform_linux::kernel_frozen(&cg) == Some(true) {
+                        match qs_platform_linux::thaw_cgroup(&cg) {
+                            Ok(_) => println!("thawed: cgroup {}", cg.display()),
+                            Err(e) => {
+                                eprintln!("could not thaw {}: {e}", cg.display());
+                                failed += 1;
+                            }
+                        }
+                    }
+                }
+                let store = qs_store::SessionStore::open_default();
+                let mut sessions = store.load();
+                for s in sessions.iter_mut().filter(|s| s.muted) {
+                    let mut pids: Vec<u32> = s.members.iter().map(|m| m.pid).collect();
+                    if let Some(cg) = &s.cgroup {
+                        pids.extend(qs_platform_linux::cgroup_procs(cg));
+                    }
+                    let _ = qs_platform_linux::audio::set_muted(&pids, false);
+                    s.muted = false;
                 }
                 store.save(&sessions)?;
             }
