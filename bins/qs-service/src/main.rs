@@ -130,6 +130,14 @@ fn main() {
         let mm = m.clone();
         std::thread::Builder::new().name("focus".into()).spawn(move || focus::watch(mm)).expect("spawn focus thread");
     }
+    if m.follows_steam() {
+        let mm = m.clone();
+        log!("Steam's Guide button suspends a game, Resume resumes it (freeze_with_steam)");
+        std::thread::Builder::new()
+            .name("steam choice".into())
+            .spawn(move || focus::watch_steam_choice(mm))
+            .expect("spawn steam choice thread");
+    }
 
     // Discovery every second; memory numbers and policy every three.
     let mm = m.clone();

@@ -103,6 +103,11 @@ pub struct Settings {
     pub resume_on_focus: bool,
     /// Service: after suspending, ask Steam to show Big Picture.
     pub return_to_steam: bool,
+    /// Service, Steam in gamescope (couch mode, Steam's own session): a game is suspended when
+    /// Steam's interface comes in front of it (the Guide button, then Home or the library) and
+    /// resumed when Steam shows it again (Resume), as on a console. The controller shortcut is
+    /// then not used there.
+    pub freeze_with_steam: bool,
     /// Service: a Steam game started without the launch wrapper is moved into its own scope
     /// when the shortcut is first used on it (best effort: see docs/FUNCTIONALITY-ONLY.md).
     pub adopt_unwrapped: bool,
@@ -138,6 +143,7 @@ impl Default for Settings {
             couch_shortcut: "View+LB+RB".into(),
             resume_on_focus: true,
             return_to_steam: true,
+            freeze_with_steam: true,
             adopt_unwrapped: true,
             thaw_on_exit: true,
             previews: true,

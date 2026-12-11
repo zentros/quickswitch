@@ -89,6 +89,9 @@ pub fn spawn(m: Arc<crate::manager::Manager>) {
                     let m = m.clone();
                     let action = *action;
                     std::thread::spawn(move || match action {
+                        Action::Toggle if m.follows_steam() => {
+                            crate::log!("shortcut pressed: not used here, Steam's Guide button suspends and Resume resumes");
+                        }
                         Action::Toggle => {
                             crate::log!("shortcut pressed");
                             let r = m.toggle(now);

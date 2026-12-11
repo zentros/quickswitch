@@ -242,6 +242,8 @@ mute_frozen = true            # mute a suspended game's audio streams
 freeze_on_sleep = true        # suspend running games before the PC sleeps, resume on wake
 resume_on_focus = true        # resume a suspended game Steam brings to the front
 return_to_steam = true        # show Big Picture after suspending
+freeze_with_steam = true      # Steam in gamescope (couch mode): Guide/Home in front of a game suspends
+                              # it, Resume resumes it; the controller shortcut is not used there
 adopt_unwrapped = true        # take in Steam games started without qs-wrap
 thaw_on_exit = true           # stopping the service thaws every game
 previews = true               # save a picture of each game as it is suspended

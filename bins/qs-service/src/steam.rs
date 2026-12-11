@@ -39,6 +39,28 @@ pub fn steam_prefers(appid: u32) -> bool {
     }
 }
 
+/// `appid` is wanted in front of Steam's interface (both listed, the game first).
+pub fn listed_first(appid: u32) -> bool {
+    const STEAM_UI: u32 = 769;
+    let Some(x) = qs_platform_linux::x11::x() else { return false };
+    let order = x.baselayer_appids();
+    match (order.iter().position(|&a| a == appid), order.iter().position(|&a| a == STEAM_UI)) {
+        (Some(game), Some(ui)) => game < ui,
+        _ => false,
+    }
+}
+
+/// Steam's interface is wanted in front of `appid` (both listed, Steam's first).
+pub fn ui_in_front(appid: u32) -> bool {
+    const STEAM_UI: u32 = 769;
+    let Some(x) = qs_platform_linux::x11::x() else { return false };
+    let order = x.baselayer_appids();
+    match (order.iter().position(|&a| a == appid), order.iter().position(|&a| a == STEAM_UI)) {
+        (Some(game), Some(ui)) => ui < game,
+        _ => false,
+    }
+}
+
 fn open(url: &str) {
     let spawned = Command::new("steam")
         .args(["-ifrunning", url])

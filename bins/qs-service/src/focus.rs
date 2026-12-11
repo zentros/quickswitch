@@ -40,6 +40,45 @@ pub fn watch(m: Arc<crate::manager::Manager>) {
     }
 }
 
+/// gamescope, `freeze_with_steam`: follows Steam's choice between its interface and each
+/// running or suspended game (GAMESCOPECTRL_BASELAYER_APPID, which Steam writes; read only).
+/// A change counts once it has held for [`SETTLE`]; the first look only records.
+pub fn watch_steam_choice(m: Arc<crate::manager::Manager>) {
+    const SETTLE: Duration = Duration::from_millis(250);
+    let mut seen: std::collections::HashMap<u32, (bool, Instant)> = Default::default();
+    let mut acted: std::collections::HashMap<u32, bool> = Default::default();
+    loop {
+        std::thread::sleep(Duration::from_millis(100));
+        let now = Instant::now();
+        let apps: Vec<u32> = m.list().into_iter().filter_map(|s| s.appid).collect();
+        seen.retain(|a, _| apps.contains(a));
+        acted.retain(|a, _| apps.contains(a));
+        for app in apps {
+            let game = if crate::steam::ui_in_front(app) {
+                false
+            } else if crate::steam::listed_first(app) {
+                true
+            } else {
+                continue; // not in Steam's list (yet)
+            };
+            let since = match seen.get(&app) {
+                Some(&(g, t)) if g == game => t,
+                _ => {
+                    seen.insert(app, (game, now));
+                    now
+                }
+            };
+            if now - since < SETTLE {
+                continue;
+            }
+            match acted.insert(app, game) {
+                Some(before) if before != game => m.steam_choice(app, game),
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Puts one of `pids`' windows in front and waits, up to `wait`, until the display says it is
 /// (the nearest thing to "presented" that X11 and gamescope offer). False if it never was.
 pub fn bring_forward(pids: &[u32], appid: Option<u32>, wait: Duration) -> bool {

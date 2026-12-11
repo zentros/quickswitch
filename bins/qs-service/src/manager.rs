@@ -331,7 +331,8 @@ impl Manager {
         if self.settings.previews {
             crate::preview::save(job.id, &pids);
         }
-        if self.settings.return_to_steam {
+        // Steam may already be in front: it is what suspended the game (freeze_with_steam).
+        if self.settings.return_to_steam && !job.appid.is_some_and(crate::steam::ui_in_front) {
             crate::steam::show_steam();
         }
         if evict_now {
@@ -468,6 +469,9 @@ impl Manager {
                 Some(s) => s.meta.appid,
             }
         };
+        if crate::focus::in_gamescope() && self.settings.freeze_with_steam {
+            return; // steam_choice() follows Steam there
+        }
         if crate::focus::in_gamescope() {
             // gamescope shows the game whenever nothing else is on offer (Big Picture being
             // rebuilt, Steam's menu closing): only Steam choosing it is "brought back". Steam
@@ -494,6 +498,31 @@ impl Manager {
         };
         if let Some(id) = id {
             self.request(id, Op::Resume, "brought to the front", Instant::now());
+        }
+    }
+
+    /// Suspending follows Steam's choice of what is in front (gamescope, `freeze_with_steam`).
+    pub fn follows_steam(&self) -> bool {
+        self.settings.freeze_with_steam && crate::focus::in_gamescope()
+    }
+
+    /// gamescope, `freeze_with_steam`: Steam chose between its interface and a game. `game`:
+    /// the game is wanted in front again (Resume); else Steam's interface is (Guide, Home).
+    pub fn steam_choice(self: &Arc<Self>, appid: u32, game: bool) {
+        let target = self
+            .list()
+            .into_iter()
+            .find(|s| s.appid == Some(appid) && s.state == if game { SessionState::Suspended } else { SessionState::Running });
+        let Some(s) = target else { return };
+        if game {
+            if crate::couch::hidden() {
+                // Steam rebuilding Big Picture behind the desktop picks the game on its own.
+                log!("Steam shows {} while couch mode is hidden; left suspended", s.title);
+                return;
+            }
+            self.request(s.id, Op::Resume, "Steam shows it again", Instant::now());
+        } else {
+            self.request(s.id, Op::Suspend, "Steam in front of it", Instant::now());
         }
     }
 
