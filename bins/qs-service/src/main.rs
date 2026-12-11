@@ -126,9 +126,6 @@ fn main() {
         display::follow();
     }
     input::spawn(m.clone());
-    if couch::watching_couch() {
-        couch::watch_big_picture_exit();
-    }
     if display {
         let mm = m.clone();
         std::thread::Builder::new().name("focus".into()).spawn(move || focus::watch(mm)).expect("spawn focus thread");

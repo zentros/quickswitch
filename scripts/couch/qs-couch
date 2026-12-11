@@ -5,7 +5,7 @@
 #
 #   qs-couch            show couch mode (starting it if needed)
 #   qs-couch toggle     couch mode <-> desktop
-#   qs-couch desktop    back to the desktop
+#   qs-couch desktop    back to the desktop (Steam's Power > "Switch to Desktop" does this too)
 #   qs-couch stop       close couch mode (Steam with it); refused while a game runs
 #   qs-couch status
 #
@@ -20,16 +20,17 @@
 # is closed first, but only when no game is running (a running game can't move to another
 # display). Settings, optional: ~/.config/quickswitch/couch.conf (shell syntax):
 #   GAMESCOPE_ARGS='--adaptive-sync'   extra gamescope options
-#   STEAM_ARGS='-gamepadui'            Steam's options (this is the default). Not SteamOS's
-#                                      -steamos3 -steampal -steamdeck: with -steamos3, Steam's
-#                                      "Switch to Desktop" starts a logout and then waits for it
-#                                      forever; -steamdeck switches Steam to its Steam Deck build
-#                                      and tells games they run on a Deck.
+#   STEAM_ARGS='-gamepadui -steamos3'  Steam's options (this is the default): its console
+#                                      interface in SteamOS mode (Sleep, Restart, Shut Down,
+#                                      Switch to Desktop). Not -steampal -steamdeck, as SteamOS
+#                                      adds: they switch Steam to its Steam Deck build and tell
+#                                      games they run on a Deck.
 #   GAME_WIDTH=2560 GAME_HEIGHT=1440   resolution games see (default: the screen's)
 set -eu
 
 unit=qs-couch.service
 name=couch
+data=${XDG_DATA_HOME:-$HOME/.local/share}/quickswitch/couch
 conf=${XDG_CONFIG_HOME:-$HOME/.config}/quickswitch/couch.conf
 
 say() {
@@ -160,7 +161,7 @@ start() {
     done
   fi
   screen
-  GAMESCOPE_ARGS='' STEAM_ARGS='-gamepadui' GAME_WIDTH='' GAME_HEIGHT=''
+  GAMESCOPE_ARGS='' STEAM_ARGS='-gamepadui -steamos3' GAME_WIDTH='' GAME_HEIGHT=''
   # shellcheck disable=SC1090
   if [ -f "$conf" ]; then . "$conf"; fi
 
@@ -176,10 +177,11 @@ start() {
   show_wm
   # Its own user service: Steam and gamescope outlive whatever started this script.
   # WAYLAND_DISPLAY is hidden from Steam, so games open inside gamescope even when told to use
-  # Wayland (PROTON_ENABLE_WAYLAND=1).
+  # Wayland (PROTON_ENABLE_WAYLAND=1). Steam finds our steamos-session-select in $data/bin.
   # shellcheck disable=SC2086
   systemd-run --user --quiet --collect --unit="$unit" \
     --description="QuickSwitch couch mode (Steam in gamescope)" \
+    --setenv=PATH="$data/bin:$PATH" \
     gamescope -e -f $size $mango $GAMESCOPE_ARGS -- \
     env -u WAYLAND_DISPLAY $mango_env STEAM_GAMESCOPE_NIS_SUPPORTED=1 STEAM_GAMESCOPE_FANCY_SCALING_SUPPORT=1 \
     SRT_URLOPEN_PREFER_STEAM=1 QS_COUCH=1 \

@@ -1,0 +1,17 @@
+#!/bin/sh
+# Steam's "Switch to Desktop" in couch mode (QuickSwitch). In SteamOS this ends the session,
+# which closes Steam and every game. Here it only shows the desktop: Steam and the game keep
+# running. Back to couch mode: the controller shortcut or `qs-couch`.
+#
+# Steam expects a logout to follow, so it shows "Switching to Desktop..." until it exits, and
+# that dialog can't be cancelled. Steam's own steam:// commands close Big Picture and open it
+# again behind the desktop, which clears it.
+couch=$(command -v qs-couch || echo "$HOME/.local/bin/qs-couch")
+"$couch" desktop
+(
+  sleep 1
+  steam -ifrunning steam://close/bigpicture
+  sleep 2
+  steam -ifrunning steam://open/bigpicture
+) </dev/null >/dev/null 2>&1 &
+exit 0

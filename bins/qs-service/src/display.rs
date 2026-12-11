@@ -9,16 +9,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// The variables that say where the display is.
-/// `QS_COUCH`: Steam runs in couch mode (qs-couch sets it).
-pub const KEYS: [&str; 7] = [
-    "DISPLAY",
-    "XAUTHORITY",
-    "WAYLAND_DISPLAY",
-    "GAMESCOPE_WAYLAND_DISPLAY",
-    "HYPRLAND_INSTANCE_SIGNATURE",
-    "SWAYSOCK",
-    "QS_COUCH",
-];
+pub const KEYS: [&str; 6] =
+    ["DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "GAMESCOPE_WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE", "SWAYSOCK"];
 
 fn pick(env: impl Iterator<Item = (String, String)>) -> BTreeMap<String, String> {
     env.filter(|(k, v)| KEYS.contains(&k.as_str()) && !v.is_empty()).collect()
@@ -111,9 +103,7 @@ pub fn follow() {
 /// "gamescope :1", "Hyprland :0", "X11 :0"...
 pub fn describe(env: &BTreeMap<String, String>) -> String {
     let display = env.get("DISPLAY").map(String::as_str).unwrap_or("no X11");
-    if env.contains_key("QS_COUCH") {
-        format!("couch mode (gamescope {display})")
-    } else if env.contains_key("GAMESCOPE_WAYLAND_DISPLAY") {
+    if env.contains_key("GAMESCOPE_WAYLAND_DISPLAY") {
         format!("gamescope {display}")
     } else if env.contains_key("HYPRLAND_INSTANCE_SIGNATURE") {
         format!("Hyprland {display}")

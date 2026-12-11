@@ -171,7 +171,7 @@ program can't move to another display.
 | | Command | Controller |
 |---|---|---|
 | Couch mode (starts it if needed) | `qs-couch`, or the "Couch mode" app | hold **View + LB + RB** |
-| Back to the desktop | `qs-couch desktop` | hold **View + LB + RB** again, or in Steam: Power → the entry that leaves Big Picture |
+| Back to the desktop | `qs-couch desktop` | **View + LB + RB** again, or Steam → Power → **Switch to Desktop** |
 | Close couch mode | `qs-couch stop` (refused while a game runs) | — |
 
 **It changes nothing in your desktop's settings.** It asks the running window manager, at run
@@ -188,28 +188,26 @@ time and through that manager's own tool, to show and hide couch mode:
 closed first, but only if no game is running in it: a game can't move into gamescope. Couch mode
 runs as its own user service, `qs-couch.service`.
 
-**Leaving Big Picture from Steam's menu.** The service watches couch mode's gamescope. When Steam
-leaves Big Picture (gamescope's focus goes from the Big Picture window to Steam's main window,
-`Steam`, both app 769), the service shows the desktop and reopens Big Picture behind it with
-Steam's own `steam://open/bigpicture`. The next time you come back, couch mode looks as you left
-it. Tested on the test machine with `steam://close/bigpicture`, which leaves Big Picture the same
-way: the desktop showed within 0.5 s, and Big Picture was back in couch mode.
+**Steam's "Switch to Desktop".** Couch Steam runs in SteamOS mode (`-steamos3`), so its Power menu
+has Sleep, Restart and Shut Down (Steam does these through logind, as on any systemd desktop, no
+root) and Switch to Desktop. In SteamOS that button ends the session: Steam runs
+`steamos-session-select` and shows "Switching to Desktop…" until it exits, and that dialog can't
+be cancelled. Couch Steam finds QuickSwitch's own `steamos-session-select` first on its `PATH`
+(set only for couch Steam, in `~/.local/share/quickswitch/couch/bin`). It shows the desktop, then
+clears the dialog with Steam's own `steam://close/bigpicture` and `steam://open/bigpicture`,
+which rebuild the Big Picture window behind the desktop. Tested on the test machine with real
+Steam, couch mode showing: the desktop came back at once, Steam kept running (same process), and
+Big Picture was on its home screen when couch mode was shown again. Not tested yet: pressing it
+while a game runs.
 
-**Why not Steam's "Switch to Desktop".** Couch Steam doesn't run in SteamOS mode (`-steamos3`).
-In that mode the button starts a logout: Steam runs `steamos-session-select` and then waits for
-the session to end, showing "Switching to Desktop…" until Steam exits. Tried on the test machine
-with a stand-in command that only switched to the desktop: the desktop showed, but Steam stayed
-on that screen for good. Steam calls SteamOS's other helpers by fixed paths under `/usr/bin`
-(seen in its log), so they can't be replaced without root either.
+Not SteamOS's `-steampal -steamdeck`: with them Steam downloads its Steam Deck build and tells
+games they run on a Deck.
 
 **Settings** go in `~/.config/quickswitch/couch.conf` (optional, shell syntax):
 
 ```sh
 GAMESCOPE_ARGS='--adaptive-sync'   # extra gamescope options (HDR, filters, ...)
-STEAM_ARGS='-gamepadui'            # the default. Not SteamOS's -steamos3 -steampal -steamdeck:
-                                   # see "Why not Steam's Switch to Desktop"; -steamdeck also
-                                   # switches Steam to its Steam Deck build and tells games they
-                                   # run on a Deck
+STEAM_ARGS='-gamepadui -steamos3'  # the default (SteamOS mode, without -steampal -steamdeck)
 GAME_WIDTH=1280 GAME_HEIGHT=720    # resolution games see; default: the screen's
 ```
 

@@ -2,7 +2,8 @@
 # Installs the QuickSwitch service for the current user (no root):
 #   ~/.local/bin/{qs-service,qs-wrap,qs-overlay,qs}
 #   ~/.config/systemd/user/quickswitch.service (enabled and started unless --no-start)
-#   couch mode: ~/.local/bin/qs-couch and a "Couch mode" app entry
+#   couch mode: ~/.local/bin/qs-couch, its "Switch to Desktop" command in
+#   ~/.local/share/quickswitch/couch/bin, and a "Couch mode" app entry
 #
 # From a checkout:  cargo build --release -p qs-service -p qs-overlay -p qs && scripts/service/install.sh
 #
@@ -57,8 +58,8 @@ couch=$src/scripts/couch
 [ -d "$couch" ] || couch=$here/couch
 data=${XDG_DATA_HOME:-$HOME/.local/share}
 install -D -m 755 "$couch/qs-couch" "$bindir/qs-couch"
-# Earlier versions installed SteamOS command stand-ins; they are no longer used.
-rm -rf "$data/quickswitch/couch"
+rm -rf "$data/quickswitch/couch/bin" # earlier versions put more commands here
+install -D -m 755 "$couch/steamos/steamos-session-select" "$data/quickswitch/couch/bin/steamos-session-select"
 mkdir -p "$data/applications"
 sed "s|@BINDIR@|$bindir|g" "$couch/qs-couch.desktop" > "$data/applications/qs-couch.desktop"
 
@@ -87,7 +88,7 @@ Games: Steam usually runs each game in a scope of its own, which QuickSwitch use
   $bindir/qs-wrap %command%
 Suspend/resume: hold View+Menu (Back+Start) for half a second.
 Couch mode: 'qs-couch', the "Couch mode" app, or hold View+LB+RB; back to the desktop with
-the same shortcut or 'qs-couch desktop'. Your desktop's settings are not changed.
+the same shortcut, Steam's Power > Switch to Desktop, or 'qs-couch desktop'. Your desktop's settings are not changed.
 Status: qs sessions   Diagnose: qs-service --probe   Log: journalctl --user -u quickswitch -f
 Emergency (a game stays frozen): qs recover
 EOT
