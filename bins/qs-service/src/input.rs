@@ -28,8 +28,6 @@ fn held(p: &Gamepad) -> u32 {
 enum Action {
     /// Suspend the game in front, or resume one.
     Toggle,
-    /// Couch mode <-> desktop (`qs-couch toggle`).
-    Couch,
 }
 
 fn parse(setting: &str, name: &str) -> Option<u32> {
@@ -48,23 +46,12 @@ fn parse(setting: &str, name: &str) -> Option<u32> {
 pub fn spawn(m: Arc<crate::manager::Manager>) {
     let hold = Duration::from_millis(m.settings.controller_hold_ms);
     let toggle = parse(&m.settings.controller_shortcut, "controller shortcut").unwrap_or(bits::VIEW | bits::MENU);
-    // Couch mode works on any desktop (qs-couch adapts to it); the shortcut is on if it is set.
-    let couch = parse(&m.settings.couch_shortcut, "couch shortcut");
     let Some(pads) = Pads::open() else {
         crate::log!("can't read controllers (no access to /dev/input?): the controller shortcuts are off");
         return;
     };
     crate::log!("controller shortcut: hold {} for {} ms", qs_core::chord::name(toggle), hold.as_millis());
-    if let Some(c) = couch {
-        crate::log!("couch shortcut: hold {} (couch mode <-> desktop)", qs_core::chord::name(c));
-        if c & toggle == toggle || c & toggle == c {
-            crate::log!("the couch shortcut overlaps the controller shortcut: holding one may fire both");
-        }
-    }
     let mut chords: Vec<(Chord, Action)> = vec![(Chord::new(toggle, hold), Action::Toggle)];
-    if let Some(c) = couch {
-        chords.push((Chord::new(c, hold), Action::Couch));
-    }
     std::thread::Builder::new()
         .name("controller".into())
         .spawn(move || {
@@ -96,10 +83,6 @@ pub fn spawn(m: Arc<crate::manager::Manager>) {
                             crate::log!("shortcut pressed");
                             let r = m.toggle(now);
                             crate::log!("shortcut → {r:?}");
-                        }
-                        Action::Couch => {
-                            crate::log!("couch shortcut pressed");
-                            crate::couch::toggle();
                         }
                     });
                 }

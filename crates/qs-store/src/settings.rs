@@ -95,15 +95,12 @@ pub struct Settings {
     /// service), e.g. `"View+Menu"`. Held for `controller_hold_ms`.
     pub controller_shortcut: String,
     pub controller_hold_ms: u64,
-    /// Service, Hyprland: controller shortcut that switches between couch mode and the desktop
-    /// (`qs-couch toggle`), held like `controller_shortcut`. Empty: none.
-    pub couch_shortcut: String,
     /// Service: a suspended game that Steam brings back to the front (you picked it in Big
     /// Picture) is resumed automatically.
     pub resume_on_focus: bool,
     /// Service: after suspending, ask Steam to show Big Picture.
     pub return_to_steam: bool,
-    /// Service, Steam in gamescope (couch mode, Steam's own session): a game is suspended when
+    /// Service, Steam in gamescope (its own session, as on SteamOS): a game is suspended when
     /// Steam's interface comes in front of it (the Guide button, then Home or the library) and
     /// resumed when Steam shows it again (Resume), as on a console. The controller shortcut is
     /// then not used there.
@@ -140,7 +137,6 @@ impl Default for Settings {
             vram_reserve_mib: 768,
             controller_shortcut: "View+Menu".into(),
             controller_hold_ms: 500,
-            couch_shortcut: "View+LB+RB".into(),
             resume_on_focus: true,
             return_to_steam: true,
             freeze_with_steam: true,

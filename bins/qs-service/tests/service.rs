@@ -29,10 +29,11 @@ impl Env {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("config")).unwrap();
-        // No Big Picture popping up on the desktop running the tests, no pictures.
+        // No Big Picture popping up on the desktop running the tests, no pictures, and no "video
+        // memory is short" prompt when the machine's own games fill the graphics card.
         std::fs::write(
             dir.path().join("config/config.toml"),
-            "return_to_steam = false\npreviews = false\nmute_frozen = false\nmemory_mode = \"disabled\"\n",
+            "return_to_steam = false\npreviews = false\nmute_frozen = false\nmemory_mode = \"disabled\"\nvram_guard = \"off\"\n",
         )
         .unwrap();
         let sock = dir.path().join("svc.sock");

@@ -482,11 +482,6 @@ impl Manager {
                 log!("a suspended game is shown, but not by Steam's choice; left suspended");
                 return;
             }
-            // Couch mode hidden behind the desktop: nobody is looking at it.
-            if crate::couch::hidden() {
-                log!("a suspended game came to the front while couch mode is hidden; left suspended");
-                return;
-            }
         }
         let id = {
             let inner = self.inner.lock().unwrap();
@@ -515,11 +510,6 @@ impl Manager {
             .find(|s| s.appid == Some(appid) && s.state == if game { SessionState::Suspended } else { SessionState::Running });
         let Some(s) = target else { return };
         if game {
-            if crate::couch::hidden() {
-                // Steam rebuilding Big Picture behind the desktop picks the game on its own.
-                log!("Steam shows {} while couch mode is hidden; left suspended", s.title);
-                return;
-            }
             self.request(s.id, Op::Resume, "Steam shows it again", Instant::now());
         } else {
             self.request(s.id, Op::Suspend, "Steam in front of it", Instant::now());

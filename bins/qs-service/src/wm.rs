@@ -55,26 +55,6 @@ pub fn active_pid() -> Option<u32> {
     }
 }
 
-/// Couch mode (qs-couch) is on screen: Hyprland shows its special workspace "couch", Sway has
-/// its workspace "couch" visible. None when the window manager can't say.
-pub fn couch_shown() -> Option<bool> {
-    match detect()? {
-        Wm::Hyprland { .. } => {
-            let v: serde_json::Value = serde_json::from_str(&hypr("j/monitors")?).ok()?;
-            Some(v.as_array()?.iter().any(|m| {
-                m.pointer("/specialWorkspace/name").and_then(|n| n.as_str()) == Some("special:couch")
-            }))
-        }
-        Wm::Sway => {
-            let v: serde_json::Value = serde_json::from_str(&swaymsg(&["-t", "get_workspaces", "-r"])?).ok()?;
-            Some(v.as_array()?.iter().any(|w| {
-                w.get("name").and_then(|n| n.as_str()) == Some("couch")
-                    && w.get("visible").and_then(|b| b.as_bool()) == Some(true)
-            }))
-        }
-    }
-}
-
 /// Focuses a window of one of `pids`. False if there is none, or the window manager refused.
 pub fn focus_any(pids: &[u32]) -> bool {
     match detect() {

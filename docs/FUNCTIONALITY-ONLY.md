@@ -1,6 +1,6 @@
-# QuickSwitch, functionality-only edition
+# QuickSwitch
 
-The `functionality-only` branch is QuickSwitch without the launcher. Steam Big Picture stays the
+QuickSwitch (this, the `main` branch) works next to Steam, without a launcher of its own. Steam Big Picture stays the
 interface: library, store, launching, Steam Input and the overlay. QuickSwitch runs in the
 background and adds what Steam lacks: **suspend a game, play another, and come back to the first
 exactly where you left it.**
@@ -14,8 +14,8 @@ exactly where you left it.**
 
 Nothing runs as root. Nothing in Steam's files is edited.
 
-The launcher edition is still on the main line of branches. Both share the reliability work
-described in [RELIABILITY.md](RELIABILITY.md).
+The earlier launcher edition is kept, no longer developed, on the `deprecated/launcher` branch.
+Both share the reliability work described in [RELIABILITY.md](RELIABILITY.md).
 
 ## Status: implemented, tested, experimental
 
@@ -157,74 +157,52 @@ picture taken when each was suspended.
 
 To open it from Big Picture, add `~/.local/bin/qs-overlay` as a non-Steam game.
 
-## Couch mode
+## Steam session (console mode)
 
-Couch mode puts Steam's console interface (Big Picture as on a Steam Deck, including its
-quick-access menu and performance overlay) in a full-screen gamescope window on your normal
-desktop. Going to the desktop and back is just a window switch, so **Steam and the game you are
-playing keep running**.
+For a console-like setup, log into Steam's own gamescope session, the way SteamOS does it:
+Steam's console interface, full screen, with gamescope driving the display and nothing else
+running under it. QuickSwitch needs nothing extra there: the service is a user service, so it
+starts in that session too and follows Steam to it.
 
-A separate gamescope login session (SteamOS, `gamescope-session-steam`) can't do that.
-Leaving it ends gamescope, and with it Steam and every game drawing to it, because a running
-program can't move to another display.
+**Install the session** (your distribution's package; it needs root once):
 
-| | Command | Controller |
-|---|---|---|
-| Couch mode (starts it if needed) | `qs-couch`, or the "Couch mode" app | hold **View + LB + RB** |
-| Back to the desktop | `qs-couch desktop` | **View + LB + RB** again, or Steam → Power → **Switch to Desktop** |
-| Close couch mode | `qs-couch stop` (refused while a game runs) | — |
+| Distribution | Package |
+|---|---|
+| CachyOS | `gamescope-session-cachyos` (CachyOS's "Deckify"; brings `jupiter-hw-support`) |
+| Arch (AUR) | `gamescope-session-steam-git` (ChimeraOS's session) |
+| Bazzite, ChimeraOS, SteamOS | built in |
 
-**It changes nothing in your desktop's settings.** It asks the running window manager, at run
-time and through that manager's own tool, to show and hide couch mode:
+Then pick **Steam Big Picture** (the name varies) on the login screen.
 
-- **Hyprland:** a special workspace, `couch`, shown over the desktop and hidden again.
-  - Both command syntaxes work: the Lua one (0.57 and later) and the classic one. A command that
-    does nothing tells which one this Hyprland uses.
-- **Sway:** a workspace, `couch`, and back to the workspace you came from.
-- **Other desktops** (KDE, GNOME…): couch mode is an ordinary full-screen window. Switch with your
-  desktop's own keys (Alt+Tab, workspaces). "Switch to Desktop" can't do it for you there.
+**Inside the session**, Steam's Power menu works as on SteamOS: Sleep, Restart and Shut Down
+through logind, and **Switch to Desktop**, which ends the session and takes you back to the login
+screen, where you pick your desktop. As on SteamOS, ending the session closes Steam and every game
+in it, suspended ones too: a game can't outlive the gamescope that shows it. Leave a game in a
+known state (a save) before switching.
 
-**How it starts.** Steam has to start inside gamescope. A Steam already running on the desktop is
-closed first, but only if no game is running in it: a game can't move into gamescope. Couch mode
-runs as its own user service, `qs-couch.service`.
+**Suspending there** follows Steam (`freeze_with_steam`, on by default):
 
-**Steam's "Switch to Desktop".** Couch Steam runs in SteamOS mode (`-steamos3`), so its Power menu
-has Sleep, Restart and Shut Down (Steam does these through logind, as on any systemd desktop, no
-root) and Switch to Desktop. In SteamOS that button ends the session: Steam runs
-`steamos-session-select` and shows "Switching to Desktop…" until it exits, and that dialog can't
-be cancelled. Couch Steam finds QuickSwitch's own `steamos-session-select` first on its `PATH`
-(set only for couch Steam, in `~/.local/share/quickswitch/couch/bin`). It shows the desktop, then
-clears the dialog with Steam's own `steam://close/bigpicture` and `steam://open/bigpicture`,
-which rebuild the Big Picture window behind the desktop. Tested on the test machine with real
-Steam, couch mode showing: the desktop came back at once, Steam kept running (same process), and
-Big Picture was on its home screen when couch mode was shown again. Not tested yet: pressing it
-while a game runs.
+- **Guide, then Home or the library:** Steam's interface comes in front of the game, and the game
+  is suspended a quarter of a second later. Steam's own list of what it wants shown
+  (`GAMESCOPECTRL_BASELAYER_APPID`) says so; the service only reads it.
+- **Resume** (Steam's button on the game): Steam puts the game first again, and it is resumed.
+- The View + Menu shortcut isn't used there.
 
-Not SteamOS's `-steampal -steamdeck`: with them Steam downloads its Steam Deck build and tells
-games they run on a Deck.
+Tested with Cyberpunk 2077 in a nested gamescope with Steam's console interface: Guide → library
+suspended the game within 5 ms of Steam's change (the kernel's freezer said `frozen 1`); Resume
+brought it back where it stopped.
 
-**Settings** go in `~/.config/quickswitch/couch.conf` (optional, shell syntax):
+**Why not Steam in a window on the desktop.** An earlier version ran Steam's console interface in
+a full-screen gamescope window on the desktop ("couch mode") so a game could keep running while
+you went back to the desktop. It worked, but it fought Steam in ways a separate session doesn't:
 
-```sh
-GAMESCOPE_ARGS='--adaptive-sync'   # extra gamescope options (HDR, filters, ...)
-STEAM_ARGS='-gamepadui -steamos3'  # the default (SteamOS mode, without -steampal -steamdeck)
-GAME_WIDTH=1280 GAME_HEIGHT=720    # resolution games see; default: the screen's
-```
-
-**Games that ask for Wayland.** Couch Steam doesn't see your desktop's Wayland display, so a game
-launched with `PROTON_ENABLE_WAYLAND=1` falls back to X11 inside gamescope instead of opening
-outside it.
-
-**Tested so far:**
-- gamescope in Steam mode as a window on Hyprland 0.57 with an RTX 3050: renders at the screen's
-  144 Hz.
-- Showing and hiding the couch workspace.
-- The service following Steam into a gamescope display, suspending the game it shows, and resuming
-  it when gamescope shows it again.
-
-**Not tested yet:**
-- Real Steam in couch mode.
-- Sway.
+- Steam's Switch to Desktop expects a logout. Steam waits for it behind a "Switching to
+  Desktop…" dialog that can't be cancelled; clearing it meant closing and reopening Big Picture.
+- On a 4 GB graphics card with Cyberpunk running, Steam couldn't set up graphics for those new
+  windows. Its GPU process crashed three times, and Steam turned GPU rendering off for the rest
+  of its run (`--disable-gpu`): a slow interface, and its menu over a black screen instead of
+  the game.
+- The desktop and Steam shared the graphics memory.
 
 ## Settings
 
@@ -237,12 +215,11 @@ vram_guard = "warn"           # "off" | "warn" | "single_session"
 vram_reserve_mib = 768        # free VRAM below which a launch is risky
 controller_shortcut = "View+Menu"
 controller_hold_ms = 500
-couch_shortcut = "View+LB+RB"  # couch mode <-> desktop; "" turns it off
 mute_frozen = true            # mute a suspended game's audio streams
 freeze_on_sleep = true        # suspend running games before the PC sleeps, resume on wake
 resume_on_focus = true        # resume a suspended game Steam brings to the front
 return_to_steam = true        # show Big Picture after suspending
-freeze_with_steam = true      # Steam in gamescope (couch mode): Guide/Home in front of a game suspends
+freeze_with_steam = true      # Steam's own session (gamescope): Guide/Home in front of a game suspends
                               # it, Resume resumes it; the controller shortcut is not used there
 adopt_unwrapped = true        # take in Steam games started without qs-wrap
 thaw_on_exit = true           # stopping the service thaws every game
@@ -387,14 +364,14 @@ Steam ──launch option──► qs-wrap ──creates──► qs-steam-<appi
 - **Linux only**, and it needs cgroup v2 with a systemd user session. Steam Deck/SteamOS, Bazzite
   and CachyOS all qualify.
 - **Desktop focus.** The window in front is read from:
-  - gamescope, inside gamescope (couch mode or a gamescope session);
+  - gamescope, inside gamescope (Steam's session);
   - otherwise Hyprland's socket or `swaymsg`, which also cover native Wayland games such as Proton
     with `PROTON_ENABLE_WAYLAND=1`;
   - otherwise X11.
 
   On other Wayland desktops a native Wayland game is invisible to the service. The shortcut then
-  falls back to "the only running game, else the most recently suspended". In couch mode every
-  game runs inside gamescope, so this doesn't apply there.
+  falls back to "the only running game, else the most recently suspended". In Steam's session
+  every game runs inside gamescope, so this doesn't apply there.
 - **Native Wayland windows.** A frozen game can't answer the compositor's pings, so Hyprland may
   show its "not responding" dialog over a suspended game. Dismiss it with **Wait**, never with
   **Kill**. Suspend pictures aren't available for these windows.

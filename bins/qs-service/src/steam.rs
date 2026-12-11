@@ -9,8 +9,7 @@ use std::process::{Command, Stdio};
 
 /// Asks the running Steam to show Big Picture (`-ifrunning`: never starts a new Steam).
 /// Returns at once.
-/// Steam's own interface in front of a suspended game. In gamescope (couch mode, Steam's own
-/// session) Big Picture is already open behind the game, and `steam://open/library` is what
+/// Steam's own interface in front of a suspended game. In gamescope (Steam's own session) Big Picture is already open behind the game, and `steam://open/library` is what
 /// brings it forward; on a desktop, `steam://open/bigpicture`.
 pub fn show_steam() {
     if crate::focus::in_gamescope() {

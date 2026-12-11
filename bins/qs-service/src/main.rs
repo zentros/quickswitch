@@ -10,7 +10,6 @@
 #[cfg(target_os = "linux")]
 mod audio;
 #[cfg(target_os = "linux")]
-mod couch;
 #[cfg(target_os = "linux")]
 mod display;
 #[cfg(target_os = "linux")]
