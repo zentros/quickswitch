@@ -110,7 +110,10 @@ fn transition(req: qs_ipc::service::ServiceRequest, id: u64, wait: bool) -> Resu
         ServiceReply::Error { message } => bail!(message),
         other => bail!("unexpected answer: {other:?}"),
     }
-    while wait {
+    if !wait {
+        return Ok(());
+    }
+    loop {
         std::thread::sleep(Duration::from_millis(5));
         if let ServiceReply::Session { session } = service(ServiceRequest::Status { id })?
             && !session.state.busy()
