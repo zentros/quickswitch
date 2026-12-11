@@ -8,10 +8,15 @@ pub fn path(id: u64) -> PathBuf {
     qs_store::default_state_dir().join("service").join("shots").join(format!("{id}.png"))
 }
 
-pub fn save_async(id: u64) {
-    std::thread::spawn(move || {
+/// `pids`: the game's processes. Under gamescope the picture is what the screen shows, so call
+/// this before anything else (Steam) comes to the front.
+pub fn save(id: u64, pids: &[u32]) {
+    {
         let t0 = std::time::Instant::now();
-        let window = qs_platform_linux::desktop::foreground().map(|f| f.1).unwrap_or(0);
+        let Some(&window) = qs_platform_linux::desktop::visible_windows(pids).first() else {
+            crate::log!("no picture of session {id} (no window of its own found)");
+            return;
+        };
         let Some(shot) = qs_platform_linux::system::capture_window(window) else {
             crate::log!("no picture of session {id} (no gamescope or X11 picture available)");
             return;
@@ -27,5 +32,5 @@ pub fn save_async(id: u64) {
         if ok {
             crate::log!("picture of session {id} in {} ms", t0.elapsed().as_millis());
         }
-    });
+    }
 }

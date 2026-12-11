@@ -1,0 +1,23 @@
+# QuickSwitch background service (functionality-only edition): suspend and resume games next to
+# Steam Big Picture. A user unit: no root. Installed by scripts/service/install.sh.
+[Unit]
+Description=QuickSwitch: suspend and resume games
+Documentation=https://github.com/zentros/quickswitch/blob/functionality-only/docs/FUNCTIONALITY-ONLY.md
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=@BINDIR@/qs-service
+# SIGTERM (systemctl --user stop/restart) thaws every suspended game first (thaw_on_exit).
+# To restart without thawing: systemctl --user kill -s USR1 quickswitch (it comes back by itself).
+Restart=always
+RestartSec=1
+# 3 = another QuickSwitch service already owns the socket.
+RestartPreventExitStatus=3
+# Thawing many games and unmuting them can take a moment.
+TimeoutStopSec=20
+Nice=-1
+
+[Install]
+WantedBy=graphical-session.target

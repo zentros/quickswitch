@@ -44,7 +44,7 @@ impl Env {
         c.env("QS_STATE_DIR", self.dir.path().join("state"))
             .env("QS_CONFIG_DIR", self.dir.path().join("config"))
             .env("QS_SERVICE_SOCKET", &self.sock)
-            .env_remove("DISPLAY")
+            .env("DISPLAY", "")
             .env_remove("WAYLAND_DISPLAY");
         c
     }

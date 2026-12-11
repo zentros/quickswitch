@@ -40,6 +40,16 @@ fn main() {
     use qs_platform::state::{Op, SessionState};
     use std::time::Duration;
 
+    // Started by systemd before the graphical session exported its variables: take them from the
+    // user manager. Done first, while this is the only thread (setting variables is not
+    // thread-safe).
+    if std::env::var_os("DISPLAY").is_none() {
+        for (k, v) in session_environment() {
+            // SAFETY: no other thread exists yet.
+            unsafe { std::env::set_var(k, v) };
+        }
+    }
+
     // Signals are taken by one thread (below), so block them everywhere first.
     // SAFETY: plain libc calls on a local signal set, before any other thread exists.
     let set = unsafe {
@@ -56,7 +66,8 @@ fn main() {
         Ok(l) => l,
         Err(e) => {
             eprintln!("qs-service: {e}");
-            std::process::exit(if e.kind() == std::io::ErrorKind::AddrInUse { 0 } else { 1 });
+            // 3: already running (the unit doesn't restart on it).
+            std::process::exit(if e.kind() == std::io::ErrorKind::AddrInUse { 3 } else { 1 });
         }
     };
     let settings = qs_store::Settings::load();
@@ -67,7 +78,8 @@ fn main() {
         settings.controller_shortcut,
         settings.controller_hold_ms
     );
-    if std::env::var_os("DISPLAY").is_none() {
+    let display = std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty());
+    if !display {
         log!("no DISPLAY: focus following and Big Picture return are off; the shortcut suspends the only running game");
     }
     let m = match manager::Manager::new(settings) {
@@ -79,7 +91,7 @@ fn main() {
     };
     ipc::serve(listener, m.clone());
     input::spawn(m.clone());
-    if std::env::var_os("DISPLAY").is_some() {
+    if display {
         let mm = m.clone();
         std::thread::Builder::new().name("focus".into()).spawn(move || focus::watch(mm)).expect("spawn focus thread");
     }
@@ -140,6 +152,20 @@ fn main() {
         log!("thawed before exit: {r:?}");
     }
     let _ = std::fs::remove_file(qs_ipc::service::socket_path());
+}
+
+/// DISPLAY, XAUTHORITY and WAYLAND_DISPLAY from `systemctl --user show-environment`.
+#[cfg(target_os = "linux")]
+fn session_environment() -> Vec<(String, String)> {
+    let Ok(out) = std::process::Command::new("systemctl").args(["--user", "show-environment"]).output() else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .filter(|(k, _)| matches!(*k, "DISPLAY" | "XAUTHORITY" | "WAYLAND_DISPLAY"))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
 }
 
 #[cfg(not(target_os = "linux"))]

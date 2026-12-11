@@ -320,10 +320,12 @@ impl Manager {
             return;
         }
         if mute {
-            self.audio.set(pids, true, &job.title);
+            self.audio.set(pids.clone(), true, &job.title);
         }
+        // The state is recorded; what's left is presentation. The picture first (it is of
+        // the screen under gamescope), then Steam in front.
         if self.settings.previews {
-            crate::preview::save_async(job.id);
+            crate::preview::save(job.id, &pids);
         }
         if self.settings.return_to_steam {
             crate::steam::show_big_picture();
