@@ -553,8 +553,10 @@ impl Core {
         if machine.finish(ticket, Outcome::Done) != Finish::Now(SessionState::Suspended) {
             return Err("the freeze finished after something else changed the game".into());
         }
-        // Sound off, in the background and in order with any later unmute.
-        let muted = self.settings.mute_frozen;
+        // Sound off, in the background and in order with any later unmute. Not on Linux:
+        // PipeWire plays silence for a frozen game by itself, and muting after the freeze can't
+        // work (the game's stream lives in the game, which can't answer until it is thawed).
+        let muted = self.settings.mute_frozen && cfg!(not(target_os = "linux"));
         if muted {
             let mut audio_pids = pids.clone();
             if let Some(cg) = group.cgroup.as_deref() {

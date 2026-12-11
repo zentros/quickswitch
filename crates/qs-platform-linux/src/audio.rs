@@ -7,13 +7,53 @@ use std::process::Command;
 
 const SINK: &str = "@DEFAULT_AUDIO_SINK@";
 
+/// How long a PipeWire tool may take. `pw-dump` asks every stream for its parameters, and a
+/// stream that lives in a frozen game can't answer until the game is thawed: without a limit,
+/// any call made while a game is suspended would wait for that game.
+const TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 fn run(cmd: &'static str, args: &[&str]) -> Result<String> {
-    let out = Command::new(cmd).args(args).output().map_err(|e| Error::os(cmd, e))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = Command::new(cmd)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| Error::os(cmd, e))?;
+    // Read while it runs (pw-dump writes far more than a pipe holds).
+    let mut stdout = child.stdout.take().expect("piped");
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = std::time::Instant::now() + TOOL_TIMEOUT;
+    let status = loop {
+        match child.try_wait().map_err(|e| Error::os(cmd, e))? {
+            Some(s) => break s,
+            None if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Error::Other(format!(
+                    "{cmd} {}: no answer within {} s (a suspended game's audio stream can't answer)",
+                    args.join(" "),
+                    TOOL_TIMEOUT.as_secs()
+                )));
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(5)),
+        }
+    };
+    let out = reader.join().unwrap_or_default();
+    if !status.success() {
+        let mut err = String::new();
+        if let Some(mut e) = child.stderr.take() {
+            let _ = e.read_to_string(&mut err);
+        }
         return Err(Error::Other(format!("{cmd} {}: {}", args.join(" "), err.trim())));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 fn dump() -> Result<Vec<Value>> {

@@ -8,20 +8,20 @@
 mod common;
 
 use common::*;
-use qs_platform_linux::gamepad::{Pads, buttons};
+use qs_platform_linux::gamepad::{Pads, SLOTS, buttons};
 use std::fs::OpenOptions;
 use std::os::unix::fs::OpenOptionsExt;
 use std::time::{Duration, Instant};
 
-fn wait_for(pads: &Pads, what: &str, ok: impl Fn(u16, i16) -> bool) {
+fn wait_for(pads: &Pads, slot: u32, what: &str, ok: impl Fn(u16, i16) -> bool) {
     let t0 = Instant::now();
     loop {
-        if let Some(p) = pads.read(0)
+        if let Some(p) = pads.read(slot)
             && ok(p.buttons, p.lx)
         {
             return;
         }
-        assert!(t0.elapsed() < Duration::from_secs(5), "{what}: last state {:?}", pads.read(0));
+        assert!(t0.elapsed() < Duration::from_secs(5), "{what}: last state {:?}", pads.read(slot));
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -40,16 +40,30 @@ fn virtual_xbox_pad_is_read_like_xinput() {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    emit(&mut dev, &[(EV_KEY, BTN_SOUTH, 1)]);
-    wait_for(&pads, "A pressed", |b, _| b & buttons::A != 0);
+    // A real controller may be connected too, in any slot, so "a pad is there" doesn't mean
+    // the virtual one is open yet: press A until some slot shows it. That slot is the virtual
+    // pad.
+    let t0 = Instant::now();
+    let slot = 'found: loop {
+        emit(&mut dev, &[(EV_KEY, BTN_SOUTH, 1)]);
+        for _ in 0..10 {
+            if let Some(s) = (0..SLOTS).find(|&s| pads.read(s).is_some_and(|p| p.buttons & buttons::A != 0)) {
+                break 'found s;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(t0.elapsed() < Duration::from_secs(5), "A pressed: never seen on any slot");
+        emit(&mut dev, &[(EV_KEY, BTN_SOUTH, 0)]);
+        std::thread::sleep(Duration::from_millis(20));
+    };
     emit(&mut dev, &[(EV_KEY, BTN_SOUTH, 0), (EV_KEY, BTN_MODE, 1)]);
-    wait_for(&pads, "Guide pressed, A released", |b, _| b & buttons::GUIDE != 0 && b & buttons::A == 0);
+    wait_for(&pads, slot, "Guide pressed, A released", |b, _| b & buttons::GUIDE != 0 && b & buttons::A == 0);
     emit(&mut dev, &[(EV_KEY, BTN_MODE, 0), (EV_KEY, BTN_START, 1), (EV_KEY, BTN_TL, 1)]);
-    wait_for(&pads, "Menu and LB", |b, _| b & buttons::MENU != 0 && b & buttons::LB != 0);
+    wait_for(&pads, slot, "Menu and LB", |b, _| b & buttons::MENU != 0 && b & buttons::LB != 0);
     emit(&mut dev, &[(EV_KEY, BTN_START, 0), (EV_KEY, BTN_TL, 0), (EV_ABS, ABS_HAT0Y, -1)]);
-    wait_for(&pads, "d-pad up", |b, _| b & buttons::UP != 0);
+    wait_for(&pads, slot, "d-pad up", |b, _| b & buttons::UP != 0);
     emit(&mut dev, &[(EV_ABS, ABS_HAT0Y, 0), (EV_ABS, ABS_X, 30000)]);
-    wait_for(&pads, "left stick right", |_, lx| lx > 20000);
+    wait_for(&pads, slot, "left stick right", |_, lx| lx > 20000);
 }
 
 #[test]
