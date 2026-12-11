@@ -2,7 +2,9 @@
 //!
 //! This crate is pure: no I/O, no OS calls. Everything here is unit-testable on any platform.
 
+pub mod chord;
 pub mod deny;
+pub mod state;
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
