@@ -62,8 +62,15 @@ pub fn x() -> Option<&'static X> {
         std::env::var_os("DISPLAY")?;
         let (c, screen) = x11rb::connect(None).ok()?;
         let root = c.setup().roots.get(screen)?.root;
-        // gamescope creates its atoms when it starts; a desktop never has them.
-        let gamescope = intern(&c, true, "GAMESCOPE_FOCUSABLE_WINDOWS") != 0;
+        // gamescope keeps its list of windows on the root window. The atom alone proves nothing:
+        // anything that asks for it by name creates it (this file does, below), and atoms live
+        // as long as the X server, so a desktop's Xwayland has it after the first run.
+        let focusable = intern(&c, true, "GAMESCOPE_FOCUSABLE_WINDOWS");
+        let gamescope = focusable != 0
+            && c.get_property(false, root, focusable, AtomEnum::ANY, 0, 0)
+                .ok()
+                .and_then(|r| r.reply().ok())
+                .is_some_and(|r| r.type_ != 0);
         let atoms = Atoms {
             focusable: intern(&c, false, "GAMESCOPE_FOCUSABLE_WINDOWS"),
             focused: intern(&c, false, "GAMESCOPE_FOCUSED_WINDOW"),
