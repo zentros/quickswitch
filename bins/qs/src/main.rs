@@ -336,7 +336,8 @@ fn main() -> Result<()> {
             // back. The running QuickSwitch notices on its next tick.
             #[cfg(target_os = "linux")]
             {
-                for cg in qs_platform_linux::qs_scopes() {
+                // Steam's own game scopes too: the service suspends games in them.
+                for cg in qs_platform_linux::game_scopes() {
                     if qs_platform_linux::kernel_frozen(&cg) == Some(true) {
                         match qs_platform_linux::thaw_cgroup(&cg) {
                             Ok(_) => println!("thawed: cgroup {}", cg.display()),

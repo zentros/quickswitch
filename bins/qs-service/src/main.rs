@@ -12,6 +12,8 @@ mod audio;
 #[cfg(target_os = "linux")]
 mod focus;
 #[cfg(target_os = "linux")]
+mod hypr;
+#[cfg(target_os = "linux")]
 mod input;
 #[cfg(target_os = "linux")]
 mod ipc;
@@ -78,7 +80,7 @@ fn main() {
         settings.controller_shortcut,
         settings.controller_hold_ms
     );
-    let display = std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty());
+    let display = std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty()) || hypr::available();
     if !display {
         log!("no DISPLAY: focus following and Big Picture return are off; the shortcut suspends the only running game");
     }
@@ -163,7 +165,7 @@ fn session_environment() -> Vec<(String, String)> {
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|l| l.split_once('='))
-        .filter(|(k, _)| matches!(*k, "DISPLAY" | "XAUTHORITY" | "WAYLAND_DISPLAY"))
+        .filter(|(k, _)| matches!(*k, "DISPLAY" | "XAUTHORITY" | "WAYLAND_DISPLAY" | "HYPRLAND_INSTANCE_SIGNATURE"))
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect()
 }

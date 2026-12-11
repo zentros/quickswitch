@@ -45,7 +45,8 @@ impl Env {
             .env("QS_CONFIG_DIR", self.dir.path().join("config"))
             .env("QS_SERVICE_SOCKET", &self.sock)
             .env("DISPLAY", "")
-            .env_remove("WAYLAND_DISPLAY");
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("HYPRLAND_INSTANCE_SIGNATURE");
         c
     }
 

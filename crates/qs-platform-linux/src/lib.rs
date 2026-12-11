@@ -134,6 +134,22 @@ fn is_qs_scope(rel: &Path) -> bool {
     rel.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("qs-") && n.ends_with(".scope"))
 }
 
+/// The scope the Steam client starts each game in (`app-steam-app<appid>-<reaper pid>.scope`,
+/// recent clients): the reaper, Proton, wineserver and the game, all of it.
+fn is_steam_scope(rel: &Path) -> bool {
+    rel.file_name().and_then(|n| n.to_str()).is_some_and(|n| steam_scope_appid(n).is_some())
+}
+
+/// `app-steam-app1091500-73598.scope` → 1091500.
+pub fn steam_scope_appid(unit: &str) -> Option<u32> {
+    let rest = unit.strip_prefix("app-steam-app")?.strip_suffix(".scope")?;
+    rest.split('-').next()?.parse().ok().filter(|&a| a != 0)
+}
+
+fn is_game_scope(rel: &Path) -> bool {
+    is_qs_scope(rel) || is_steam_scope(rel)
+}
+
 fn write_file(path: &Path, value: &str, op: &'static str) -> Result<()> {
     fs::write(path, value).map_err(|e| match e.kind() {
         ErrorKind::PermissionDenied => Error::AccessDenied {
@@ -550,6 +566,15 @@ pub fn user_manager_cgroup() -> Option<PathBuf> {
 
 /// Every QuickSwitch scope (`qs-*.scope`) under the user's systemd manager, frozen or not.
 pub fn qs_scopes() -> Vec<PathBuf> {
+    scopes_where(is_qs_scope)
+}
+
+/// Every game scope: QuickSwitch's own and the ones the Steam client starts games in.
+pub fn game_scopes() -> Vec<PathBuf> {
+    scopes_where(is_game_scope)
+}
+
+fn scopes_where(is_scope: fn(&Path) -> bool) -> Vec<PathBuf> {
     let Some(root) = user_manager_cgroup() else { return Vec::new() };
     let mut out = Vec::new();
     let mut stack = vec![root];
@@ -560,7 +585,7 @@ pub fn qs_scopes() -> Vec<PathBuf> {
                 continue;
             }
             let p = e.path();
-            if is_qs_scope(Path::new(&e.file_name())) {
+            if is_scope(Path::new(&e.file_name())) {
                 out.push(p);
             } else {
                 stack.push(p);
@@ -603,11 +628,20 @@ pub fn enter_new_scope(unit: &str, title: &str) -> Result<PathBuf> {
 
 /// The `qs-*.scope` cgroup `pid` runs in, if any.
 pub fn qs_scope_of(pid: u32) -> Option<PathBuf> {
+    scope_of_where(pid, is_qs_scope)
+}
+
+/// The game scope (QuickSwitch's or Steam's) `pid` runs in.
+pub fn game_scope_of(pid: u32) -> Option<PathBuf> {
+    scope_of_where(pid, is_game_scope)
+}
+
+fn scope_of_where(pid: u32, is_scope: fn(&Path) -> bool) -> Option<PathBuf> {
     let rel = cgroup_of(pid).ok()?;
     // A nested cgroup inside a scope (rare) still belongs to the scope.
     let mut p = rel.as_path();
     loop {
-        if is_qs_scope(p) {
+        if is_scope(p) {
             return Some(abs(p));
         }
         p = p.parent()?;

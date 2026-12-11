@@ -12,7 +12,7 @@ use crate::log;
 use qs_ipc::service::{MemoryInfo, ServiceReply, SessionInfo};
 use qs_platform::state::{Decision, Finish, Machine, Op, Outcome, SessionState};
 use qs_platform::{EvictOptions, FreezeJournal, FreezeTarget, Group, ProcKey, ProcessBackend};
-use qs_platform_linux::{LinuxBackend, cgroup_procs, kernel_frozen, qs_scopes, thaw_cgroup};
+use qs_platform_linux::{LinuxBackend, cgroup_procs, game_scopes, kernel_frozen, thaw_cgroup};
 use qs_store::{Journal, MemoryMode, Settings, VramGuard};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -111,7 +111,7 @@ impl Manager {
 
     /// Finds new scopes and drops exited ones. Cheap enough to run every second.
     pub fn refresh(&self) {
-        let scopes = qs_scopes();
+        let scopes = game_scopes();
         let saved = self.load_meta();
         // Who is new: decided under the lock, looked up (file reads) without it.
         let known: Vec<PathBuf> = self.inner.lock().unwrap().sessions.iter().map(|s| s.cgroup.clone()).collect();
@@ -403,7 +403,7 @@ impl Manager {
     /// resume the frozen game in front or the most recently suspended one.
     pub fn toggle(self: &Arc<Self>, received: Instant) -> ServiceReply {
         let front = crate::focus::front_pid();
-        let front_scope = front.and_then(qs_platform_linux::qs_scope_of);
+        let front_scope = front.and_then(qs_platform_linux::game_scope_of);
         let mut target = {
             let inner = self.inner.lock().unwrap();
             let in_front = front_scope.as_ref().and_then(|cg| inner.sessions.iter().find(|s| &s.cgroup == cg));
@@ -455,7 +455,7 @@ impl Manager {
         if !self.settings.resume_on_focus {
             return;
         }
-        let Some(cg) = qs_platform_linux::qs_scope_of(pid) else { return };
+        let Some(cg) = qs_platform_linux::game_scope_of(pid) else { return };
         let id = {
             let inner = self.inner.lock().unwrap();
             if Instant::now() < inner.focus_quiet_until {
@@ -503,7 +503,7 @@ impl Manager {
     pub fn recover(&self) -> ServiceReply {
         let mut thawed = 0;
         let mut failed = Vec::new();
-        for cg in qs_scopes() {
+        for cg in game_scopes() {
             if kernel_frozen(&cg) == Some(true) {
                 match thaw_cgroup(&cg) {
                     Ok(_) => thawed += 1,
@@ -743,9 +743,10 @@ fn thaw_target_ok(be: &LinuxBackend, t: &FreezeTarget) -> bool {
     be.thaw_target(t).is_ok()
 }
 
-/// `qs-steam-<appid>-<n>.scope` (the launch wrapper's names) → the app id.
+/// `qs-steam-<appid>-<n>.scope` (the launch wrapper's) or `app-steam-app<appid>-<n>.scope`
+/// (the Steam client's) → the app id.
 pub fn appid_of(unit: &str) -> Option<u32> {
-    unit.strip_prefix("qs-steam-")?.split('-').next()?.parse().ok()
+    qs_platform_linux::steam_scope_appid(unit).or_else(|| unit.strip_prefix("qs-steam-")?.split('-').next()?.parse().ok())
 }
 
 /// A game's name from its Steam manifest.
@@ -798,5 +799,7 @@ mod tests {
     fn wrapper_scope_names_carry_the_app_id() {
         assert_eq!(super::appid_of("qs-steam-1174180-4242.scope"), Some(1174180));
         assert_eq!(super::appid_of("qs-4242-99.scope"), None);
+        assert_eq!(super::appid_of("app-steam-app1091500-73598.scope"), Some(1091500));
+        assert_eq!(super::appid_of("app-steam-app0-1.scope"), None);
     }
 }
