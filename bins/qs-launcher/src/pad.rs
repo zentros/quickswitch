@@ -7,6 +7,9 @@
 use crate::os::gamepad::{Gamepad, Pads, SLOTS, buttons};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+
+/// A button press and when the controller thread saw it (not when someone got round to it).
+pub type Press = (Button, Instant);
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,8 +124,10 @@ fn held(p: &Gamepad) -> u32 {
 }
 
 /// Polls all four controller slots forever and sends button presses (with repeat for
-/// directions). Unplugged slots are checked once a second, since querying them is slow.
-pub fn spawn(tx: Sender<Button>, wake: impl Fn() + Send + 'static) {
+/// directions), each stamped with when it was seen: whoever handles it later can tell a fresh
+/// press from one that waited behind something slow. Unplugged slots are checked once a second,
+/// since querying them is slow.
+pub fn spawn(tx: Sender<Press>, wake: impl Fn() + Send + 'static) {
     let Some(pads) = Pads::open() else { return };
     std::thread::Builder::new()
         .name("gamepad".into())
@@ -143,6 +148,7 @@ pub fn spawn(tx: Sender<Button>, wake: impl Fn() + Send + 'static) {
                 }
                 let mut any = 0u32;
                 let mut sent = false;
+                let seen_at = Instant::now();
                 for slot in 0..SLOTS {
                     let i = slot as usize;
                     if !connected[i] && !probe {
@@ -168,12 +174,12 @@ pub fn spawn(tx: Sender<Button>, wake: impl Fn() + Send + 'static) {
                             drive_pointer(p, pressed, released, &mut acc);
                         }
                         if pressed & GUIDE != 0 {
-                            let _ = tx.send(Button::Guide);
+                            let _ = tx.send((Button::Guide, seen_at));
                             sent = true;
                         }
                         // No system keyboard (gamescope): the launcher shows its own.
                         if pressed & Y != 0 && crate::os::pointer::own_keyboard() {
-                            let _ = tx.send(Button::Y);
+                            let _ = tx.send((Button::Y, seen_at));
                             sent = true;
                         }
                         // Menu turns it off too (Guide can be taken by Steam or Game Bar).
@@ -202,7 +208,7 @@ pub fn spawn(tx: Sender<Button>, wake: impl Fn() + Send + 'static) {
                         (RT, Button::Rt),
                     ] {
                         if pressed & mask != 0 {
-                            let _ = tx.send(b);
+                            let _ = tx.send((b, seen_at));
                             sent = true;
                             if mask & (UP | DOWN | LEFT | RIGHT) != 0 {
                                 repeat = Some((mask, Instant::now() + REPEAT_DELAY));
@@ -221,7 +227,7 @@ pub fn spawn(tx: Sender<Button>, wake: impl Fn() + Send + 'static) {
                             LEFT => Button::Left,
                             _ => Button::Right,
                         };
-                        let _ = tx.send(b);
+                        let _ = tx.send((b, seen_at));
                         sent = true;
                         repeat = Some((mask, Instant::now() + REPEAT_EVERY));
                     }
@@ -231,7 +237,7 @@ pub fn spawn(tx: Sender<Button>, wake: impl Fn() + Send + 'static) {
                     let since = *combo_since.get_or_insert_with(Instant::now);
                     if !combo_fired && since.elapsed() >= COMBO_HOLD {
                         combo_fired = true;
-                        let _ = tx.send(Button::Guide);
+                        let _ = tx.send((Button::Guide, seen_at));
                         sent = true;
                     }
                 } else {

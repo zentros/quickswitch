@@ -3822,22 +3822,28 @@ pub fn run() {
     if !preview {
         pad::spawn(pad_tx, || {});
     }
+    // The window in front, looked up on its own thread so the input thread never waits for it.
+    let s = shell.clone();
+    std::thread::Builder::new().name("front".into()).spawn(move || s.track_front()).expect("spawn front thread");
     let s = shell.clone();
     std::thread::Builder::new()
         .name("input".into())
         .spawn(move || {
-            for b in pad_rx {
+            // Every press keeps the time the controller thread saw it: if this thread or the UI
+            // was held up, presses are judged by their real age and dropped when stale, never
+            // replayed in a burst.
+            for (b, at) in pad_rx {
                 if b == Button::Guide {
                     // On its own thread: whatever Guide does (freezing, focusing windows), the
                     // buttons that follow must keep flowing.
                     let s = s.clone();
-                    std::thread::spawn(move || s.guide());
+                    std::thread::spawn(move || s.guide_at(at));
                 } else if b == Button::Y && s.pointer() {
                     // The controller mouse's keyboard, where the system has none (gamescope).
                     let s = s.clone();
                     std::thread::spawn(move || s.start_typing());
                 } else if s.wants_input() {
-                    let _ = ui_tx.send((b, Instant::now()));
+                    let _ = ui_tx.send((b, at));
                     repaint();
                 }
             }

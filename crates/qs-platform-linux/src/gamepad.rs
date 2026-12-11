@@ -40,13 +40,21 @@ pub const SLOTS: u32 = 4;
 type Slots = [Option<Gamepad>; SLOTS as usize];
 
 /// Reads controllers. gilrs runs on its own thread (it isn't `Send`); `read` returns its latest
-/// snapshot.
-pub struct Pads(Arc<Mutex<Slots>>);
+/// snapshot, plus every button pressed since the last `read` even if it was already let go
+/// again: a quick tap between two reads is never lost.
+pub struct Pads(Arc<Mutex<State>>);
+
+#[derive(Default)]
+struct State {
+    now: Slots,
+    /// Buttons pressed since the last read, per slot.
+    tapped: [u16; SLOTS as usize],
+}
 
 impl Pads {
     /// `None` if the input devices can't be read at all.
     pub fn open() -> Option<Self> {
-        let slots: Arc<Mutex<Slots>> = Arc::default();
+        let slots: Arc<Mutex<State>> = Arc::default();
         let (ok_tx, ok_rx) = std::sync::mpsc::channel();
         let out = slots.clone();
         std::thread::Builder::new()
@@ -62,13 +70,20 @@ impl Pads {
                 };
                 let _ = ok_tx.send(true);
                 loop {
-                    // Events update gilrs's own state; wait for one, or poll every 8 ms anyway.
-                    while gilrs.next_event_blocking(Some(Duration::from_millis(8))).is_some() {}
+                    // Events update gilrs's own state. Publish after every one: waiting for a
+                    // quiet moment never came while a stick or trigger was moving (each axis
+                    // wobble is an event), and presses were lost or held back meanwhile.
+                    let _ = gilrs.next_event_blocking(Some(Duration::from_millis(8)));
+                    while gilrs.next_event().is_some() {}
                     let mut now: Slots = Default::default();
                     for (slot, (_, pad)) in now.iter_mut().zip(gilrs.gamepads()) {
                         *slot = Some(state(&pad));
                     }
-                    *out.lock().unwrap() = now;
+                    let mut st = out.lock().unwrap();
+                    for (i, pad) in now.iter().enumerate() {
+                        st.tapped[i] |= pad.map_or(0, |p| p.buttons);
+                    }
+                    st.now = now;
                 }
             })
             .ok()?;
@@ -77,7 +92,12 @@ impl Pads {
 
     /// The controller in `slot` (0 to [`SLOTS`] - 1), in connection order.
     pub fn read(&self, slot: u32) -> Option<Gamepad> {
-        self.0.lock().unwrap().get(slot as usize).copied().flatten()
+        let mut st = self.0.lock().unwrap();
+        let i = slot as usize;
+        let mut pad = st.now.get(i).copied().flatten()?;
+        // A tap that came and went since the last read still shows as held this once.
+        pad.buttons |= std::mem::take(&mut st.tapped[i]);
+        Some(pad)
     }
 }
 

@@ -8,7 +8,7 @@ use os::system::Shot;
 use qs_engine::{Core, Why};
 use qs_library::steam::Download;
 use qs_library::{Game, Launch};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,12 +21,19 @@ const WATCH_FOR: Duration = Duration::from_secs(20 * 60);
 /// Guide presses this soon after the screen changed are dropped: a second press while the first
 /// one is still freezing the game would otherwise close the panel it just opened.
 const GUIDE_SETTLE: Duration = Duration::from_millis(600);
+/// A Guide press that waited longer than this before it could be handled (something was busy)
+/// is dropped: acting on it now would surprise the player, who has likely pressed again.
+pub const GUIDE_STALE: Duration = Duration::from_millis(400);
+/// How often the window in front is looked up for the input thread's benefit.
+const FRONT_EVERY: Duration = Duration::from_millis(120);
 /// How long sound readings are ignored after the volume, mute or output was changed here.
 const SOUND_HOLD: Duration = Duration::from_millis(2500);
 /// How long a message stays on screen.
 const STATUS_FOR: Duration = Duration::from_secs(5);
 /// How long to wait for Steam's install dialog to be answered.
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(600);
+/// A second Play within this time after a video memory warning starts the game anyway.
+const VRAM_CONFIRM: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
@@ -75,6 +82,12 @@ pub struct Shell {
     /// take turns. Guide waits for the watch rather than being dropped.
     acting: Mutex<()>,
     hwnd: AtomicIsize,
+    /// The window in front and its process, looked up on a thread of their own so routing a
+    /// controller press never waits on the display server. `front_known` is false while
+    /// nothing is in front.
+    front_pid: AtomicU32,
+    front_win: AtomicIsize,
+    front_known: AtomicBool,
     /// The game last seen in front while the launcher was away (to notice it closing or crashing).
     front: Mutex<Option<u64>>,
     /// While a game starts: the user asked to see the store's window (sign-in, updates), so the
@@ -99,6 +112,8 @@ pub struct Shell {
     /// lock so they are applied one at a time, in order.
     sound_wanted: Mutex<(Option<f32>, Option<bool>)>,
     sound_busy: Mutex<()>,
+    /// The game last warned about low video memory, and when.
+    vram_warned: Mutex<Option<(String, Instant)>>,
     repaint: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -120,6 +135,9 @@ impl Shell {
             guide_busy: Mutex::new(()),
             acting: Mutex::new(()),
             hwnd: AtomicIsize::new(0),
+            front_pid: AtomicU32::new(0),
+            front_win: AtomicIsize::new(0),
+            front_known: AtomicBool::new(false),
             front: Mutex::new(None),
             launch_aside: AtomicBool::new(false),
             refresh_wanted: AtomicBool::new(false),
@@ -131,6 +149,7 @@ impl Shell {
             devices_set_at: Mutex::new(None),
             sound_wanted: Mutex::new((None, None)),
             sound_busy: Mutex::new(()),
+            vram_warned: Mutex::new(None),
             repaint: Box::new(repaint),
         })
     }
@@ -178,9 +197,25 @@ impl Shell {
     /// (Windows' desktop) counts as the launcher's; inside gamescope something is always on
     /// screen, so a window that can't be told apart is a game's, never the launcher's.
     fn launcher_in_front(&self) -> bool {
-        match desktop::foreground() {
-            Some((pid, w, _)) => pid == std::process::id() || w == self.hwnd.load(Ordering::Relaxed),
-            None => !os::shell::owns_session(),
+        if !self.front_known.load(Ordering::Relaxed) {
+            return !os::shell::owns_session();
+        }
+        self.front_pid.load(Ordering::Relaxed) == std::process::id()
+            || self.front_win.load(Ordering::Relaxed) == self.hwnd.load(Ordering::Relaxed)
+    }
+
+    /// Keeps the cached window-in-front fresh, forever (run on its own thread).
+    pub fn track_front(&self) {
+        loop {
+            match desktop::foreground() {
+                Some((pid, w, _)) => {
+                    self.front_pid.store(pid, Ordering::Relaxed);
+                    self.front_win.store(w, Ordering::Relaxed);
+                    self.front_known.store(true, Ordering::Relaxed);
+                }
+                None => self.front_known.store(false, Ordering::Relaxed),
+            }
+            std::thread::sleep(FRONT_EVERY);
         }
     }
 
@@ -586,16 +621,45 @@ impl Shell {
     /// Guide / Alt+F5. Over a game: freeze it in place and open the panel. On the panel: back to
     /// the game. Anywhere else: Home.
     pub fn guide(self: &Arc<Self>) {
+        self.guide_at(Instant::now());
+    }
+
+    /// Guide, pressed at `pressed` (when the controller thread or hotkey saw it). One press is
+    /// one action: a press that arrives while the last one is still being handled, or that
+    /// waited too long to be handled, is dropped and logged, never kept for later.
+    pub fn guide_at(self: &Arc<Self>, pressed: Instant) {
+        let waited = pressed.elapsed();
         let Ok(_busy) = self.guide_busy.try_lock() else {
-            log!("Guide: still busy with the last press");
+            log!("Guide: dropped, still busy with the last press ({} ms after the press)", waited.as_millis());
             return;
         };
+        if waited > GUIDE_STALE {
+            log!("Guide: dropped, it waited {} ms before it could be handled", waited.as_millis());
+            return;
+        }
         if self.mode_at().elapsed() < GUIDE_SETTLE {
             log!("Guide: the screen just changed");
             return;
         }
-        let _acting = self.acting.lock().unwrap();
-        log!("Guide in {:?}, in front: {:?}", self.mode(), desktop::foreground());
+        // The watch over the game in front may be mid-way; wait for it, but not forever: a press
+        // that can't be handled soon is dropped rather than replayed late.
+        let t_wait = Instant::now();
+        let _acting = loop {
+            if let Ok(g) = self.acting.try_lock() {
+                break g;
+            }
+            if pressed.elapsed() > GUIDE_STALE {
+                log!("Guide: dropped, the launcher was busy for {} ms", t_wait.elapsed().as_millis());
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        log!(
+            "Guide in {:?} ({} ms after the press), in front: {:?}",
+            self.mode(),
+            pressed.elapsed().as_millis(),
+            desktop::foreground()
+        );
         // Controller mouse on: Guide turns it off. Over the launcher's own screens that's all it
         // does; over a store's window it also brings the launcher back.
         if self.pointer() {
@@ -656,7 +720,10 @@ impl Shell {
             log!("Guide: no game in front, Home");
             return self.show_home();
         };
-        // The game's frame is captured here, before the panel covers it.
+        // Windows captures the game's frame inside the freeze, before the panel covers it. Linux
+        // freezes first (milliseconds: the picture stops, and so does any input reaching the
+        // game) and then asks gamescope for the frame, which still shows the frozen game, with
+        // the engine unlocked.
         let frozen = {
             let mut core = self.core.lock().unwrap();
             log!("Guide: engine free after {} ms", t0.elapsed().as_millis());
@@ -664,9 +731,21 @@ impl Shell {
             if r.is_ok() {
                 core.on_panel = Some(id);
             }
-            r
+            r.map(|m| (m, core.frozen_at(id)))
         };
-        log!("Guide: {frozen:?} after {} ms", t0.elapsed().as_millis());
+        log!("Guide: {:?} after {} ms", frozen.as_ref().map(|f| &f.0), t0.elapsed().as_millis());
+        #[cfg(target_os = "linux")]
+        if let Ok((_, at)) = &frozen {
+            let t_shot = Instant::now();
+            let window = desktop::foreground().map(|f| f.1).unwrap_or(0);
+            match os::system::capture_window(window) {
+                Some(shot) => {
+                    self.core.lock().unwrap().store_shot(id, *at, shot);
+                    log!("Guide: picture of the frozen game in {} ms", t_shot.elapsed().as_millis());
+                }
+                None => log!("Guide: no picture of the frozen game ({} ms)", t_shot.elapsed().as_millis()),
+            }
+        }
         match frozen {
             Ok(_) => {
                 self.set_mode(Mode::Panel { id });
@@ -875,6 +954,21 @@ impl Shell {
                 Ok(id) => return self.begin_resume(id),
                 Err(e) => return self.say(e),
             }
+        }
+        // Video memory: a frozen game keeps all of its VRAM, and a second game on a small GPU
+        // then crashes or crawls. Warn once (a second Play within a few seconds goes ahead);
+        // with one game at a time, the frozen game must be closed first. Nothing is ever closed
+        // without the player choosing to.
+        let warning = self.core.lock().unwrap().vram_check();
+        if let Some(w) = warning {
+            let mut last = self.vram_warned.lock().unwrap();
+            let repeat = last.as_ref().is_some_and(|(g, at)| *g == game.id && at.elapsed() < VRAM_CONFIRM);
+            if w.single_session || !repeat {
+                *last = Some((game.id.clone(), Instant::now()));
+                let hint = if w.single_session { "" } else { " (press Play again to start anyway)" };
+                return self.say(format!("{}{hint}", w.message()));
+            }
+            log!("starting {} despite low video memory: {}", game.title, w.message());
         }
         self.launch_aside.store(false, Ordering::Relaxed);
         self.set_mode(Mode::Launching { game: game.id.clone(), title: game.title.clone() });
