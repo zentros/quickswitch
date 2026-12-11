@@ -28,6 +28,9 @@ pub fn watch(m: Arc<crate::manager::Manager>) {
 /// Puts one of `pids`' windows in front and waits, up to `wait`, until the display says it is
 /// (the nearest thing to "presented" that X11 and gamescope offer). False if it never was.
 pub fn bring_forward(pids: &[u32], wait: Duration) -> bool {
+    if std::env::var_os("DISPLAY").is_none_or(|d| d.is_empty()) {
+        return false;
+    }
     let deadline = Instant::now() + wait;
     let mut asked = false;
     loop {
